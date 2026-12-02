@@ -104,6 +104,8 @@ Il codice sorgente di **NotepadREA**, **WinSCPREA**, **EverythingREA** e **Norea
 
 ## 🚀 Compilazione, Test ed Esecuzione
 
+> **Punto di ingresso unico:** i rilasci si lanciano con `tools/Rilascia.ps1` di [etjca-governance](https://github.com/chrisquire80/etjca-governance/blob/main/docs/RILASCIO.md) (`-Programma NoreaSuite -Versione X.Y.Z ...`, `-WhatIf` per provare). Lo script unico controlla la versione (`NoreaSuiteVersion`), esegue i test e spinge il tag `vX.Y.Z`; `release.yml` resta invariato.
+
 Requisiti: **.NET 10 SDK** (Windows 10 / 11 x64).
 
 La versione della suite è **2.6.1**, definita in [Directory.Build.props](Directory.Build.props) (`NoreaSuiteVersion`). NotepadREA, NoreaLauncher e NoreaCli la ereditano. WinSCPREA resta **1.0.2** e EverythingREA **1.0.0**: sono versioni di prodotto e sovrascrivono quella della suite nel rispettivo `.csproj`. Il catalogo del launcher (`norea_catalog.json`) usa gli stessi numeri. Il manifest winget non è versionato a mano: `crea_installer.ps1` legge `NoreaSuiteVersion` al momento della release.
