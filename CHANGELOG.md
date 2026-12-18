@@ -2,6 +2,12 @@
 
 Generato dai messaggi di commit fra i tag `v*`. Se esiste `docs/release-notes/<tag>.md`, quella sezione usa quel testo. Il workflow di release aggiorna questo file e usa la sezione del tag come note della release.
 
+## v2.6.2
+
+- NoreaLauncher: verifica SHA-256 prima della sostituzione locale dell'eseguibile, mantenendo la versione precedente in `.prev`.
+- Il rollback locale sostituisce il binario senza rimuovere prima l'eseguibile corrente; il manifest viene salvato con staging atomico.
+- Test Windows per installazione/rollback, temporaneo preesistente e file in uso. Il protocollo di aggiornamento cloud non cambia. Il rollback non è transazionale per DLL e associazioni.
+
 ## v2.6.1
 
 - EverythingREA: la ricerca copia l'indice sotto lock e non dereferenzia più campi nulli. Dopo la ricostruzione un watcher poteva passare un elemento nullo a CompileQuery e chiudere l'app con NullReferenceException.
