@@ -2,19 +2,8 @@ name: Build & Release Portable Suite
 
 on:
   push:
-    tags:
-      - 'v*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Tag già esistente a cui allegare gli asset (es. v2.6.1). Esegui il workflow da main: fa il checkout del tag e non crea né sposta tag.'
-        required: true
-        type: string
-      mark_as_latest:
-        description: 'Segna la release come latest. Attivarlo solo per la versione più recente (v2.6.1), non quando si ripubblicano tag più vecchi.'
-        required: false
-        type: boolean
-        default: false
+    branches:
+      - 'yngwie/release-rea-v2.6.2-20261218'
 
 permissions:
   contents: write
@@ -32,7 +21,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: 'v2.6.2'
         run: |
           $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG.Trim() } else { $env:REF_NAME.Trim() }
           if ($tag -notmatch '^v\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$') {
@@ -40,6 +29,20 @@ jobs:
             exit 1
           }
           "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Create tag at tested main only
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.rel.outputs.tag }}
+          TESTED_SHA: 31150bcbee3394afe1c98b51da98f31b438eedc4
+        run: |
+          $main = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha
+          if ($LASTEXITCODE -ne 0 -or $main.Trim() -ne $env:TESTED_SHA) {
+            throw "main non coincide con il commit collaudato."
+          }
+          gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$env:RELEASE_TAG" -f "sha=$env:TESTED_SHA"
+          if ($LASTEXITCODE -ne 0) { throw "Creazione tag fallita (tag già esistente o altro errore)." }
 
       - name: Confirm the tag already exists
         id: tag
@@ -72,6 +75,7 @@ jobs:
             Write-Error "Il tag $env:RELEASE_TAG non risolve a un commit ($type $sha)."
             exit 1
           }
+          if ($sha -ne "31150bcbee3394afe1c98b51da98f31b438eedc4") { throw "Tag non allineato al commit collaudato." }
           "sha=$sha" >> $env:GITHUB_OUTPUT
           Write-Host "Tag $env:RELEASE_TAG -> $sha"
 
@@ -170,7 +174,7 @@ jobs:
           name: NOREA Suite ${{ steps.rel.outputs.tag }}
           draft: false
           prerelease: false
-          make_latest: ${{ (github.event_name != 'workflow_dispatch' || inputs.mark_as_latest) && 'true' || 'false' }}
+          make_latest: true
           generate_release_notes: false
           body_path: release-notes.md
           files: |
