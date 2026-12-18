@@ -105,16 +105,41 @@ function ConvertTo-XmlText([string]$Value) { return [System.Security.SecurityEle
 
 $publisher = "CN=Christian Robecchi"
 $testPfx = $null
+$savedSigningEnv = $null
+function Restore-NoreaTestSigning {
+    if ($null -ne $script:testPfx) {
+        Remove-Item -LiteralPath $script:testPfx -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $script:savedSigningEnv) {
+        foreach ($name in $script:savedSigningEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $script:savedSigningEnv[$name])
+        }
+        $script:savedSigningEnv = $null
+    }
+}
+trap { Restore-NoreaTestSigning; break }
 if ($SelfSigned) {
     $testPfx = Join-Path $OutputDir "norea-local-test.pfx"
     $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=NOREA Local Test" `
         -KeyUsage DigitalSignature -FriendlyName "NOREA Local Test" `
         -CertStoreLocation "Cert:\CurrentUser\My" `
         -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
-    $secure = ConvertTo-SecureString "norea-test" -Force -AsPlainText
+    # Password casuale usata solo in questa esecuzione: il PFX di prova viene cancellato a fine script.
+    # La SecureString si costruisce carattere per carattere (niente ConvertTo-SecureString -AsPlainText).
+    $testPfxPassword = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
+    $secure = [System.Security.SecureString]::new()
+    foreach ($ch in $testPfxPassword.ToCharArray()) { $secure.AppendChar($ch) }
+    $secure.MakeReadOnly()
     Export-PfxCertificate -Cert $cert -FilePath $testPfx -Password $secure | Out-Null
+    $secure.Dispose()
+    # firma_authenticode.ps1 legge PFX e password dalle variabili d'ambiente: si salvano i valori
+    # precedenti e si ripristinano a fine script, così la sessione non resta puntata al PFX cancellato.
+    $savedSigningEnv = @{
+        NOREA_CODESIGN_PFX_PATH     = $env:NOREA_CODESIGN_PFX_PATH
+        NOREA_CODESIGN_PFX_PASSWORD = $env:NOREA_CODESIGN_PFX_PASSWORD
+    }
     $env:NOREA_CODESIGN_PFX_PATH = $testPfx
-    $env:NOREA_CODESIGN_PFX_PASSWORD = "norea-test"
+    $env:NOREA_CODESIGN_PFX_PASSWORD = $testPfxPassword
     $publisher = $cert.Subject
     Write-Host "Certificato di prova creato. Per installare l'MSIX importalo fra gli Autori attendibili."
 } elseif (-not [string]::IsNullOrWhiteSpace($env:NOREA_CODESIGN_PFX_PATH) -or -not [string]::IsNullOrWhiteSpace($env:NOREA_CODESIGN_PFX_BASE64)) {
@@ -149,4 +174,4 @@ if (-not $willSign) {
 } else {
     Write-Host "MSIX firmato: $packed"
 }
-if ($testPfx) { Remove-Item -LiteralPath $testPfx -Force -ErrorAction SilentlyContinue }
+Restore-NoreaTestSigning

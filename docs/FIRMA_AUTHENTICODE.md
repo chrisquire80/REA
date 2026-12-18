@@ -18,15 +18,16 @@ $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=NOREA Local Test" `
   -KeyUsage DigitalSignature -FriendlyName "NOREA Local Test" `
   -CertStoreLocation "Cert:\CurrentUser\My" `
   -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
-$pwd = ConvertTo-SecureString "norea-test" -Force -AsPlainText
-Export-PfxCertificate -Cert $cert -FilePath "$env:USERPROFILE\norea-test.pfx" -Password $pwd
+$pfxPwd = Read-Host "Password per il PFX di prova" -AsSecureString
+Export-PfxCertificate -Cert $cert -FilePath "$env:USERPROFILE\norea-test.pfx" -Password $pfxPwd
 ```
 
 Poi, in locale:
 
 ```powershell
 $env:NOREA_CODESIGN_PFX_PATH = "$env:USERPROFILE\norea-test.pfx"
-$env:NOREA_CODESIGN_PFX_PASSWORD = "norea-test"
+# La password scelta sopra, solo per questa sessione (non salvarla in script o file):
+$env:NOREA_CODESIGN_PFX_PASSWORD = [System.Net.NetworkCredential]::new("", $pfxPwd).Password
 .\crea_pacchetto_portatile.ps1
 ```
 

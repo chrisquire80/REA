@@ -19,7 +19,7 @@ Scompatta `NOREA_Suite_Portable.zip` ed esegui `installa_suite.ps1`. Copia i fil
 .\crea_installer.ps1 -PortableDir .\norea_portable -ZipPath .\NOREA_Suite_Portable.zip -SelfSigned
 ```
 
-`-SelfSigned` crea un certificato `CN=NOREA Local Test` (solo in questa esecuzione), firma l'MSIX e lascia `installer_out\NOREA_Suite.msix`. Prima di `Add-AppxPackage` importa quel certificato in **Autori attendibili** dell'utente corrente. Il PFX di prova usa la password `norea-test` e viene cancellato a fine script; il certificato resta nello store `CurrentUser\My` finché non lo rimuovi.
+`-SelfSigned` crea un certificato `CN=NOREA Local Test` (solo in questa esecuzione), firma l'MSIX e lascia `installer_out\NOREA_Suite.msix`. Prima di `Add-AppxPackage` importa quel certificato in **Autori attendibili** dell'utente corrente. Il PFX di prova usa una password casuale generata a ogni esecuzione e viene cancellato a fine script (le variabili `NOREA_CODESIGN_PFX_*` della sessione tornano ai valori precedenti); il certificato resta nello store `CurrentUser\My` finché non lo rimuovi.
 
 L'app MSIX dipende dal runtime .NET 10 Desktop già installato sulla macchina, come lo zip leggero. Dentro il pacchetto l'eseguibile di avvio è `NoreaLauncher.exe`.
 
