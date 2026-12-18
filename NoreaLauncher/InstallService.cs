@@ -44,7 +44,13 @@ public static class InstallService
             try
             {
                 Directory.CreateDirectory(LauncherSettings.AppDataDir);
-                File.WriteAllText(ManifestPath, JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }));
+                string temp = ManifestPath + $".{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    File.WriteAllText(temp, JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }));
+                    LauncherSettings.ReplaceFile(temp, ManifestPath);
+                }
+                finally { LauncherSettings.DeleteTemporaryFile(temp); }
             }
             catch (Exception ex)
             {
@@ -66,35 +72,7 @@ public static class InstallService
 
             string targetExe = Path.Combine(installDir, app.Id + ".exe");
             string prevExe = targetExe + ".prev";
-            string newExe = targetExe + ".new";
-
-            // Copia preliminare su file .new per verifica hash
-            File.Copy(sourceExe, newExe, overwrite: true);
-            string srcHash = LauncherUtil.ComputeFileSha256(sourceExe);
-            string newHash = LauncherUtil.ComputeFileSha256(newExe);
-
-            if (srcHash != newHash)
-            {
-                File.Delete(newExe);
-                return (false, "Verifica integrità fallita durante la copia.");
-            }
-
-            // Se esiste già una versione installata, la spostiamo su .prev per consentire il rollback
-            if (File.Exists(targetExe))
-            {
-                try
-                {
-                    if (File.Exists(prevExe)) File.Delete(prevExe);
-                    File.Move(targetExe, prevExe);
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn("Impossibile creare rollback .prev", ex);
-                }
-            }
-
-            // Spostamento atomico della nuova versione
-            File.Move(newExe, targetExe, overwrite: true);
+            string srcHash = ReplaceVerifiedBinary(sourceExe, targetExe, prevExe);
 
             // Copia cartella runtimes e DLL native/dipendenti (es. Scintilla, Lexilla)
             string? sourceDir = Path.GetDirectoryName(sourceExe);
@@ -166,14 +144,8 @@ public static class InstallService
         {
             string cur = app.InstalledExePath;
             string prev = app.RollbackExePath;
-            string tmp = cur + ".tmp";
-
-            File.Move(cur, tmp);
-            File.Move(prev, cur);
-            File.Move(tmp, prev);
-
-            // Aggiorna manifest con hash del binario ripristinato
-            string restoredHash = LauncherUtil.ComputeFileSha256(cur);
+            // Non spostare mai l'eseguibile corrente prima che il sostituto sia pronto.
+            string restoredHash = ReplaceVerifiedBinary(prev, cur, prev, requireExistingTarget: true);
             var manifest = LoadManifest();
             if (manifest.TryGetValue(app.Id, out var item))
             {
@@ -188,6 +160,33 @@ public static class InstallService
         {
             Log.Error("Errore durante il rollback", ex);
             return (false, $"Errore rollback: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Copia e verifica il binario in staging, poi sostituisce la destinazione conservando
+    /// il precedente in .prev in un'unica operazione. Vale anche per il rollback.
+    /// </summary>
+    public static string ReplaceVerifiedBinary(string source, string destination, string backup, bool requireExistingTarget = false)
+    {
+        string staged = destination + $".{Guid.NewGuid():N}.new";
+        try
+        {
+            string sourceHash = LauncherUtil.ComputeFileSha256(source);
+            File.Copy(source, staged, overwrite: false);
+            if (!string.Equals(sourceHash, LauncherUtil.ComputeFileSha256(staged), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Verifica integrità fallita durante la copia.");
+
+            if (File.Exists(destination) || requireExistingTarget)
+                File.Replace(staged, destination, backup);
+            else
+                File.Move(staged, destination);
+
+            return sourceHash;
+        }
+        finally
+        {
+            LauncherSettings.DeleteTemporaryFile(staged);
         }
     }
 
