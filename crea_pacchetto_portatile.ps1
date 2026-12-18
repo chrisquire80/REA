@@ -20,6 +20,8 @@ if ($SelfContained) {
     dotnet publish "$root\NoreaCli\NoreaCli.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
     dotnet publish "$root\WinSCPREA\WinSCPREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
     dotnet publish "$root\EverythingREA\EverythingREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
+    dotnet publish "$root\TriliumREA\TriliumREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
+    dotnet publish "$root\FilesREA\FilesREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
 } else {
     Write-Host "[1/3] Compilazione Portatile ad alte prestazioni..." -ForegroundColor Yellow
     dotnet publish "$root\NotepadREA\NotepadREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
@@ -27,6 +29,8 @@ if ($SelfContained) {
     dotnet publish "$root\NoreaCli\NoreaCli.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
     dotnet publish "$root\WinSCPREA\WinSCPREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
     dotnet publish "$root\EverythingREA\EverythingREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
+    dotnet publish "$root\TriliumREA\TriliumREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
+    dotnet publish "$root\FilesREA\FilesREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
 }
 if (Test-Path "$outDir\NoreaCli.exe") { Copy-Item "$outDir\NoreaCli.exe" "$outDir\norea.exe" -Force }
 Set-Content -Path "$outDir\norea.cmd" -Value "@echo off`r`n`"%~dp0norea.exe`" %*" -Encoding ASCII
@@ -39,6 +43,8 @@ Copy-Item "$root\LICENSE" -Destination "$outDir\" -Force
 Copy-Item "$root\THIRD_PARTY_NOTICES.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_WINSCP_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_EVERYTHING_REA.md" -Destination "$outDir\" -Force
+Copy-Item "$root\ANALISI_TRILIUM_REA.md" -Destination "$outDir\" -Force
+Copy-Item "$root\ANALISI_FILES_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\CHANGELOG.md" -Destination "$outDir\" -Force -ErrorAction SilentlyContinue
 Copy-Item "$root\docs\TELEMETRIA.md" -Destination "$outDir\" -Force -ErrorAction SilentlyContinue
 
@@ -54,7 +60,9 @@ COME USARE LA SUITE SU QUESTO PC:
    - Oppure apri direttamente "NotepadREA.exe" per l'editor.
    - Apri "WinSCPREA.exe" per il client SFTP a due pannelli.
    - Apri "EverythingREA.exe" per la ricerca istantanea di file e cartelle.
-   - Dal terminale, "norea search report --root ." usa la stessa sintassi della finestra di ricerca.
+   - Apri "TriliumREA.exe" per la knowledge base gerarchica con note collegate e diario.
+   - Apri "FilesREA.exe" per il file manager multi-tab, doppio pannello e tag.
+   - Dal terminale, "norea search", "norea notes" e "norea files" usano i motori nativi.
 
 2. Requisiti:
    - Windows 10 o Windows 11 (x64).

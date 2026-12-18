@@ -55,6 +55,12 @@ static class Program
                 case "search":
                     return await EverythingSearchCli.RunAsync(args[1..]);
 
+                case "notes":
+                    return TriliumNotesCli.Run(args[1..]);
+
+                case "files":
+                    return FilesCli.Run(args[1..]);
+
                 default:
                     // Se l'argomento è un file esistente, aprilo direttamente in NotepadREA
                     if (File.Exists(args[0]))
@@ -267,10 +273,13 @@ Comandi Editor:
 Comandi Suite & Notifiche:
   notify <app> [msg] [--old v] [--new v]  Mostra la notifica desktop toast flyout
   list [--json] [--running]                Elenca le applicazioni NOREA e i processi attivi
-  launch <appId>                           Avvia un'applicazione (es. NotepadREA, WinSCPREA, EverythingREA)
+  launch <appId>                           Avvia un'applicazione (es. NotepadREA, WinSCPREA, EverythingREA, TriliumREA, FilesREA)
   status                                   Stato generale della suite
   search <query> [--root <dir>] [--limit <n>] [--json]
                                            Cerca file con la sintassi di EverythingREA
+  notes <list|search|show|add|daily>       Gestisce la knowledge base gerarchica di TriliumREA
+  files <ls|tags|tag|untag|tagged|zip|unzip>
+                                           Gestisce file, tag colorati e archivi ZIP di FilesREA
 
 Gestione SFTP agent-native:
   winscp <comando> [--json]               Siti, elenco remoto e trasferimenti SFTP

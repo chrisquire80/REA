@@ -236,6 +236,8 @@ public static partial class CatalogService
         !string.IsNullOrWhiteSpace(value) && !value.Contains("$(");
 
     static string GuessIconType(string id) =>
+        id.Contains("files", StringComparison.OrdinalIgnoreCase) || id.Contains("explorer", StringComparison.OrdinalIgnoreCase) ? "files" :
+        id.Contains("trilium", StringComparison.OrdinalIgnoreCase) || id.Contains("knowledge", StringComparison.OrdinalIgnoreCase) ? "knowledge" :
         id.Contains("note", StringComparison.OrdinalIgnoreCase) ? "notepad" :
         id.Contains("winscp", StringComparison.OrdinalIgnoreCase) || id.Contains("transfer", StringComparison.OrdinalIgnoreCase) ? "transfer" :
         id.Contains("everything", StringComparison.OrdinalIgnoreCase) || id.Contains("search", StringComparison.OrdinalIgnoreCase) ? "search" :
@@ -316,6 +318,42 @@ public static partial class CatalogService
                 [
                     new AnalysisRow { Label = "Target analizzato:", Value = "Everything.exe (PE32+, AMD64, 2,27 MB, Authenticode voidtools PTY LTD)" },
                     new AnalysisRow { Label = "Ricostruzione NOREA:", Value = "C# .NET 10 WinForms con indicizzazione parallela e cache locale" }
+                ]
+            }
+        },
+        new()
+        {
+            Id = "TriliumREA", Prefix = "Trilium", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v1.0.0",
+            Runtime = "Vault gerarchico AES-256 · .NET 10",
+            Tagline = "Knowledge base gerarchica e note collegate",
+            Description = "Ricostruzione nativa da zero basata sull'analisi statica di Trilium Notes 0.108.0.",
+            IconType = "knowledge", AccentHex = "#6DA9FF", ProjectPath = "TriliumREA", BinaryPath = @"dist\TriliumREA.exe",
+            AnalysisPath = "ANALISI_TRILIUM_REA.md", EstimatedSizeMb = 1.3, LastUpdatedText = "06 dic 2026", IsPlanned = false,
+            Analysis = new AnalysisSection
+            {
+                Title = "Esito analisi statica (Trilium Notes 0.108.0 x64)",
+                Rows =
+                [
+                    new AnalysisRow { Label = "Target analizzato:", Value = "trilium.exe (PE32+, AMD64, 238,5 MB + app.asar 142,6 MB, 494 MB Electron)" },
+                    new AnalysisRow { Label = "Ricostruzione NOREA:", Value = "C# .NET 10 WinForms nativo senza Electron con motore TriliumREA.Core" }
+                ]
+            }
+        },
+        new()
+        {
+            Id = "FilesREA", Prefix = "Files", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v1.0.0",
+            Runtime = "Multi-Tab & Dual-Pane · .NET 10",
+            Tagline = "File manager moderno con schede, doppio pannello e tag",
+            Description = "Ricostruzione nativa da zero ispirata a Files (files-community/Files v4.3).",
+            IconType = "files", AccentHex = "#6DA9FF", ProjectPath = "FilesREA", BinaryPath = @"dist\FilesREA.exe",
+            AnalysisPath = "ANALISI_FILES_REA.md", EstimatedSizeMb = 0.4, LastUpdatedText = "07 dic 2026", IsPlanned = false,
+            Analysis = new AnalysisSection
+            {
+                Title = "Esito analisi funzionale (Files App 4.3 · files-community)",
+                Rows =
+                [
+                    new AnalysisRow { Label = "Target analizzato:", Value = "Files v4.3 (files-community/Files, MIT, WinUI 3 / Windows App SDK)" },
+                    new AnalysisRow { Label = "Ricostruzione NOREA:", Value = "C# .NET 10 WinForms nativo con motore FilesREA.Core" }
                 ]
             }
         }
