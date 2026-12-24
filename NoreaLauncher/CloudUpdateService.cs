@@ -16,7 +16,17 @@ public sealed record CloudReleaseInfo(
     DateTime PublishedAt,
     string? AssetSha256 = null);
 
-public sealed record UpdateApplyResult(bool Success, string Message, bool RestartRequired = false);
+public sealed record UpdateApplyResult(
+    bool Success,
+    string Message,
+    bool RestartRequired = false,
+    string? PreservedBackupDir = null);
+
+public sealed record DeferredUpdateStatus(
+    bool Success,
+    string Message,
+    string? PreservedBackupDir,
+    DateTime RecordedUtc);
 
 public sealed record CloudUpdateCheck(CloudReleaseInfo? Release, int? StatusCode, string? Error)
 {
@@ -34,6 +44,7 @@ public static class CloudUpdateService
     private const long MaxArchiveBytes = 512L * 1024 * 1024;
     private const long MaxExpandedBytes = 1024L * 1024 * 1024;
     private const int MaxArchiveEntries = 10_000;
+    private static string DefaultDeferredStatusPath => Path.Combine(LauncherSettings.AppDataDir, "deferred-update-status.json");
 
     static CloudUpdateService()
     {
@@ -211,15 +222,43 @@ public static class CloudUpdateService
         string? expectedSha256 = null) =>
         Task.Run(() => ApplyUpdateArchive(archivePath, targetDir, expectedSha256));
 
-    public static UpdateApplyResult ApplyDeferredUpdate(string archivePath, string targetDir, string? expectedSha256, int parentProcessId, string stagingDir)
+    internal static UpdateApplyResult ApplyUpdateArchiveForTest(
+        string archivePath,
+        string targetDir,
+        string? expectedSha256,
+        Action<string>? onAfterFileApplied) =>
+        ApplyUpdateArchive(archivePath, targetDir, expectedSha256, onAfterFileApplied);
+
+    public static UpdateApplyResult ApplyDeferredUpdate(string archivePath, string targetDir, string? expectedSha256, int parentProcessId, string stagingDir) =>
+        ApplyDeferredUpdateCore(archivePath, targetDir, expectedSha256, parentProcessId, stagingDir, statusPath: null, launchAfter: true);
+
+    internal static UpdateApplyResult ApplyDeferredUpdateForTest(
+        string archivePath,
+        string targetDir,
+        string? expectedSha256,
+        int parentProcessId,
+        string stagingDir,
+        string statusPath,
+        bool launchAfter = false) =>
+        ApplyDeferredUpdateCore(archivePath, targetDir, expectedSha256, parentProcessId, stagingDir, statusPath, launchAfter);
+
+    private static UpdateApplyResult ApplyDeferredUpdateCore(
+        string archivePath,
+        string targetDir,
+        string? expectedSha256,
+        int parentProcessId,
+        string stagingDir,
+        string? statusPath,
+        bool launchAfter)
     {
         WaitForProcessExit(parentProcessId);
         UpdateApplyResult result;
         try
         {
             result = ApplyUpdateArchive(archivePath, targetDir, expectedSha256);
+            SaveDeferredUpdateStatus(result, statusPath);
             string launcher = Path.Combine(Path.GetFullPath(targetDir), "NoreaLauncher.exe");
-            if (File.Exists(launcher))
+            if (launchAfter && File.Exists(launcher))
             {
                 var start = new ProcessStartInfo(launcher) { UseShellExecute = true, WorkingDirectory = targetDir };
                 start.ArgumentList.Add("--cleanup-update");
@@ -235,6 +274,72 @@ public static class CloudUpdateService
         }
     }
 
+    public static void SaveDeferredUpdateStatus(UpdateApplyResult result, string? statusPath = null)
+    {
+        string path = statusPath ?? DefaultDeferredStatusPath;
+        try
+        {
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            var payload = new DeferredUpdateStatus(
+                result.Success,
+                result.Message,
+                result.PreservedBackupDir,
+                DateTime.UtcNow);
+            string temp = path + $".{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(temp, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+                LauncherSettings.ReplaceFile(temp, path);
+            }
+            finally
+            {
+                LauncherSettings.DeleteTemporaryFile(temp);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Impossibile salvare lo stato dell'aggiornamento differito in {path}.", ex);
+        }
+    }
+
+    public static DeferredUpdateStatus? ConsumeDeferredUpdateStatus(string? statusPath = null)
+    {
+        string path = statusPath ?? DefaultDeferredStatusPath;
+        if (!File.Exists(path)) return null;
+
+        try
+        {
+            string json = File.ReadAllText(path);
+            return JsonSerializer.Deserialize<DeferredUpdateStatus>(json);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Impossibile leggere lo stato dell'aggiornamento differito da {path}.", ex);
+            return null;
+        }
+        finally
+        {
+            TryDeleteFile(path);
+        }
+    }
+
+    public static bool ShouldCleanupUpdateDirectory(string directoryPath)
+    {
+        try
+        {
+            string full = Path.GetFullPath(directoryPath);
+            string manifestPath = Path.Combine(full, "backup", "rollback-manifest.txt");
+            return !File.Exists(manifestPath);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static void WaitForProcessExit(int processId)
     {
         try
@@ -245,13 +350,18 @@ public static class CloudUpdateService
         catch (ArgumentException) { }
     }
 
-    private static UpdateApplyResult ApplyUpdateArchive(string archivePath, string targetDir, string? expectedSha256)
+    private static UpdateApplyResult ApplyUpdateArchive(
+        string archivePath,
+        string targetDir,
+        string? expectedSha256,
+        Action<string>? onAfterFileApplied = null)
     {
         string workDir = Path.Combine(Path.GetTempPath(), $"norea_update_{Guid.NewGuid():N}");
         string extractedDir = Path.Combine(workDir, "extracted");
         string backupDir = Path.Combine(workDir, "backup");
         var appliedFiles = new List<(string Destination, string? Backup)>();
         bool handedOff = false;
+        bool preserveBackups = false;
 
         try
         {
@@ -355,6 +465,7 @@ public static class CloudUpdateService
 
                     File.Move(temporaryDestination, destination, overwrite: true);
                     appliedFiles.Add((destination, backup));
+                    onAfterFileApplied?.Invoke(destination);
                 }
                 finally
                 {
@@ -397,15 +508,47 @@ public static class CloudUpdateService
 
             string message = $"Aggiornamento non applicato: {ex.Message}";
             if (rollbackErrors.Count > 0)
-                message += " Il rollback non è stato completato per: " + string.Join("; ", rollbackErrors);
+            {
+                preserveBackups = true;
+                try
+                {
+                    var manifestLines = new List<string>
+                    {
+                        $"Errore aggiornamento: {ex.Message}",
+                        $"Data UTC: {DateTime.UtcNow:O}",
+                        "Mappa backup:"
+                    };
+                    foreach (var file in appliedFiles)
+                        manifestLines.Add($"{file.Backup ?? "<nuovo>"} -> {file.Destination}");
+                    manifestLines.Add("Errori rollback:");
+                    manifestLines.AddRange(rollbackErrors);
+                    Directory.CreateDirectory(backupDir);
+                    File.WriteAllLines(Path.Combine(backupDir, "rollback-manifest.txt"), manifestLines);
+                }
+                catch (Exception manifestEx)
+                {
+                    Log.Warn($"Impossibile scrivere rollback-manifest.txt in {backupDir}.", manifestEx);
+                }
+
+                message += $" Il rollback non è stato completato per: {string.Join("; ", rollbackErrors)}. Backup conservati in: {backupDir}";
+                return new(false, message, false, backupDir);
+            }
             return new(false, message);
         }
         finally
         {
             if (!handedOff)
             {
-                try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); }
-                catch (Exception ex) { Log.Warn($"Impossibile eliminare i file temporanei {workDir}.", ex); }
+                if (preserveBackups)
+                {
+                    try { if (Directory.Exists(extractedDir)) Directory.Delete(extractedDir, recursive: true); }
+                    catch (Exception ex) { Log.Warn($"Impossibile eliminare la directory estratta {extractedDir}.", ex); }
+                }
+                else
+                {
+                    try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); }
+                    catch (Exception ex) { Log.Warn($"Impossibile eliminare i file temporanei {workDir}.", ex); }
+                }
             }
         }
     }

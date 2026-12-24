@@ -8,6 +8,31 @@ namespace NoreaLauncher;
 
 public sealed partial class MainForm
 {
+    void ShowPendingDeferredUpdateStatus()
+    {
+        var deferred = CloudUpdateService.ConsumeDeferredUpdateStatus();
+        if (deferred is null) return;
+
+        if (deferred.Success)
+        {
+            _infoBar.ShowMessage(deferred.Message, InfoBarControl.BarType.Success, _theme);
+        }
+        else if (!string.IsNullOrEmpty(deferred.PreservedBackupDir) && Directory.Exists(deferred.PreservedBackupDir))
+        {
+            string backupDir = deferred.PreservedBackupDir;
+            _infoBar.ShowMessage(
+                deferred.Message,
+                InfoBarControl.BarType.Error,
+                _theme,
+                actionText: "Apri backup",
+                action: () => Process.Start("explorer.exe", $"\"{backupDir}\""));
+        }
+        else
+        {
+            _infoBar.ShowMessage(deferred.Message, InfoBarControl.BarType.Error, _theme);
+        }
+    }
+
     async Task CheckCloudUpdatesAsync(bool manual = false)
     {
         if (!CatalogPolicy.ShouldCheckCloudUpdates(manual, _settings.CheckCloudUpdatesOnStartup))

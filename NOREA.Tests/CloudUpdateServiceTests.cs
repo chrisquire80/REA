@@ -115,6 +115,105 @@ public class CloudUpdateServiceTests
     }
 
     [Fact]
+    public void ApplyUpdateArchive_PreservesBackupsWhenRollbackAlsoFails()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"norea-update-test-{Guid.NewGuid():N}");
+        string target = Path.Combine(root, "install");
+        string archivePath = Path.Combine(root, "update.zip");
+        Directory.CreateDirectory(target);
+        string aPath = Path.Combine(target, "a.txt");
+        File.WriteAllText(aPath, "old-a");
+        Directory.CreateDirectory(Path.Combine(target, "z.txt"));
+        CreateArchive(archivePath, ("a.txt", "new-a"), ("z.txt", "cannot-replace-dir"));
+
+        FileStream? lockStream = null;
+        UpdateApplyResult? result = null;
+        try
+        {
+            result = CloudUpdateService.ApplyUpdateArchiveForTest(
+                archivePath,
+                target,
+                expectedSha256: null,
+                dest =>
+                {
+                    if (string.Equals(dest, aPath, StringComparison.OrdinalIgnoreCase))
+                        lockStream = File.Open(aPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                });
+
+            Assert.False(result.Success);
+            Assert.NotNull(result.PreservedBackupDir);
+            Assert.True(Directory.Exists(result.PreservedBackupDir));
+            Assert.Contains(result.PreservedBackupDir, result.Message, StringComparison.Ordinal);
+
+            string manifestFile = Path.Combine(result.PreservedBackupDir!, "rollback-manifest.txt");
+            Assert.True(File.Exists(manifestFile));
+            Assert.Contains("a.txt", File.ReadAllText(manifestFile), StringComparison.Ordinal);
+
+            string backupFile = Path.Combine(result.PreservedBackupDir!, "0");
+            Assert.True(File.Exists(backupFile));
+            Assert.Equal("old-a", File.ReadAllText(backupFile));
+        }
+        finally
+        {
+            lockStream?.Dispose();
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            if (result?.PreservedBackupDir is { } bDir)
+            {
+                string? workDir = Directory.GetParent(bDir)?.FullName;
+                if (!string.IsNullOrEmpty(workDir) && Directory.Exists(workDir))
+                    Directory.Delete(workDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void DeferredUpdate_PersistsErrorStatusForRestartAndProtectsBackupCleanup()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"norea-deferred-test-{Guid.NewGuid():N}");
+        string target = Path.Combine(root, "install");
+        string staging = Path.Combine(root, "staging");
+        string backup = Path.Combine(staging, "backup");
+        string archivePath = Path.Combine(root, "update.zip");
+        string statusPath = Path.Combine(root, "deferred-status.json");
+        Directory.CreateDirectory(target);
+        Directory.CreateDirectory(staging);
+        CreateArchive(archivePath, ("app.txt", "new"));
+
+        try
+        {
+            var result = CloudUpdateService.ApplyDeferredUpdateForTest(
+                archivePath,
+                target,
+                expectedSha256: new string('f', 64),
+                parentProcessId: int.MaxValue,
+                stagingDir: staging,
+                statusPath: statusPath,
+                launchAfter: false);
+
+            Assert.False(result.Success);
+            Assert.True(File.Exists(statusPath));
+
+            var consumed = CloudUpdateService.ConsumeDeferredUpdateStatus(statusPath);
+            Assert.NotNull(consumed);
+            Assert.False(consumed!.Success);
+            Assert.Contains("SHA-256", consumed.Message, StringComparison.OrdinalIgnoreCase);
+
+            // Consumato una volta sola: la seconda chiamata restituisce null
+            Assert.Null(CloudUpdateService.ConsumeDeferredUpdateStatus(statusPath));
+
+            // Verifica protezione cleanup: senza rollback-manifest.txt è pulibile, con il file viene protetto
+            Assert.True(CloudUpdateService.ShouldCleanupUpdateDirectory(staging));
+            Directory.CreateDirectory(backup);
+            File.WriteAllText(Path.Combine(backup, "rollback-manifest.txt"), "backup->dest");
+            Assert.False(CloudUpdateService.ShouldCleanupUpdateDirectory(staging));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task DownloadAndApplyUpdate_UsesHttpClientAndVerifiesDownloadedAsset()
     {
         string root = Path.Combine(Path.GetTempPath(), $"norea-update-test-{Guid.NewGuid():N}");

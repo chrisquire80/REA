@@ -124,6 +124,7 @@ public sealed partial class MainForm : Form
 
         ReloadCatalog();
         ApplyTheme();
+        ShowPendingDeferredUpdateStatus();
     }
 
     void OnFormKeyDown(object? sender, KeyEventArgs e)

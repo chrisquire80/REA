@@ -18,7 +18,12 @@ static class Program
                     args[1], args[2], string.IsNullOrWhiteSpace(args[3]) ? null : args[3], parentProcessId, args[5]);
                 if (!result.Success) Log.Error(result.Message);
             }
-            catch (Exception ex) { Log.Error("Impossibile completare l'aggiornamento differito.", ex); }
+            catch (Exception ex)
+            {
+                Log.Error("Impossibile completare l'aggiornamento differito.", ex);
+                CloudUpdateService.SaveDeferredUpdateStatus(
+                    new UpdateApplyResult(false, $"Aggiornamento differito fallito: {ex.Message}"));
+            }
             return;
         }
 
@@ -27,8 +32,15 @@ static class Program
             IsTemporaryUpdateDirectory(args[1]))
         {
             CloudUpdateService.WaitForProcessExit(updaterProcessId);
-            try { Directory.Delete(Path.GetFullPath(args[1]), recursive: true); }
-            catch (Exception ex) { Log.Warn($"Impossibile rimuovere i file temporanei dell'aggiornamento {args[1]}.", ex); }
+            if (CloudUpdateService.ShouldCleanupUpdateDirectory(args[1]))
+            {
+                try { Directory.Delete(Path.GetFullPath(args[1]), recursive: true); }
+                catch (Exception ex) { Log.Warn($"Impossibile rimuovere i file temporanei dell'aggiornamento {args[1]}.", ex); }
+            }
+            else
+            {
+                Log.Warn($"Backup di rollback rilevati in {args[1]}: pulizia saltata per consentire il recupero manuale.");
+            }
             args = [];
         }
 
