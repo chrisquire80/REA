@@ -85,7 +85,15 @@ internal sealed class MainForm : Form
     internal bool IsDualPaneActive => CurrentTab != null && !CurrentTab.Split.Panel2Collapsed;
     internal bool IsPreviewVisible => _previewVisible;
     internal ExplorerPaneControl? ActivePane => CurrentTab?.ActivePane;
+    internal ExplorerPaneControl? LeftPane => CurrentTab?.LeftPane;
+    internal ExplorerPaneControl? RightPane => CurrentTab?.RightPane;
     internal NoreaPalette CurrentPalette => _palette;
+
+    internal void TransferActiveSelection(bool move)
+    {
+        if (ActivePane is not null)
+            HandlePaneTransfer(ActivePane, ActivePane.GetSelectedEntries(), move);
+    }
     internal NoreaFluentButton NewTabButton => _btnNewTab;
     internal NoreaFluentButton DualPaneButton => _btnDualPane;
     internal NoreaFluentButton PreviewButton => _btnPreview;

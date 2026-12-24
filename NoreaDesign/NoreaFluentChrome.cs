@@ -496,6 +496,44 @@ public static class NoreaFluentChrome
                 g.DrawLine(pen, x + w * 0.28f, y + h * 0.62f, x + w * 0.44f, y + h * 0.50f);
                 g.DrawLine(pen, x + w * 0.50f, y + h * 0.62f, x + w * 0.72f, y + h * 0.62f);
                 break;
+            case "lock":
+                using (var body = GraphicsHelper.RoundRect(new RectangleF(x + w * 0.18f, y + h * 0.44f, w * 0.64f, h * 0.44f), Math.Max(1.5f, w * 0.10f)))
+                    g.DrawPath(pen, body);
+                g.DrawArc(pen, x + w * 0.30f, y + h * 0.12f, w * 0.40f, h * 0.48f, 180, 180);
+                g.FillEllipse(brush, x + w * 0.44f, y + h * 0.60f, w * 0.12f, h * 0.12f);
+                break;
+            case "unlock":
+                using (var uBody = GraphicsHelper.RoundRect(new RectangleF(x + w * 0.18f, y + h * 0.44f, w * 0.64f, h * 0.44f), Math.Max(1.5f, w * 0.10f)))
+                    g.DrawPath(pen, uBody);
+                g.DrawArc(pen, x + w * 0.30f, y + h * 0.12f, w * 0.40f, h * 0.48f, 180, 130);
+                g.FillEllipse(brush, x + w * 0.44f, y + h * 0.60f, w * 0.12f, h * 0.12f);
+                break;
+            case "save":
+                using (var sBox = GraphicsHelper.RoundRect(new RectangleF(x + w * 0.14f, y + h * 0.14f, w * 0.72f, h * 0.72f), Math.Max(1.5f, w * 0.08f)))
+                    g.DrawPath(pen, sBox);
+                g.DrawRectangle(pen, x + w * 0.30f, y + h * 0.14f, w * 0.38f, h * 0.24f);
+                g.DrawRectangle(pen, x + w * 0.26f, y + h * 0.56f, w * 0.48f, h * 0.30f);
+                break;
+            case "calendar":
+                using (var cBox = GraphicsHelper.RoundRect(new RectangleF(x + w * 0.12f, y + h * 0.22f, w * 0.76f, h * 0.66f), Math.Max(1.5f, w * 0.08f)))
+                    g.DrawPath(pen, cBox);
+                g.DrawLine(pen, x + w * 0.12f, y + h * 0.42f, x + w * 0.88f, y + h * 0.42f);
+                g.DrawLine(pen, x + w * 0.32f, y + h * 0.12f, x + w * 0.32f, y + h * 0.28f);
+                g.DrawLine(pen, x + w * 0.68f, y + h * 0.12f, x + w * 0.68f, y + h * 0.28f);
+                break;
+            case "upload":
+                g.DrawLine(pen, x + w * 0.50f, y + h * 0.72f, x + w * 0.50f, y + h * 0.20f);
+                g.DrawLine(pen, x + w * 0.28f, y + h * 0.40f, x + w * 0.50f, y + h * 0.18f);
+                g.DrawLine(pen, x + w * 0.72f, y + h * 0.40f, x + w * 0.50f, y + h * 0.18f);
+                g.DrawLine(pen, x + w * 0.18f, y + h * 0.84f, x + w * 0.82f, y + h * 0.84f);
+                break;
+            case "vault":
+                using (var vBox = GraphicsHelper.RoundRect(new RectangleF(x + w * 0.12f, y + h * 0.16f, w * 0.76f, h * 0.68f), Math.Max(1.5f, w * 0.10f)))
+                    g.DrawPath(pen, vBox);
+                g.DrawEllipse(pen, x + w * 0.36f, y + h * 0.36f, w * 0.28f, h * 0.28f);
+                g.DrawLine(pen, x + w * 0.50f, y + h * 0.30f, x + w * 0.50f, y + h * 0.38f);
+                g.DrawLine(pen, x + w * 0.50f, y + h * 0.62f, x + w * 0.50f, y + h * 0.70f);
+                break;
         }
     }
 

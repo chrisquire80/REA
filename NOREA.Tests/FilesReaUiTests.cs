@@ -115,4 +115,89 @@ public class FilesReaUiTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void FilesRea3_RealFileOps_CopyMoveRenameTabsAndDualPane()
+    {
+        string tempDir = Directory.CreateTempSubdirectory("norea3-files-ops-").FullName;
+        try
+        {
+            string tagStorePath = Path.Combine(tempDir, "tags.json");
+            string srcDir = Path.Combine(tempDir, "src");
+            string dstDir = Path.Combine(tempDir, "dst");
+            string moveDir = Path.Combine(tempDir, "dst_move");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(dstDir);
+            Directory.CreateDirectory(moveDir);
+
+            string alphaPath = Path.Combine(srcDir, "alpha.txt");
+            string betaPath = Path.Combine(srcDir, "beta.md");
+            File.WriteAllText(alphaPath, "Contenuto sintetico alpha per collaudo FilesREA 3.0.");
+            File.WriteAllText(betaPath, "# Beta\nFile da rinominare.");
+            string alphaHash = FileExplorerService.ComputeSha256(alphaPath);
+
+            var store = new FileTagStore(tagStorePath);
+            var tag = store.Tags.FirstOrDefault(t => t.Name.Equals("Lavoro", StringComparison.OrdinalIgnoreCase))
+                ?? store.CreateTag("Lavoro", "#6DA9FF");
+            Assert.True(store.AssignTag(alphaPath, tag.Id));
+
+            RunSta(() =>
+            {
+                using var form = new FilesREA.MainForm(srcDir, store, NoreaStyles.Dark)
+                {
+                    Opacity = 0,
+                    ShowInTaskbar = false
+                };
+                form.Show();
+                Application.DoEvents();
+
+                // Tabs
+                Assert.Equal(1, form.TabCount);
+                form.AddNewTab(dstDir);
+                Assert.Equal(2, form.TabCount);
+                form.CloseCurrentTab();
+                Assert.Equal(1, form.TabCount);
+
+                // Dual pane
+                form.ToggleDualPane();
+                Assert.True(form.IsDualPaneActive);
+                form.RightPane!.NavigateTo(dstDir);
+                Assert.Equal(0, form.RightPane.EntryCount);
+
+                // Real copy between panes
+                Assert.True(form.LeftPane!.SelectEntryByName("alpha.txt"));
+                form.TransferActiveSelection(move: false);
+                string copiedAlpha = Path.Combine(dstDir, "alpha.txt");
+                Assert.True(File.Exists(alphaPath));
+                Assert.True(File.Exists(copiedAlpha));
+                Assert.Equal(alphaHash, FileExplorerService.ComputeSha256(copiedAlpha));
+                Assert.Equal(1, form.RightPane.EntryCount);
+
+                // Real rename preserving folder state
+                string renamedBeta = FileExplorerService.RenameEntry(betaPath, "beta_rinominato.md", store);
+                form.LeftPane.Reload();
+                Assert.False(File.Exists(betaPath));
+                Assert.True(File.Exists(renamedBeta));
+                Assert.True(form.LeftPane.SelectEntryByName("beta_rinominato.md"));
+
+                // Real move between panes preserving tag association
+                form.RightPane.NavigateTo(moveDir);
+                Assert.True(form.LeftPane.SelectEntryByName("alpha.txt"));
+                form.TransferActiveSelection(move: true);
+                string movedAlpha = Path.Combine(moveDir, "alpha.txt");
+                Assert.False(File.Exists(alphaPath));
+                Assert.True(File.Exists(movedAlpha));
+                Assert.Equal(alphaHash, FileExplorerService.ComputeSha256(movedAlpha));
+
+                var tagged = FileExplorerService.ListTaggedEntries(new FileTagStore(tagStorePath), tag.Name);
+                Assert.Contains(tagged, e => string.Equals(Path.GetFullPath(e.FullPath), Path.GetFullPath(movedAlpha), StringComparison.OrdinalIgnoreCase));
+
+                form.Close();
+            });
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }
