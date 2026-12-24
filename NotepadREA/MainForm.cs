@@ -53,6 +53,7 @@ public sealed partial class MainForm : Form
     internal FindPanel FindPanelControl => _findPanel;
     internal TabStrip TabStripControl => _strip;
     internal bool SaveDocument(Document doc) => Save(doc);
+    internal bool CloseDocumentForTest(Document doc) => CloseDocument(doc, ask: false);
     internal void TriggerSnapshotSync() => SnapshotNow(synchronous: true);
     internal void SetThemeByName(string name) { _settings.ThemeName = name; ApplyTheme(); }
     internal void ToggleExplorer() { _settings.ShowExplorer = !_settings.ShowExplorer; ApplyViewSettings(); }
@@ -396,10 +397,17 @@ public sealed partial class MainForm : Form
         };
 
         var help = Sub("&?",
-            Item("Informazioni su NotepadREA...", () => MessageBox.Show(this,
-                "NotepadREA 2.0\n\nEditor di testo ricostruito da zero partendo dall'analisi statica (REA) di Notepad++ 8.9.8.1 portable.\n" +
-                "Motore di editing: Scintilla + Lexilla (gli stessi componenti identificati nel binario originale).\n\n" +
-                "Non contiene codice di Notepad++.", "Informazioni", MessageBoxButtons.OK, MessageBoxIcon.Information), Keys.F1));
+            Item("Informazioni su NotepadREA...", () =>
+            {
+                var infoVer = typeof(MainForm).Assembly
+                    .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+                    .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+                    .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0-rc.1";
+                MessageBox.Show(this,
+                    $"NotepadREA v{infoVer}\n\nEditor di testo ricostruito da zero partendo dall'analisi statica (REA) di Notepad++ 8.9.8.1 portable.\n" +
+                    "Motore di editing: Scintilla + Lexilla (gli stessi componenti identificati nel binario originale).\n\n" +
+                    "Non contiene codice di Notepad++.", "Informazioni", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }, Keys.F1));
 
         _menu.Items.AddRange([file, edit, search, view, _encMenu, _langMenu, settings, macro, tools, window, help]);
         edit.DropDownOpening += (_, _) => _miReadOnly.Checked = Current?.IsReadOnly == true;

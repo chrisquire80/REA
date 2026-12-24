@@ -323,4 +323,105 @@ public sealed class NotepadReaUiTests
             try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void NotepadRea3_StressOpenCloseDuringAsyncOperations_ZeroScintillaCrashes()
+    {
+        string tempRoot = Directory.CreateTempSubdirectory("norea3-np-stress-").FullName;
+        string? prevDir = Environment.GetEnvironmentVariable("NOTEPADREA_SETTINGS_DIR");
+        try
+        {
+            Environment.SetEnvironmentVariable("NOTEPADREA_SETTINGS_DIR", Path.Combine(tempRoot, "cfg"));
+            string repoDir = Path.Combine(tempRoot, "repo");
+            Directory.CreateDirectory(repoDir);
+
+            // Initialize a real git repository so GitGutter.UpdateGutterAsync spawns `git diff`
+            static void RunGit(string wd, string args)
+            {
+                using var p = Process.Start(new ProcessStartInfo("git", args)
+                {
+                    WorkingDirectory = wd,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                });
+                p?.WaitForExit(10_000);
+            }
+            RunGit(repoDir, "init -q");
+            RunGit(repoDir, "config user.email norea@test.local");
+            RunGit(repoDir, "config user.name NoreaTest");
+
+            var files = new List<string>();
+            for (int i = 0; i < 10; i++)
+            {
+                string path = Path.Combine(repoDir, $"stress_{i}.cs");
+                int targetBytes = 50_000 + (i * 150_000);
+                var sb = new StringBuilder(targetBytes + 1024);
+                int ln = 0;
+                while (sb.Length < targetBytes)
+                {
+                    sb.Append("public sealed class StressType_").Append(i).Append('_').Append(ln)
+                      .Append(" { public string Value => \"item-").Append(ln).Append("\"; }\r\n");
+                    ln++;
+                }
+                File.WriteAllText(path, sb.ToString());
+                files.Add(path);
+            }
+            RunGit(repoDir, "add .");
+            RunGit(repoDir, "commit -q -m init");
+            // Modify files so `git diff` produces hunks for every open
+            foreach (var f in files)
+                File.AppendAllText(f, "\r\n// modified for git gutter stress\r\npublic class Extra {}\r\n");
+
+            RunSta(() =>
+            {
+                var themes = new[] { Theme.Light, Theme.Dark, Theme.HighContrast };
+                for (int iter = 0; iter < 20; iter++)
+                {
+                    var pending = new List<Task<NotepadREA.Document?>>();
+                    using (var form = new NotepadREA.MainForm([], previewMode: true)
+                    {
+                        Opacity = 0,
+                        ShowInTaskbar = false,
+                        SuppressMessageBoxes = true
+                    })
+                    {
+                        form.Show();
+                        Application.DoEvents();
+
+                        // Fire concurrent async opens without awaiting immediately
+                        for (int k = 0; k < 5; k++)
+                        {
+                            string target = files[(iter + k) % files.Count];
+                            pending.Add(form.OpenFileAsync(target));
+                        }
+
+                        Application.DoEvents();
+
+                        // Rapidly close documents while loads & git diff are still in flight
+                        foreach (var openDoc in form.OpenDocuments.ToList())
+                            form.CloseDocumentForTest(openDoc);
+
+                        // Switch themes & trigger snapshot while background tasks run
+                        form.HighContrastOverride = (iter % 3 == 2);
+                        form.SetThemeByName(themes[iter % themes.Length].Name);
+                        form.TriggerSnapshotSync();
+
+                        // Close and dispose while remaining async tasks may still be running
+                        form.Close();
+                    }
+
+                    // Drain all launched tasks and verify zero unhandled faults
+                    var all = Task.WhenAll(pending);
+                    WaitTask(all, timeoutSeconds: 20);
+                }
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("NOTEPADREA_SETTINGS_DIR", prevDir);
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

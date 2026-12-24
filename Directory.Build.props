@@ -1,11 +1,10 @@
 <Project>
   <!--
-    Versione unica della suite, allineata al tag di release.
-    Un progetto può sovrascriverla con un proprio elemento Version
-    (WinSCPREA 1.0.2, EverythingREA 1.0.0 e le librerie Core).
+    Versione unica della suite NOREA, allineata al tag di release candidato.
+    Tutte le applicazioni e librerie Core ereditano NoreaSuiteVersion.
   -->
   <PropertyGroup>
-    <NoreaSuiteVersion>2.6.4</NoreaSuiteVersion>
+    <NoreaSuiteVersion>3.0.0-rc.1</NoreaSuiteVersion>
     <Version>$(NoreaSuiteVersion)</Version>
     <Company>Christian Robecchi</Company>
     <Copyright>Copyright (c) 2026 Christian Robecchi</Copyright>

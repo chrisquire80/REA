@@ -93,7 +93,13 @@ jobs:
                 "NoreaLauncher.exe",
                 "WinSCPREA.exe",
                 "EverythingREA.exe",
+                "TriliumREA.exe",
+                "FilesREA.exe",
+                "SettleREA.exe",
+                "NoreaCli.exe",
                 "norea.exe",
+                "norea_catalog.json",
+                "CHANGELOG.md",
                 "installa_associazioni.ps1",
                 "LICENSE")) {
               if ($names -notcontains $required) { throw "Manca $required nel pacchetto portatile." }

@@ -35,6 +35,11 @@ public class LauncherUtilTests
     [InlineData("v1.5.0", "1.5.0", 0)]
     [InlineData("2.1.0", "2.0.9", 1)]
     [InlineData("v2.0.0.1", "v2.0.0", 1)]
+    [InlineData("3.0.0-rc.1", "2.6.4", 1)]
+    [InlineData("3.0.0-rc.1", "3.0.0", -1)]
+    [InlineData("3.0.0-rc.2", "3.0.0-rc.1", 1)]
+    [InlineData("3.0.0-rc.10", "3.0.0-rc.2", 1)]
+    [InlineData("3.0.0-pilot.1", "3.0.0-rc.1", -1)]
     public void CompareVersions_ComparesSemantically(string v1, string v2, int expectedSign)
     {
         int result = LauncherUtil.CompareVersions(v1, v2);

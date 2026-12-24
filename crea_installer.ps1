@@ -1,4 +1,4 @@
-# Manifest winget e, su Windows con il Windows SDK, un pacchetto MSIX.
+﻿# Manifest winget e, su Windows con il Windows SDK, un pacchetto MSIX.
 # Senza segreti di firma l'MSIX resta non firmato e si chiama NOREA_Suite_unsigned.msix:
 # Windows non lo installa con un doppio clic. Per provarlo in locale: -SelfSigned.
 param(
@@ -28,10 +28,11 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
         }
     }
 }
-if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw "Versione non valida: $Version" }
-$identityVersion = if ($Version.Split('.').Count -eq 3) { "$Version.0" } else { $Version }
+if ($Version -notmatch '^(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[0-9A-Za-z.-]+)?$') { throw "Versione non valida: $Version" }
+$numericVersion = $Matches[1]
+$identityVersion = if ($numericVersion.Split('.').Count -eq 3) { "$numericVersion.0" } else { $numericVersion }
 if ([string]::IsNullOrWhiteSpace($Tag)) {
-    $Tag = if ([string]::IsNullOrWhiteSpace($env:NOREA_RELEASE_TAG)) { "v$($Version.Split('.')[0..2] -join '.')" } else { $env:NOREA_RELEASE_TAG }
+    $Tag = if ([string]::IsNullOrWhiteSpace($env:NOREA_RELEASE_TAG)) { "v$Version" } else { $env:NOREA_RELEASE_TAG }
 }
 $repo = if ([string]::IsNullOrWhiteSpace($env:GITHUB_REPOSITORY)) { "chrisquire80/REA" } else { $env:GITHUB_REPOSITORY }
 if (-not (Test-Path -LiteralPath $ZipPath)) { throw "Zip non trovato: $ZipPath" }

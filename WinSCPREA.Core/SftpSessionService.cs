@@ -9,6 +9,8 @@ public sealed class SftpSessionService : IDisposable
     private SftpClient? _client;
     private PrivateKeyFile? _privateKeyFile;
 
+    internal Action<string>? BeforeRemoteRenameForTest { get; set; }
+
     public bool IsConnected => _client?.IsConnected == true;
     public string? ServerVersion => _client?.ConnectionInfo.ServerVersion;
 
@@ -74,7 +76,7 @@ public sealed class SftpSessionService : IDisposable
             string fullPath = Path.GetFullPath(path);
             string name = Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             string destination = CombineRemote(targetDirectory, name);
-            UploadPath(client, fullPath, destination, progress, ct);
+            UploadPath(client, fullPath, destination, progress, ct, BeforeRemoteRenameForTest);
         }
     }, ct);
 
@@ -100,9 +102,18 @@ public sealed class SftpSessionService : IDisposable
     public Task RenameAsync(string oldPath, string newPath) => Task.Run(() =>
     {
         var client = RequireClient();
+        string source = NormalizeRemote(oldPath);
         string target = NormalizeRemote(newPath);
         if (client.Exists(target)) throw new IOException($"Esiste già un elemento con il nome {target}.");
-        client.RenameFile(NormalizeRemote(oldPath), target);
+        BeforeRemoteRenameForTest?.Invoke(target);
+        try
+        {
+            client.RenameFile(source, target, isPosix: false);
+        }
+        catch (SshException) when (client.Exists(target))
+        {
+            throw new IOException($"Esiste già un elemento con il nome {target}.");
+        }
     });
 
     public Task DeleteAsync(RemoteFileEntry entry) => Task.Run(() => DeletePath(RequireClient(), entry.FullPath, entry.IsDirectory));
@@ -129,7 +140,7 @@ public sealed class SftpSessionService : IDisposable
         ? _client!
         : throw new InvalidOperationException("La session SFTP non è connessa.");
 
-    private static void UploadPath(SftpClient client, string localPath, string remotePath, Action<string, ulong>? progress, CancellationToken ct)
+    private static void UploadPath(SftpClient client, string localPath, string remotePath, Action<string, ulong>? progress, CancellationToken ct, Action<string>? beforeRename = null)
     {
         ct.ThrowIfCancellationRequested();
         var attributes = File.GetAttributes(localPath);
@@ -143,7 +154,7 @@ public sealed class SftpSessionService : IDisposable
             {
                 ct.ThrowIfCancellationRequested();
                 string name = Path.GetFileName(child.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-                UploadPath(client, child, CombineRemote(remotePath, name), progress, ct);
+                UploadPath(client, child, CombineRemote(remotePath, name), progress, ct, beforeRename);
             }
             return;
         }
@@ -177,9 +188,10 @@ public sealed class SftpSessionService : IDisposable
             ct.ThrowIfCancellationRequested();
             if (client.Exists(remotePath))
                 throw new IOException($"Il file remoto esiste già e non è stato sovrascritto: {remotePath}");
+            beforeRename?.Invoke(remotePath);
             try
             {
-                client.RenameFile(stagingPath, remotePath);
+                client.RenameFile(stagingPath, remotePath, isPosix: false);
                 committed = true;
             }
             catch (SshException) when (client.Exists(remotePath))

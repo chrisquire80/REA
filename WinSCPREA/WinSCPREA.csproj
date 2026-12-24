@@ -12,8 +12,6 @@
     <TieredPGO>true</TieredPGO>
     <OptimizationPreference>Speed</OptimizationPreference>
     <SatelliteResourceLanguages>it;en</SatelliteResourceLanguages>
-    <!-- Versione di prodotto: sovrascrive NoreaSuiteVersion. -->
-    <Version>1.0.2</Version>
     <Product>WinSCPREA</Product>
     <AssemblyName>WinSCPREA</AssemblyName>
     <RootNamespace>WinSCPREA</RootNamespace>

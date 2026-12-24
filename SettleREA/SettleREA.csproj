@@ -12,8 +12,6 @@
     <TieredPGO>true</TieredPGO>
     <OptimizationPreference>Speed</OptimizationPreference>
     <SatelliteResourceLanguages>it;en</SatelliteResourceLanguages>
-    <!-- Versione di prodotto: sovrascrive NoreaSuiteVersion. -->
-    <Version>1.0.0</Version>
     <Product>SettleREA</Product>
     <AssemblyName>SettleREA</AssemblyName>
     <RootNamespace>SettleREA</RootNamespace>

@@ -248,13 +248,13 @@ public static partial class CatalogService
     [
         new()
         {
-            Id = "NotepadREA", Prefix = "Notepad", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v2.6.4",
+            Id = "NotepadREA", Prefix = "Notepad", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0-rc.1",
             Runtime = "Scintilla/Lexilla · .NET 10",
             Tagline = "Editor di testo e codice Scintilla/Lexilla",
             Description = "Ricostruzione completa da zero basata sull'analisi statica REA di Notepad++ 8.9.8.1.",
             IconType = "notepad", AccentHex = "#60A5FA", ProjectPath = "NotepadREA", BinaryPath = @"dist\NotepadREA.exe",
             AnalysisPath = "ANALISI_REA.md", InstallScript = "installa_associazioni.ps1", UninstallScript = "rimuovi_associazioni.ps1",
-            EstimatedSizeMb = 53.7, LastUpdatedText = "10 nov 2026", IsPlanned = false,
+            EstimatedSizeMb = 6.5, LastUpdatedText = "25 dic 2026", IsPlanned = false,
             Analysis = new AnalysisSection
             {
                 Title = "Esito Analisi Statica (Notepad++ 8.9.8.1 Portable)",
@@ -269,12 +269,12 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "WinSCPREA", Prefix = "WinSCP", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v1.0.2",
+            Id = "WinSCPREA", Prefix = "WinSCP", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0-rc.1",
             Runtime = "SSH.NET · .NET 10",
             Tagline = "Client SFTP e file manager a due pannelli",
             Description = "Ricostruzione nativa da zero basata sull'analisi statica di WinSCP 6.7.1.",
             IconType = "transfer", AccentHex = "#6DA9FF", ProjectPath = "WinSCPREA", BinaryPath = @"dist\WinSCPREA.exe",
-            AnalysisPath = "ANALISI_WINSCP_REA.md", EstimatedSizeMb = 6.0, LastUpdatedText = "18 nov 2026", IsPlanned = false,
+            AnalysisPath = "ANALISI_WINSCP_REA.md", EstimatedSizeMb = 6.0, LastUpdatedText = "25 dic 2026", IsPlanned = false,
             Analysis = new AnalysisSection
             {
                 Title = "Esito Analisi Statica (WinSCP 6.7.1)",
@@ -306,12 +306,12 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "EverythingREA", Prefix = "Everything", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v1.0.0",
+            Id = "EverythingREA", Prefix = "Everything", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0-rc.1",
             Runtime = "Indicizzazione parallela · .NET 10",
             Tagline = "Motore di ricerca istantanea file e cartelle",
             Description = "Ricostruzione nativa da zero basata sull'analisi statica di Everything 1.4.1.1032.",
             IconType = "search", AccentHex = "#6DA9FF", ProjectPath = "EverythingREA", BinaryPath = @"dist\EverythingREA.exe",
-            AnalysisPath = "ANALISI_EVERYTHING_REA.md", EstimatedSizeMb = 1.2, LastUpdatedText = "25 nov 2026", IsPlanned = false,
+            AnalysisPath = "ANALISI_EVERYTHING_REA.md", EstimatedSizeMb = 1.2, LastUpdatedText = "25 dic 2026", IsPlanned = false,
             Analysis = new AnalysisSection
             {
                 Title = "Esito analisi statica (Everything 1.4.1.1032 x64)",
@@ -324,12 +324,12 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "TriliumREA", Prefix = "Trilium", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v1.0.0",
+            Id = "TriliumREA", Prefix = "Trilium", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0-rc.1",
             Runtime = "Vault gerarchico AES-256 · .NET 10",
             Tagline = "Knowledge base gerarchica e note collegate",
             Description = "Ricostruzione nativa da zero basata sull'analisi statica di Trilium Notes 0.108.0.",
             IconType = "knowledge", AccentHex = "#6DA9FF", ProjectPath = "TriliumREA", BinaryPath = @"dist\TriliumREA.exe",
-            AnalysisPath = "ANALISI_TRILIUM_REA.md", EstimatedSizeMb = 1.3, LastUpdatedText = "06 dic 2026", IsPlanned = false,
+            AnalysisPath = "ANALISI_TRILIUM_REA.md", EstimatedSizeMb = 1.3, LastUpdatedText = "25 dic 2026", IsPlanned = false,
             Analysis = new AnalysisSection
             {
                 Title = "Esito analisi statica (Trilium Notes 0.108.0 x64)",
@@ -342,12 +342,12 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "FilesREA", Prefix = "Files", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v1.0.0",
+            Id = "FilesREA", Prefix = "Files", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0-rc.1",
             Runtime = "Multi-Tab & Dual-Pane · .NET 10",
             Tagline = "File manager moderno con schede, doppio pannello e tag",
             Description = "Ricostruzione nativa da zero ispirata a Files (files-community/Files v4.3).",
             IconType = "files", AccentHex = "#6DA9FF", ProjectPath = "FilesREA", BinaryPath = @"dist\FilesREA.exe",
-            AnalysisPath = "ANALISI_FILES_REA.md", EstimatedSizeMb = 0.4, LastUpdatedText = "07 dic 2026", IsPlanned = false,
+            AnalysisPath = "ANALISI_FILES_REA.md", EstimatedSizeMb = 0.4, LastUpdatedText = "25 dic 2026", IsPlanned = false,
             Analysis = new AnalysisSection
             {
                 Title = "Esito analisi funzionale (Files App 4.3 · files-community)",
@@ -360,12 +360,12 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "SettleREA", Prefix = "Settle", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v1.0.0",
+            Id = "SettleREA", Prefix = "Settle", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0-rc.1",
             Runtime = "Markdown + Auto-Kanban + MCP · .NET 10",
             Tagline = "Alternativa local-first a Notion su file .md con Tabelle, Kanban e Git",
             Description = "Ricostruzione nativa da zero ispirata a Settle (XDA Developers, Nolen Jonker).",
             IconType = "board", AccentHex = "#6DA9FF", ProjectPath = "SettleREA", BinaryPath = @"dist\SettleREA.exe",
-            AnalysisPath = "ANALISI_SETTLE_REA.md", EstimatedSizeMb = 0.3, LastUpdatedText = "24 dic 2026", IsPlanned = false,
+            AnalysisPath = "ANALISI_SETTLE_REA.md", EstimatedSizeMb = 0.3, LastUpdatedText = "25 dic 2026", IsPlanned = false,
             Analysis = new AnalysisSection
             {
                 Title = "Esito analisi architetturale (Settle · XDA Developers)",

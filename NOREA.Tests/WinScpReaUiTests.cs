@@ -141,7 +141,18 @@ class IsolatedSftpInterface(paramiko.SFTPServerInterface):
 
     def rename(self, oldpath, newpath):
         try:
-            os.rename(self._realpath(oldpath), self._realpath(newpath))
+            src = self._realpath(oldpath)
+            dst = self._realpath(newpath)
+            if os.path.exists(dst):
+                return paramiko.SFTP_FAILURE
+            os.rename(src, dst)
+            return paramiko.SFTP_OK
+        except OSError as e:
+            return paramiko.SFTPServer.convert_errno(e.errno)
+
+    def posix_rename(self, oldpath, newpath):
+        try:
+            os.replace(self._realpath(oldpath), self._realpath(newpath))
             return paramiko.SFTP_OK
         except OSError as e:
             return paramiko.SFTPServer.convert_errno(e.errno)
@@ -728,6 +739,80 @@ if __name__ == "__main__":
         finally
         {
             Environment.SetEnvironmentVariable("WINSCPREA_SETTINGS_PATH", prevSettings);
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task WinScpRea3_IsolatedSftp_RemoteRenameAndUpload_AreNoOverwriteEvenWhenFileAppearsBetweenExistsAndRename()
+    {
+        string tempRoot = Directory.CreateTempSubdirectory("norea3-winscp-toctou-").FullName;
+        try
+        {
+            string localDir = Path.Combine(tempRoot, "local");
+            string remoteDir = Path.Combine(tempRoot, "remote");
+            string scriptPath = Path.Combine(tempRoot, "sftp_srv.py");
+            string keyFile = Path.Combine(tempRoot, "host_key.pem");
+            Directory.CreateDirectory(localDir);
+            Directory.CreateDirectory(remoteDir);
+            File.WriteAllText(scriptPath, LocalSftpServerScript);
+
+            string localUpload = Path.Combine(localDir, "toctou_upload.bin");
+            File.WriteAllText(localUpload, "NEW_UPLOAD_CONTENT_MUST_NOT_OVERWRITE");
+            byte[] sentinelBytes = System.Text.Encoding.UTF8.GetBytes("TOCTOU_RACE_SENTINEL_KEEP_INTACT");
+
+            string remoteSrc = Path.Combine(remoteDir, "src_toctou.bin");
+            File.WriteAllText(remoteSrc, "ORIGINAL_SOURCE_CONTENT");
+            string remoteSrcHash = Sha256Hex(remoteSrc);
+
+            using var server = new LocalSftpServer(scriptPath, remoteDir, keyFile);
+            using var service = new SftpSessionService();
+            var req = new ConnectionRequest(new SiteProfile
+            {
+                Name = "ToctouTest",
+                Host = "127.0.0.1",
+                Port = server.Port,
+                Username = "testuser",
+                RemoteDirectory = "/",
+                Authentication = "Password"
+            }, "testpass123", "");
+            await service.ConnectAsync(req, (_, fp) => fp == server.FingerprintSha256);
+
+            // Case 1: Upload TOCTOU race (file appears between Exists and RenameFile)
+            string remoteUploadTarget = Path.Combine(remoteDir, "toctou_upload.bin");
+            string? expectedUploadSentinelHash = null;
+            service.BeforeRemoteRenameForTest = target =>
+            {
+                if (target == "/toctou_upload.bin")
+                {
+                    File.WriteAllBytes(remoteUploadTarget, sentinelBytes);
+                    expectedUploadSentinelHash = Sha256Hex(remoteUploadTarget);
+                }
+            };
+            await Assert.ThrowsAsync<IOException>(() => service.UploadAsync([localUpload], "/"));
+            Assert.NotNull(expectedUploadSentinelHash);
+            Assert.Equal(expectedUploadSentinelHash, Sha256Hex(remoteUploadTarget));
+            Assert.Empty(Directory.GetFiles(remoteDir, "*.part"));
+
+            // Case 2: RenameAsync TOCTOU race (target appears between Exists and RenameFile)
+            string remoteDst = Path.Combine(remoteDir, "dst_toctou.bin");
+            string? expectedDstSentinelHash = null;
+            service.BeforeRemoteRenameForTest = target =>
+            {
+                if (target == "/dst_toctou.bin")
+                {
+                    File.WriteAllBytes(remoteDst, sentinelBytes);
+                    expectedDstSentinelHash = Sha256Hex(remoteDst);
+                }
+            };
+            await Assert.ThrowsAsync<IOException>(() => service.RenameAsync("/src_toctou.bin", "/dst_toctou.bin"));
+            Assert.NotNull(expectedDstSentinelHash);
+            Assert.Equal(expectedDstSentinelHash, Sha256Hex(remoteDst));
+            Assert.True(File.Exists(remoteSrc));
+            Assert.Equal(remoteSrcHash, Sha256Hex(remoteSrc));
+        }
+        finally
+        {
             try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }

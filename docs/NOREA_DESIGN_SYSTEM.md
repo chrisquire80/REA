@@ -1,6 +1,12 @@
 # Sistema di design NOREA
 
-Questo documento definisce l'aspetto e i comportamenti comuni dei programmi NOREA. I token per le app Windows Forms sono implementati nel progetto `NoreaDesign` (`NoreaDesign/NoreaDesign.csproj`), referenziato da NoreaLauncher, NotepadREA, WinSCPREA e EverythingREA.
+Questo documento definisce l'aspetto e i comportamenti comuni dei programmi NOREA. I token e i controlli Fluent modernizzati per le app Windows Forms sono implementati nel progetto `NoreaDesign` (`NoreaDesign/NoreaDesign.csproj`), referenziato da tutte e sette le applicazioni della suite (`NoreaLauncher`, `NotepadREA`, `WinSCPREA`, `EverythingREA`, `TriliumREA`, `FilesREA`, `SettleREA`).
+
+## Componenti NoreaDesign 3.0
+
+- `NoreaFluentChrome`: cornice Windows 11 (title bar chiara/scura/alto contrasto), scrollbar scure native, icone vettoriali e calcolo contrasto WCAG.
+- `HighContrastPalette`: palette accessibile WCAG AAA attivata automaticamente con l'alto contrasto di Windows (o override esplicito).
+- Controlli condivisi: `NoreaFluentButton`, `NoreaCardPanel`, `NoreaSearchBox`, `NoreaPillBadge`, `NoreaExpanderCard`.
 
 ## Direzione visiva
 

@@ -129,7 +129,12 @@ public sealed class SettingsView : UserControl
             NoreaFluentChrome.DrawNoreaPrismLogo(e.Graphics, new RectangleF(0, S(6), S(30), S(30)), _theme.IsDark);
         };
         _titleLabel.Font = _titleFont;
-        string lVer = typeof(SettingsView).Assembly.GetName().Version?.ToString(3) ?? "3.0.0";
+        string lVer = typeof(SettingsView).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0]
+            ?? typeof(SettingsView).Assembly.GetName().Version?.ToString(3)
+            ?? "3.0.0-rc.1";
         _subLabel.Text = $"NOREA LAUNCHER v{lVer}";
         _subLabel.Font = _sectionFont;
         _headerBox.Controls.AddRange([_titleLabel, _subLabel]);

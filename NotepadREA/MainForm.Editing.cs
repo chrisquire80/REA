@@ -7,20 +7,21 @@ public sealed partial class MainForm
 {
     void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
+        _snapshotTimer.Stop();
         if (SnapshotActive)
         {
+            _closing = true;
             // Nessuna domanda: i buffer non salvati restano nei backup e tornano al prossimo avvio.
             SnapshotNow(synchronous: true);
         }
         else
         {
             foreach (var d in Docs.Where(d => d.IsModified).ToList())
-                if (!ConfirmClose(d)) { e.Cancel = true; return; }
+                if (!ConfirmClose(d)) { e.Cancel = true; _closing = false; UpdateSnapshotTimer(); return; }
+            _closing = true;
             foreach (var d in Docs) DeleteBackup(d);
             StoreSession(includeBackups: false);
         }
-        _closing = true;
-        _snapshotTimer.Stop();
         if (!_previewMode)
         {
             _settings.Maximized = WindowState == FormWindowState.Maximized;
