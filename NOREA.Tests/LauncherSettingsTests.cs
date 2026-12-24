@@ -25,6 +25,7 @@ public class LauncherSettingsTests
             Assert.Equal("owner/project", loaded.GitHubRepo);
             Assert.Equal(root, loaded.WorkspaceDir);
             Assert.True(loaded.CollectProcessTelemetry);
+            Assert.False(loaded.IncludePreReleases);
         }
         finally
         {

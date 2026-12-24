@@ -210,10 +210,14 @@ internal sealed class MainForm : Form
         _appIconBox.Paint += (_, e) =>
             NoreaFluentChrome.DrawVectorAppIcon(e.Graphics, new RectangleF(0, 0, _appIconBox.Width, _appIconBox.Height), "transfer", "#435BD2", _palette.IsDark);
         _brandLabel.Font = _brandFont;
+        string verTag = "v" + (typeof(MainForm).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0-rc.1");
         _versionBadge.Paint += (_, e) =>
         {
             NoreaFluentChrome.ConfigureGraphics(e.Graphics);
-            NoreaFluentChrome.DrawPill(e.Graphics, "v1.0.2", new RectangleF(0.5f, 0.5f, _versionBadge.Width - 1.5f, _versionBadge.Height - 1.5f), _palette.BadgeBg, _palette.BadgeFg, _badgeFont);
+            NoreaFluentChrome.DrawPill(e.Graphics, verTag, new RectangleF(0.5f, 0.5f, _versionBadge.Width - 1.5f, _versionBadge.Height - 1.5f), _palette.BadgeBg, _palette.BadgeFg, _badgeFont);
         };
         _connBadge.Paint += (_, e) =>
         {
@@ -552,7 +556,11 @@ internal sealed class MainForm : Form
             _appIconBox.Bounds = new Rectangle(padX, (headerH - S(26)) / 2, S(26), S(26));
             _brandLabel.Location = new Point(_appIconBox.Right + S(10), (headerH - _brandLabel.Height) / 2);
 
-            var badgeSz = TextRenderer.MeasureText("v1.0.2", _badgeFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            string verTag = "v" + (typeof(MainForm).Assembly
+                .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+                .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+                .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0-rc.1");
+            var badgeSz = TextRenderer.MeasureText(verTag, _badgeFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
             _versionBadge.Bounds = new Rectangle(_brandLabel.Right + S(8), (headerH - S(20)) / 2, badgeSz.Width + S(14), S(20));
 
             int rx = _headerPanel.ClientSize.Width - padX;

@@ -130,12 +130,19 @@ public sealed partial class MainForm
     {
         _inSettings = showSettings;
         _mainHost.Visible = !showSettings;
-        _settingsView.Visible = showSettings;
+        if (showSettings)
+        {
+            var sv = EnsureSettingsView();
+            sv.Visible = true;
+            sv.LoadFromSettings();
+        }
+        else if (_settingsView is not null)
+        {
+            _settingsView.Visible = false;
+        }
         _btnSettings.IsActive = showSettings;
         _searchBox.Enabled = !showSettings;
-        if (showSettings)
-            _settingsView.LoadFromSettings();
-        else
+        if (!showSettings)
             ReloadCatalog();
     }
 
@@ -143,7 +150,7 @@ public sealed partial class MainForm
     {
         _settings.Appearance = _theme.IsDark ? "Light" : "Dark";
         _settings.Save();
-        _settingsView.LoadFromSettings();
+        _settingsView?.LoadFromSettings();
         ApplyTheme();
     }
 

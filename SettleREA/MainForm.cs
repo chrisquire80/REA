@@ -23,7 +23,14 @@ internal sealed class MainForm : Form
     private readonly Panel _appIconBox = new();
     private readonly Label _brandLabel = new() { Text = "SettleREA", AutoSize = true, UseMnemonic = false };
     private readonly Panel _versionBadge = new() { AccessibleName = "Versione SettleREA" };
-    private readonly Label _versionTextSource = new() { Text = "v1.0.0", Visible = false };
+    private readonly Label _versionTextSource = new()
+    {
+        Text = "v" + (typeof(MainForm).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0-rc.1"),
+        Visible = false
+    };
     private readonly Dictionary<string, NoreaFluentButton> _viewTabs = [];
     private readonly NoreaSearchBox _searchBox = new() { PlaceholderText = "Cerca o status:In corso...", AccessibleName = "Cerca note e proprietà" };
     private readonly NoreaFluentButton _btnNewNote = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "plus", Text = "Nuova", AccessibleName = "Crea nuova nota Markdown" };

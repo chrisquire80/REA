@@ -50,8 +50,8 @@ public sealed partial class MainForm : Form
     readonly Label _emptySub = new() { Text = "Prova a modificare i filtri o la ricerca.", AutoSize = true, UseMnemonic = false };
     readonly NoreaFluentButton _btnResetFilters = new() { Kind = NoreaButtonKind.Secondary, Text = "Reimposta filtri", AccessibleName = "Reimposta filtri e ricerca" };
 
-    // Settings
-    readonly SettingsView _settingsView;
+    // Settings (lazy-initialized on first open to keep startup fast)
+    SettingsView? _settingsView;
 
     // Status Bar
     readonly Panel _statusBar = new() { Dock = DockStyle.Bottom };
@@ -76,7 +76,13 @@ public sealed partial class MainForm : Form
     bool _inSettings;
     bool _forceQuit;
 
-    public static string LauncherVersion => "v" + (typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "3.0.0");
+    public static string LauncherVersion =>
+        "v" + (typeof(MainForm).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0]
+            ?? typeof(MainForm).Assembly.GetName().Version?.ToString(3)
+            ?? "3.0.0-rc.1");
 
     // Internal accessors for automated UI/accessibility tests
     internal bool? HighContrastOverride { get; set; }
@@ -89,7 +95,7 @@ public sealed partial class MainForm : Form
     internal NoreaFluentButton ThemeButton => _btnTheme;
     internal NoreaFluentButton SettingsButton => _btnSettings;
     internal InfoBarControl NotificationBar => _infoBar;
-    internal SettingsView SettingsPanel => _settingsView;
+    internal SettingsView SettingsPanel => EnsureSettingsView();
     internal AppDetailView DetailPanel => _detailView;
     internal bool IsSettingsVisible => _inSettings;
     internal string ActiveFilter => _activeFilter;
@@ -130,14 +136,6 @@ public sealed partial class MainForm : Form
 
         ProcessTelemetryGate.Apply(_settings);
 
-        _settingsView = new SettingsView(_settings) { Visible = false };
-        _settingsView.DoneRequested += (_, _) => ToggleSettings(false);
-        _settingsView.QuitRequested += (_, _) => QuitApplication();
-        _settingsView.ThemeChanged += (_, _) => ApplyTheme();
-        _settingsView.CheckCloudUpdatesRequested += async (_, _) => await CheckCloudUpdatesAsync(manual: true);
-        _settingsView.TestFlyoutRequested += (_, _) => ShowUpdateFlyoutDemo();
-        _settingsView.SetupAiRequested += (_, _) => ConfigureAiBridge();
-
         if (_enableBackgroundServices)
         {
             _trayIcon = new NotifyIcon
@@ -169,13 +167,13 @@ public sealed partial class MainForm : Form
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         }
 
+        SuspendLayout();
         BuildHeader();
         BuildMasterDetail();
         BuildEmptyState();
         BuildStatusBar();
 
         Controls.Add(_mainHost);
-        Controls.Add(_settingsView);
         Controls.Add(_infoBar);
         Controls.Add(_headerPanel);
         Controls.Add(_statusBar);
@@ -184,12 +182,32 @@ public sealed partial class MainForm : Form
         HandleCreated += (_, _) => NoreaFluentChrome.ApplyWindows11Frame(this, _theme.Palette);
         Resize += (_, _) => LayoutChrome();
 
+        // Resolve theme BEFORE ReloadCatalog so sidebar items and detail view bind with final colors once.
+        _theme = ResolveActiveTheme(null);
         ReloadCatalog();
-        ApplyTheme();
+        ApplyTheme(_theme, skipDetailRebind: true);
         LayoutChrome();
+        ResumeLayout(true);
 
         if (_enableBackgroundServices)
             ShowPendingDeferredUpdateStatus();
+    }
+
+    SettingsView EnsureSettingsView()
+    {
+        if (_settingsView is not null) return _settingsView;
+        var sv = new SettingsView(_settings) { Visible = false };
+        sv.DoneRequested += (_, _) => ToggleSettings(false);
+        sv.QuitRequested += (_, _) => QuitApplication();
+        sv.ThemeChanged += (_, _) => ApplyTheme();
+        sv.CheckCloudUpdatesRequested += async (_, _) => await CheckCloudUpdatesAsync(manual: true);
+        sv.TestFlyoutRequested += (_, _) => ShowUpdateFlyoutDemo();
+        sv.SetupAiRequested += (_, _) => ConfigureAiBridge();
+        sv.SetTheme(_theme);
+        _settingsView = sv;
+        Controls.Add(sv);
+        Controls.SetChildIndex(sv, Controls.GetChildIndex(_mainHost));
+        return sv;
     }
 
     int S(int px) => (int)Math.Round(px * (DeviceDpi / 96f));

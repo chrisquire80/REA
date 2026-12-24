@@ -42,7 +42,7 @@ public sealed partial class MainForm
             _infoBar.ShowMessage("Verifica disponibilità aggiornamenti su GitHub...", InfoBarControl.BarType.Info, _theme);
         }
 
-        string currentVer = "v" + (typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "3.0.0");
+        string currentVer = LauncherVersion;
         var check = await CloudUpdateService.CheckForUpdatesAsync(_settings.GitHubRepo, currentVer, _settings.IncludePreReleases);
         if (check.NotFound)
         {

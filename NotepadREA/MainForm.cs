@@ -16,7 +16,7 @@ public sealed partial class MainForm : Form
     readonly Splitter _explorerSplitter = new() { Dock = DockStyle.Left, Width = 3 };
     readonly Panel _host = new() { Dock = DockStyle.Fill };
     readonly SplitContainer _mainSplit = new() { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterWidth = 6, Panel2Collapsed = true };
-    readonly TerminalPanel _terminal = new();
+    TerminalPanel? _terminal;
     readonly MiniMap _mini = new();
     readonly FindPanel _findPanel;
     readonly MenuStrip _menu = new() { RenderMode = ToolStripRenderMode.ManagerRenderMode, Padding = new Padding(4, 2, 0, 2) };
@@ -42,6 +42,8 @@ public sealed partial class MainForm : Form
     bool _checkingDisk, _closing;
     readonly bool _previewMode;
     FormWindowState _preFullScreenState;
+    Theme? _lastToolbarTheme;
+    int _lastToolbarDpi;
 
     // Internal test/diagnostics hooks
     internal bool? HighContrastOverride { get; set; }
@@ -83,6 +85,7 @@ public sealed partial class MainForm : Form
         if (!previewMode && _settings.Bounds is { } b && SystemInformation.VirtualScreen.IntersectsWith(b)) { StartPosition = FormStartPosition.Manual; Bounds = b; }
         if (!previewMode && _settings.Maximized) WindowState = FormWindowState.Maximized;
 
+        SuspendLayout();
         _findPanel = new FindPanel(() => Current?.Editor);
 
         BuildMenu();
@@ -91,8 +94,6 @@ public sealed partial class MainForm : Form
         foreach (ToolStripStatusLabel l in _status.Items) l.Padding = new Padding(8, 0, 8, 0);
 
         _mainSplit.Panel1.Controls.Add(_host);
-        _mainSplit.Panel2.Controls.Add(_terminal);
-        _terminal.CloseRequested += (_, _) => ToggleTerminal();
 
         _explorer.FileActivated += async (_, filePath) => await OpenFileAsync(filePath);
         _explorer.CloseRequested += (_, _) => { _settings.ShowExplorer = false; ApplyViewSettings(); };
@@ -108,6 +109,7 @@ public sealed partial class MainForm : Form
         Controls.Add(_menu);
         Controls.Add(_status);
         MainMenuStrip = _menu;
+        ResumeLayout(true);
 
         _strip.SelectedChanged += (_, _) => OnActiveDocChanged();
         _strip.CloseRequested += (_, d) => CloseDocument(d);
@@ -453,14 +455,20 @@ public sealed partial class MainForm : Form
 
     void RefreshToolbarIcons()
     {
-        int px = (int)Math.Round(18 * DeviceDpi / 96.0);
-        _toolbar.ImageScalingSize = new Size(px, px);
-        var color = CurrentTheme.UiFore;
-        foreach (var b in _toolbar.Items.OfType<ToolStripButton>())
+        var t = CurrentTheme;
+        if (_lastToolbarTheme != t || _lastToolbarDpi != DeviceDpi)
         {
-            var old = b.Image;
-            b.Image = Icons.Render((char)b.Tag!, color, px);
-            old?.Dispose();
+            _lastToolbarTheme = t;
+            _lastToolbarDpi = DeviceDpi;
+            int px = (int)Math.Round(18 * DeviceDpi / 96.0);
+            _toolbar.ImageScalingSize = new Size(px, px);
+            var color = t.UiFore;
+            foreach (var b in _toolbar.Items.OfType<ToolStripButton>())
+            {
+                var old = b.Image;
+                b.Image = Icons.Render((char)b.Tag!, color, px);
+                old?.Dispose();
+            }
         }
         // stato "attivo" dei pulsanti interruttore
         foreach (var b in _toolbar.Items.OfType<ToolStripButton>())

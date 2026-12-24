@@ -56,7 +56,15 @@ public sealed class MainForm : Form
     private readonly Panel _headerPanel = new() { Dock = DockStyle.Top };
     private readonly Panel _appIconBox = new() { BackColor = Color.Transparent, AccessibleName = "Logo EverythingREA" };
     private readonly Label _brandLabel = new() { Text = "EverythingREA", AutoSize = true, BackColor = Color.Transparent, UseMnemonic = false };
-    private readonly Label _versionBadge = new() { Text = "v1.0.0", BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleCenter };
+    private readonly Label _versionBadge = new()
+    {
+        Text = "v" + (typeof(MainForm).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0-rc.1"),
+        BackColor = Color.Transparent,
+        TextAlign = ContentAlignment.MiddleCenter
+    };
     private readonly NoreaSearchBox _searchBox = new()
     {
         PlaceholderText = "Cerca file e cartelle... (*.cs, ext:md;json, !obj, size:>1mb)",

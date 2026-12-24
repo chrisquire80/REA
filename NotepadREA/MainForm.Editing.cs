@@ -94,7 +94,7 @@ public sealed partial class MainForm
         foreach (var d in Docs) { d.SetLanguage(d.Language, t, _settings.FontName, _settings.FontSize); ApplyViewSettings(d); }
         AttachMinimap();
         RefreshToolbarIcons();
-        _terminal.ApplyTheme(t);
+        _terminal?.ApplyTheme(t);
         _mainSplit.BackColor = t.UiBorder;
         _menu.Invalidate(true);
         _status.Invalidate(true);
@@ -160,7 +160,7 @@ public sealed partial class MainForm
 
         if (!_mainSplit.Panel2Collapsed && cur?.FilePath != null)
         {
-            _terminal.SetWorkingDirectory(Path.GetDirectoryName(cur.FilePath)!);
+            _terminal?.SetWorkingDirectory(Path.GetDirectoryName(cur.FilePath)!);
         }
         if (_settings.ShowExplorer && string.IsNullOrEmpty(_explorer.RootPath) && cur?.FilePath != null)
         {
@@ -362,6 +362,16 @@ public sealed partial class MainForm
         diff.ShowDialog(this);
     }
 
+    TerminalPanel EnsureTerminal()
+    {
+        if (_terminal is not null) return _terminal;
+        _terminal = new TerminalPanel();
+        _terminal.CloseRequested += (_, _) => ToggleTerminal();
+        _terminal.ApplyTheme(CurrentTheme);
+        _mainSplit.Panel2.Controls.Add(_terminal);
+        return _terminal;
+    }
+
     void ToggleTerminal()
     {
         _mainSplit.Panel2Collapsed = !_mainSplit.Panel2Collapsed;
@@ -372,9 +382,10 @@ public sealed partial class MainForm
                 _mainSplit.SplitterDistance = Math.Max(150, (int)(_mainSplit.Height * 0.68));
             }
             string dir = Current?.FilePath != null ? Path.GetDirectoryName(Current.FilePath)! : Directory.GetCurrentDirectory();
-            _terminal.StartShell(dir);
-            _terminal.SetWorkingDirectory(dir);
-            _terminal.FocusInput();
+            var term = EnsureTerminal();
+            term.StartShell(dir);
+            term.SetWorkingDirectory(dir);
+            term.FocusInput();
         }
         else
         {

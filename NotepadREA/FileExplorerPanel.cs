@@ -205,7 +205,10 @@ public sealed class FileExplorerPanel : UserControl
         _tree.BackColor = t.TabInactive;
         _tree.ForeColor = t.Fore;
         NoreaFluentChrome.ApplyDarkScrollbars(_tree, t.IsDark);
-        RefreshTree();
+        if (string.IsNullOrEmpty(_rootPath) && _tree.Nodes.Count == 0)
+            _lblRoot.Text = "Nessuna cartella selezionata";
+        else
+            RefreshTree();
         Invalidate();
     }
 

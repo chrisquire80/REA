@@ -18,7 +18,13 @@ internal sealed class MainForm : Form
     private readonly Panel _headerPanel = new() { Dock = DockStyle.Top };
     private readonly Panel _appIconBox = new() { BackColor = Color.Transparent, AccessibleName = "Logo FilesREA" };
     private readonly Label _brandLabel = new() { Text = "FilesREA", AutoSize = true, BackColor = Color.Transparent, UseMnemonic = false };
-    private readonly Label _versionBadge = new() { Text = "v1.0.0", BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleCenter };
+    private readonly Label _versionBadge = new() { Text = GetSuiteVersionTag(), BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleCenter };
+
+    private static string GetSuiteVersionTag() =>
+        "v" + (typeof(MainForm).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0-rc.1");
 
     private readonly NoreaFluentButton _btnNewTab = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "plus", Text = "Scheda", AccessibleName = "Nuova scheda (Ctrl+T)" };
     private readonly NoreaFluentButton _btnCloseTab = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "close", Text = "Chiudi", AccessibleName = "Chiudi scheda corrente (Ctrl+W)" };
@@ -131,6 +137,7 @@ internal sealed class MainForm : Form
         }
         catch { }
 
+        SuspendLayout();
         BuildLayout();
         PopulateSidebar();
         WireEvents();
@@ -141,6 +148,7 @@ internal sealed class MainForm : Form
             : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         AddNewTab(startDir);
         LayoutChrome();
+        ResumeLayout(true);
 
         HandleCreated += (_, _) => NoreaFluentChrome.ApplyWindows11Frame(this, _palette);
         Resize += (_, _) => LayoutChrome();
@@ -366,20 +374,26 @@ internal sealed class MainForm : Form
     {
         var split = new SplitContainer { Dock = DockStyle.Fill, SplitterWidth = S(4), Panel2Collapsed = true };
         var leftPane = CreatePane(initialDirectory);
-        var rightPane = CreatePane(initialDirectory);
-        split.Panel1.Controls.Add(leftPane);
-        split.Panel2.Controls.Add(rightPane);
 
-        var tab = new WorkspaceTab(GetFolderLabel(initialDirectory), split, leftPane, rightPane);
+        WorkspaceTab? tab = null;
+        tab = new WorkspaceTab(GetFolderLabel(initialDirectory), split, leftPane, () =>
+        {
+            var pane = CreatePane(leftPane.CurrentPath);
+            pane.SetShowHidden(_showHidden);
+            pane.ApplyTheme(_palette);
+            pane.PaneActivated += (_, _) => tab!.ActivePane = pane;
+            pane.DirectoryChanged += (_, _) => UpdateStatus();
+            split.Panel2.Controls.Add(pane);
+            return pane;
+        });
+
         leftPane.PaneActivated += (_, _) => tab.ActivePane = leftPane;
-        rightPane.PaneActivated += (_, _) => tab.ActivePane = rightPane;
         leftPane.DirectoryChanged += (_, title) =>
         {
             tab.Title = GetFolderLabel(title);
             RebuildTabStrip();
             UpdateStatus();
         };
-        rightPane.DirectoryChanged += (_, _) => UpdateStatus();
 
         _tabs.Add(tab);
         _tabContentHost.Controls.Add(split);
@@ -458,8 +472,9 @@ internal sealed class MainForm : Form
         CurrentTab.Split.Panel2Collapsed = !CurrentTab.Split.Panel2Collapsed;
         if (!CurrentTab.Split.Panel2Collapsed)
         {
+            var right = CurrentTab.EnsureRightPane();
             CurrentTab.Split.SplitterDistance = Math.Max(S(200), CurrentTab.Split.Width / 2);
-            CurrentTab.RightPane.Reload();
+            right.Reload();
         }
         UpdateTabChrome();
     }
@@ -482,7 +497,8 @@ internal sealed class MainForm : Form
         foreach (var t in _tabs)
         {
             t.LeftPane.SetShowHidden(_showHidden);
-            t.RightPane.SetShowHidden(_showHidden);
+            if (t.HasRightPane)
+                t.RightPane.SetShowHidden(_showHidden);
         }
     }
 
@@ -697,7 +713,8 @@ internal sealed class MainForm : Form
         {
             tab.Split.BackColor = _palette.Border;
             tab.LeftPane.ApplyTheme(_palette);
-            tab.RightPane.ApplyTheme(_palette);
+            if (tab.HasRightPane)
+                tab.RightPane.ApplyTheme(_palette);
         }
 
         ResumeLayout(true);
@@ -868,13 +885,17 @@ internal sealed class MainForm : Form
         base.Dispose(disposing);
     }
 
-    private sealed class WorkspaceTab(string title, SplitContainer split, ExplorerPaneControl left, ExplorerPaneControl right)
+    private sealed class WorkspaceTab(string title, SplitContainer split, ExplorerPaneControl left, Func<ExplorerPaneControl> rightFactory)
     {
+        private ExplorerPaneControl? _rightPane;
         public string Title { get; set; } = title;
         public SplitContainer Split { get; } = split;
         public ExplorerPaneControl LeftPane { get; } = left;
-        public ExplorerPaneControl RightPane { get; } = right;
+        public bool HasRightPane => _rightPane is not null;
+        public ExplorerPaneControl RightPane => EnsureRightPane();
         public ExplorerPaneControl ActivePane { get; set; } = left;
+
+        public ExplorerPaneControl EnsureRightPane() => _rightPane ??= rightFactory();
     }
 
     private sealed record SidebarItem(string Label, string Path)

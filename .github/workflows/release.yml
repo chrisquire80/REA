@@ -39,7 +39,9 @@ jobs:
             Write-Error "Tag di release non valido: '$tag'. Atteso un tag esistente nel formato vX.Y.Z."
             exit 1
           }
+          $isPre = ($tag -match '-').ToString().ToLowerInvariant()
           "tag=$tag" >> $env:GITHUB_OUTPUT
+          "is_prerelease=$isPre" >> $env:GITHUB_OUTPUT
 
       - name: Confirm the tag already exists
         id: tag
@@ -169,8 +171,8 @@ jobs:
           target_commitish: ${{ steps.tag.outputs.sha }}
           name: NOREA Suite ${{ steps.rel.outputs.tag }}
           draft: false
-          prerelease: false
-          make_latest: ${{ (github.event_name != 'workflow_dispatch' || inputs.mark_as_latest) && 'true' || 'false' }}
+          prerelease: ${{ steps.rel.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.rel.outputs.is_prerelease != 'true' && (github.event_name != 'workflow_dispatch' || inputs.mark_as_latest) && 'true' || 'false' }}
           generate_release_notes: false
           body_path: release-notes.md
           files: |

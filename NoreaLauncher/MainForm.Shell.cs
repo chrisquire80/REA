@@ -26,11 +26,16 @@ public sealed partial class MainForm
         try { BeginInvoke(() => ApplyTheme()); } catch { }
     }
 
-    internal void ApplyTheme(LauncherTheme? explicitTheme = null)
+    LauncherTheme ResolveActiveTheme(LauncherTheme? explicitTheme)
     {
         var baseTheme = explicitTheme ?? LauncherTheme.FromAppearance(_settings.Appearance);
         var resolved = NoreaFluentChrome.ResolvePalette(baseTheme.Palette, HighContrastOverride);
-        _theme = ReferenceEquals(resolved, baseTheme.Palette) ? baseTheme : LauncherTheme.FromPalette(resolved);
+        return ReferenceEquals(resolved, baseTheme.Palette) ? baseTheme : LauncherTheme.FromPalette(resolved);
+    }
+
+    internal void ApplyTheme(LauncherTheme? explicitTheme = null, bool skipDetailRebind = false)
+    {
+        _theme = ResolveActiveTheme(explicitTheme);
         NoreaFluentChrome.ApplyWindows11Frame(this, _theme.Palette);
 
         SuspendLayout();
@@ -57,8 +62,11 @@ public sealed partial class MainForm
         _filterReadyBtn.ApplyPalette(_theme.Palette);
         _filterRunningBtn.ApplyPalette(_theme.Palette);
         _sidebarList.BackColor = _theme.PanelBg;
-        foreach (var item in _rowControls)
-            item.SetTheme(_theme);
+        if (!skipDetailRebind)
+        {
+            foreach (var item in _rowControls)
+                item.SetTheme(_theme);
+        }
 
         _emptyStatePanel.ApplyPalette(_theme.Palette);
         _emptyTitle.BackColor = _theme.CardBg;
@@ -67,8 +75,9 @@ public sealed partial class MainForm
         _emptySub.ForeColor = _theme.TextSecondary;
         _btnResetFilters.ApplyPalette(_theme.Palette);
 
-        _detailView.SetTheme(_theme);
-        _settingsView.SetTheme(_theme);
+        if (!skipDetailRebind)
+            _detailView.SetTheme(_theme);
+        _settingsView?.SetTheme(_theme);
 
         _statusBar.BackColor = _theme.HeaderBg;
         _statusLeftLabel.BackColor = _theme.HeaderBg;

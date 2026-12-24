@@ -48,6 +48,9 @@ internal sealed class ExplorerPaneControl : UserControl
     internal DataGridView Grid => _grid;
     internal NoreaSearchBox FilterBox => _filterBox;
 
+    private readonly Font _pathFont = NoreaStyles.CreateDataFont(9f);
+    private readonly Font _filterFont = NoreaStyles.CreateUiFont(9f);
+
     public event EventHandler? PaneActivated;
     public event EventHandler<string>? DirectoryChanged;
     public event EventHandler<FileSystemEntry?>? SelectionChanged;
@@ -119,10 +122,10 @@ internal sealed class ExplorerPaneControl : UserControl
         _pathCard.BorderColor = palette.BorderStrong;
         _pathBox.BackColor = palette.InputBg;
         _pathBox.ForeColor = palette.TextPrimary;
-        _pathBox.Font = NoreaStyles.CreateDataFont(9f);
+        _pathBox.Font = _pathFont;
 
         _filterBox.ApplyPalette(palette);
-        _filterBox.Font = NoreaStyles.CreateUiFont(9f);
+        _filterBox.Font = _filterFont;
 
         NoreaStyles.StyleGrid(_grid, palette);
         _grid.RowTemplate.Height = S(32);

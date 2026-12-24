@@ -97,7 +97,7 @@ public sealed class LauncherSettings
     public bool AutoInstallUpdates { get; set; }
     public bool AskPermissionOnce { get; set; }
     public bool NotifyUpdates { get; set; } = true;
-    public bool IncludePreReleases { get; set; } = true;
+    public bool IncludePreReleases { get; set; } = false;
     public const string DefaultGitHubRepo = "chrisquire80/REA";
 
     /// <summary>
