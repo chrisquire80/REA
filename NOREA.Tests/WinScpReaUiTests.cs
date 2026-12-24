@@ -594,4 +594,141 @@ if __name__ == "__main__":
             try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void WinScpRea3_IsolatedSftp_CancelOrCollision_NeverDeletesOrOverwritesPreExistingFiles()
+    {
+        string tempRoot = Directory.CreateTempSubdirectory("norea3-winscp-collide-").FullName;
+        string? prevSettings = Environment.GetEnvironmentVariable("WINSCPREA_SETTINGS_PATH");
+        try
+        {
+            string localDir = Path.Combine(tempRoot, "local");
+            string remoteDir = Path.Combine(tempRoot, "remote");
+            string settingsPath = Path.Combine(tempRoot, "settings.json");
+            string scriptPath = Path.Combine(tempRoot, "sftp_srv.py");
+            string keyFile = Path.Combine(tempRoot, "host_key.pem");
+            Directory.CreateDirectory(localDir);
+            Directory.CreateDirectory(remoteDir);
+            File.WriteAllText(scriptPath, LocalSftpServerScript);
+            Environment.SetEnvironmentVariable("WINSCPREA_SETTINGS_PATH", settingsPath);
+
+            // Immediate collision sentinels
+            string localPre = Path.Combine(localDir, "pre_dl.txt");
+            File.WriteAllText(localPre, "LOCAL_SENTINEL_KEEP_ME");
+            string localPreHash = Sha256Hex(localPre);
+            string remotePreDl = Path.Combine(remoteDir, "pre_dl.txt");
+            File.WriteAllText(remotePreDl, "REMOTE_DIFFERENT_CONTENT");
+
+            string remotePreUl = Path.Combine(remoteDir, "pre_ul.txt");
+            File.WriteAllText(remotePreUl, "REMOTE_SENTINEL_KEEP_ME");
+            string remotePreUlHash = Sha256Hex(remotePreUl);
+            string localPreUl = Path.Combine(localDir, "pre_ul.txt");
+            File.WriteAllText(localPreUl, "LOCAL_DIFFERENT_CONTENT");
+
+            // Slow files for in-flight collision & cancel
+            byte[] payload = new byte[512 * 1024];
+            Random.Shared.NextBytes(payload);
+            byte[] sentinelBytes = System.Text.Encoding.UTF8.GetBytes("CONCURRENT_SENTINEL_DO_NOT_DELETE_OR_OVERWRITE");
+
+            string remoteSlowDl = Path.Combine(remoteDir, "slow_collide_dl.bin");
+            File.WriteAllBytes(remoteSlowDl, payload);
+            string localSlowUl = Path.Combine(localDir, "slow_collide_ul.bin");
+            File.WriteAllBytes(localSlowUl, payload);
+
+            string remoteSlowCancelDl = Path.Combine(remoteDir, "slow_cancel_dl.bin");
+            File.WriteAllBytes(remoteSlowCancelDl, payload);
+            string localSlowCancelUl = Path.Combine(localDir, "slow_cancel_ul.bin");
+            File.WriteAllBytes(localSlowCancelUl, payload);
+
+            using var server = new LocalSftpServer(scriptPath, remoteDir, keyFile);
+
+            RunSta(() =>
+            {
+                using var form = new WinSCPREA.MainForm(localDir, NoreaStyles.Dark)
+                {
+                    Opacity = 0,
+                    ShowInTaskbar = false,
+                    SuppressMessageBoxes = true
+                };
+                form.HostKeyPromptOverride = (_, _, d) => d.Kind == HostKeyPromptKind.FirstContact;
+                form.Show();
+                Application.DoEvents();
+
+                var req = new ConnectionRequest(new SiteProfile
+                {
+                    Name = "CollideTest",
+                    Host = "127.0.0.1",
+                    Port = server.Port,
+                    Username = "testuser",
+                    RemoteDirectory = "/",
+                    Authentication = "Password"
+                }, "testpass123", "");
+                Assert.True(WaitTask(form.ConnectWithRequestAsync(req)));
+
+                // 1. Immediate collision download & upload
+                var preDlEntry = new RemoteFileEntry("pre_dl.txt", "/pre_dl.txt", false, new FileInfo(remotePreDl).Length, DateTime.UtcNow);
+                Assert.False(WaitTask(form.EnqueueDownloadAsync([preDlEntry])));
+                Assert.Equal(localPreHash, Sha256Hex(localPre));
+
+                Assert.False(WaitTask(form.EnqueueUploadAsync([localPreUl])));
+                Assert.Equal(remotePreUlHash, Sha256Hex(remotePreUl));
+
+                // 2. In-flight collision during slow download: target appears locally while streaming into .part
+                var slowDlEntry = new RemoteFileEntry("slow_collide_dl.bin", "/slow_collide_dl.bin", false, payload.Length, DateTime.UtcNow);
+                string localSlowDlTarget = Path.Combine(localDir, "slow_collide_dl.bin");
+                var dlTask = form.EnqueueDownloadAsync([slowDlEntry]);
+                Thread.Sleep(120);
+                Application.DoEvents();
+                File.WriteAllBytes(localSlowDlTarget, sentinelBytes);
+                string expectedDlHash = Sha256Hex(localSlowDlTarget);
+                Assert.False(WaitTask(dlTask));
+                Assert.True(File.Exists(localSlowDlTarget));
+                Assert.Equal(expectedDlHash, Sha256Hex(localSlowDlTarget));
+
+                // 3. In-flight collision during slow upload: target appears remotely while streaming into .part
+                string remoteSlowUlTarget = Path.Combine(remoteDir, "slow_collide_ul.bin");
+                var ulTask = form.EnqueueUploadAsync([localSlowUl]);
+                Thread.Sleep(120);
+                Application.DoEvents();
+                File.WriteAllBytes(remoteSlowUlTarget, sentinelBytes);
+                string expectedUlHash = Sha256Hex(remoteSlowUlTarget);
+                Assert.False(WaitTask(ulTask));
+                Assert.True(File.Exists(remoteSlowUlTarget));
+                Assert.Equal(expectedUlHash, Sha256Hex(remoteSlowUlTarget));
+
+                // 4. Cancel while target appears mid-flight (both download and upload)
+                var cancelDlEntry = new RemoteFileEntry("slow_cancel_dl.bin", "/slow_cancel_dl.bin", false, payload.Length, DateTime.UtcNow);
+                string localCancelTarget = Path.Combine(localDir, "slow_cancel_dl.bin");
+                var cancelDlTask = form.EnqueueDownloadAsync([cancelDlEntry]);
+                Thread.Sleep(120);
+                Application.DoEvents();
+                File.WriteAllBytes(localCancelTarget, sentinelBytes);
+                form.CancelActiveTransfer();
+                Assert.False(WaitTask(cancelDlTask));
+                Assert.True(File.Exists(localCancelTarget));
+                Assert.Equal(expectedDlHash, Sha256Hex(localCancelTarget));
+
+                string remoteCancelTarget = Path.Combine(remoteDir, "slow_cancel_ul.bin");
+                var cancelUlTask = form.EnqueueUploadAsync([localSlowCancelUl]);
+                Thread.Sleep(120);
+                Application.DoEvents();
+                File.WriteAllBytes(remoteCancelTarget, sentinelBytes);
+                form.CancelActiveTransfer();
+                Assert.False(WaitTask(cancelUlTask));
+                Assert.True(File.Exists(remoteCancelTarget));
+                Assert.Equal(expectedUlHash, Sha256Hex(remoteCancelTarget));
+
+                // Zero leftover .part staging files on either side
+                Assert.Empty(Directory.GetFiles(localDir, "*.part"));
+                Assert.Empty(Directory.GetFiles(remoteDir, "*.part"));
+
+                form.Close();
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("WINSCPREA_SETTINGS_PATH", prevSettings);
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

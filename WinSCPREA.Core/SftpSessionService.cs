@@ -152,33 +152,46 @@ public sealed class SftpSessionService : IDisposable
             throw new IOException($"Il file remoto esiste già e non è stato sovrascritto: {remotePath}");
 
         string fileName = Path.GetFileName(localPath);
-        bool deletePartial = false;
+        string stagingPath = $"{remotePath}.norea-{Guid.NewGuid():N}.part";
+        bool createdStaging = false;
+        bool committed = false;
         try
         {
-            using var input = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 64, FileOptions.SequentialScan);
-            using var remote = client.Open(remotePath, FileMode.CreateNew, FileAccess.Write);
-            byte[] buffer = new byte[64 * 1024];
-            ulong total = 0;
-            int read;
-            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+            using (var input = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 64, FileOptions.SequentialScan))
+            using (var remote = client.Open(stagingPath, FileMode.CreateNew, FileAccess.Write))
             {
-                ct.ThrowIfCancellationRequested();
-                remote.Write(buffer, 0, read);
-                total += (ulong)read;
-                progress?.Invoke(fileName, total);
+                createdStaging = true;
+                byte[] buffer = new byte[64 * 1024];
+                ulong total = 0;
+                int read;
+                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    remote.Write(buffer, 0, read);
+                    total += (ulong)read;
+                    progress?.Invoke(fileName, total);
+                }
+                remote.Flush();
             }
-            remote.Flush();
-        }
-        catch (OperationCanceledException)
-        {
-            deletePartial = true;
-            throw;
+
+            ct.ThrowIfCancellationRequested();
+            if (client.Exists(remotePath))
+                throw new IOException($"Il file remoto esiste già e non è stato sovrascritto: {remotePath}");
+            try
+            {
+                client.RenameFile(stagingPath, remotePath);
+                committed = true;
+            }
+            catch (SshException) when (client.Exists(remotePath))
+            {
+                throw new IOException($"Il file remoto esiste già e non è stato sovrascritto: {remotePath}");
+            }
         }
         finally
         {
-            if (deletePartial && client.IsConnected)
+            if (!committed && createdStaging && client.IsConnected)
             {
-                try { client.DeleteFile(remotePath); } catch { }
+                try { client.DeleteFile(stagingPath); } catch { }
             }
         }
     }
@@ -203,33 +216,42 @@ public sealed class SftpSessionService : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
 
         string fileName = Path.GetFileName(localPath);
-        bool deletePartial = false;
+        string stagingPath = $"{localPath}.norea-{Guid.NewGuid():N}.part";
+        bool committed = false;
         try
         {
-            using var remote = client.OpenRead(remotePath);
-            using var output = new FileStream(localPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 64, FileOptions.SequentialScan);
-            byte[] buffer = new byte[64 * 1024];
-            ulong total = 0;
-            int read;
-            while ((read = remote.Read(buffer, 0, buffer.Length)) > 0)
+            using (var remote = client.OpenRead(remotePath))
+            using (var output = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 64, FileOptions.SequentialScan))
             {
-                ct.ThrowIfCancellationRequested();
-                output.Write(buffer, 0, read);
-                total += (ulong)read;
-                progress?.Invoke(fileName, total);
+                byte[] buffer = new byte[64 * 1024];
+                ulong total = 0;
+                int read;
+                while ((read = remote.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    output.Write(buffer, 0, read);
+                    total += (ulong)read;
+                    progress?.Invoke(fileName, total);
+                }
+                output.Flush();
             }
-            output.Flush();
-        }
-        catch
-        {
-            deletePartial = true;
-            throw;
+
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                File.Move(stagingPath, localPath, overwrite: false);
+                committed = true;
+            }
+            catch (IOException) when (File.Exists(localPath))
+            {
+                throw new IOException($"Il file locale esiste già e non è stato sovrascritto: {localPath}");
+            }
         }
         finally
         {
-            if (deletePartial && File.Exists(localPath))
+            if (!committed && File.Exists(stagingPath))
             {
-                try { File.Delete(localPath); } catch { }
+                try { File.Delete(stagingPath); } catch { }
             }
         }
     }
