@@ -598,19 +598,39 @@ public sealed class AppDetailView : Panel
 
             int btnY = Math.Max(_heroIconBox.Bottom, _heroDesc.Bottom) + S(12);
             int btnH = S(34);
+            int maxBtnRight = w - pad - S(4) - S(46);
+
             _btnOpenMain.Bounds = new Rectangle(tx, btnY, S(112), btnH);
             _btnOpenSplit.Bounds = new Rectangle(_btnOpenMain.Right + S(4), btnY, S(34), btnH);
-            _btnFolder.Bounds = new Rectangle(_btnOpenSplit.Right + S(10), btnY, S(108), btnH);
 
-            int nextX = _btnFolder.Right + S(10);
+            int rowBottom = btnY + btnH;
+            int nextX = _btnOpenSplit.Right + S(10);
+            int folderW = S(108);
+            if (nextX + folderW > maxBtnRight)
+            {
+                nextX = tx;
+                btnY += btnH + S(8);
+            }
+            _btnFolder.Bounds = new Rectangle(nextX, btnY, folderW, btnH);
+            nextX = _btnFolder.Right + S(10);
+            rowBottom = Math.Max(rowBottom, _btnFolder.Bottom);
+
             if (_btnAnalysis.Visible)
             {
-                _btnAnalysis.Bounds = new Rectangle(nextX, btnY, S(138), btnH);
-                nextX = _btnAnalysis.Right + S(10);
+                int anW = S(138);
+                if (nextX + anW > maxBtnRight)
+                {
+                    nextX = tx;
+                    btnY += btnH + S(8);
+                }
+                _btnAnalysis.Bounds = new Rectangle(nextX, btnY, anW, btnH);
+                rowBottom = Math.Max(rowBottom, _btnAnalysis.Bottom);
             }
-            _btnMore.Bounds = new Rectangle(w - pad - S(4) - S(38), btnY, S(38), btnH);
 
-            _heroCard.Bounds = new Rectangle(0, y, w, _btnOpenMain.Bottom + pad);
+            _btnMore.Bounds = new Rectangle(w - pad - S(4) - S(38), _btnOpenMain.Top, S(38), btnH);
+            rowBottom = Math.Max(rowBottom, _btnMore.Bottom);
+
+            _heroCard.Bounds = new Rectangle(0, y, w, rowBottom + pad);
             y += _heroCard.Height + gap;
         }
 

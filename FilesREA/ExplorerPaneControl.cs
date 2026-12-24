@@ -16,13 +16,18 @@ internal sealed class ExplorerPaneControl : UserControl
     private bool _showHidden;
     private string? _activeTagFilter;
 
-    private readonly Panel _navBar = new() { Dock = DockStyle.Top, Height = 44, Padding = new Padding(6, 5, 6, 5) };
-    private readonly Button _btnBack = new() { Text = "←", Width = 34, Height = 32 };
-    private readonly Button _btnForward = new() { Text = "→", Width = 34, Height = 32 };
-    private readonly Button _btnUp = new() { Text = "↑", Width = 34, Height = 32 };
-    private readonly Button _btnRefresh = new() { Text = "↻", Width = 34, Height = 32 };
-    private readonly TextBox _pathBox = new() { Dock = DockStyle.Fill };
-    private readonly TextBox _filterBox = new() { Width = 175, PlaceholderText = "Filtra cartella..." };
+    private readonly Panel _navBar = new() { Dock = DockStyle.Top };
+    private readonly NoreaFluentButton _btnBack = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "arrow-left", AccessibleName = "Indietro nella cronologia" };
+    private readonly NoreaFluentButton _btnForward = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "arrow-right", AccessibleName = "Avanti nella cronologia" };
+    private readonly NoreaFluentButton _btnUp = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "arrow-up", AccessibleName = "Cartella superiore" };
+    private readonly NoreaFluentButton _btnRefresh = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "refresh", AccessibleName = "Aggiorna cartella" };
+    private readonly NoreaCardPanel _pathCard = new() { CornerRadius = 6 };
+    private readonly TextBox _pathBox = new() { BorderStyle = BorderStyle.None, AccessibleName = "Percorso cartella corrente" };
+    private readonly NoreaSearchBox _filterBox = new()
+    {
+        PlaceholderText = "Filtra cartella...",
+        AccessibleName = "Filtra file nella cartella"
+    };
     private readonly DataGridView _grid = new()
     {
         Dock = DockStyle.Fill,
@@ -32,13 +37,16 @@ internal sealed class ExplorerPaneControl : UserControl
         AllowUserToResizeRows = false,
         MultiSelect = true,
         SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-        AutoGenerateColumns = false
+        AutoGenerateColumns = false,
+        AccessibleName = "Elenco file e cartelle"
     };
     private readonly ContextMenuStrip _menu = new();
 
     public string CurrentPath { get; private set; } = "";
     public string? ActiveTagFilter => _activeTagFilter;
     public int EntryCount => _entries.Count;
+    internal DataGridView Grid => _grid;
+    internal NoreaSearchBox FilterBox => _filterBox;
 
     public event EventHandler? PaneActivated;
     public event EventHandler<string>? DirectoryChanged;
@@ -51,12 +59,15 @@ internal sealed class ExplorerPaneControl : UserControl
         _tagStore = tagStore;
         _palette = palette;
         Dock = DockStyle.Fill;
+        DoubleBuffered = true;
 
         BuildLayout();
         WireEvents();
         ApplyTheme(palette);
         NavigateTo(initialDirectory, pushHistory: false);
     }
+
+    private int S(int px) => (int)Math.Round(px * (DeviceDpi / 96f));
 
     public List<FileSystemEntry> GetSelectedEntries()
     {
@@ -71,6 +82,22 @@ internal sealed class ExplorerPaneControl : UserControl
 
     public FileSystemEntry? GetPrimarySelectedEntry() => GetSelectedEntries().FirstOrDefault();
 
+    public bool SelectEntryByName(string fileName)
+    {
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            if (string.Equals(_entries[i].Name, fileName, StringComparison.OrdinalIgnoreCase))
+            {
+                _grid.ClearSelection();
+                _grid.Rows[i].Selected = true;
+                _grid.CurrentCell = _grid.Rows[i].Cells[0];
+                SelectionChanged?.Invoke(this, _entries[i]);
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void SetShowHidden(bool showHidden)
     {
         _showHidden = showHidden;
@@ -83,15 +110,27 @@ internal sealed class ExplorerPaneControl : UserControl
         BackColor = palette.CardBg;
         _navBar.BackColor = palette.PanelBg;
 
-        NoreaStyles.StyleButton(_btnBack, palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnForward, palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnUp, palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnRefresh, palette, NoreaButtonStyle.Secondary);
-        _btnBack.MinimumSize = _btnForward.MinimumSize = _btnUp.MinimumSize = _btnRefresh.MinimumSize = new Size(34, 30);
+        _btnBack.ApplyPalette(palette);
+        _btnForward.ApplyPalette(palette);
+        _btnUp.ApplyPalette(palette);
+        _btnRefresh.ApplyPalette(palette);
 
-        NoreaStyles.StyleInput(_pathBox, palette, monospace: true);
-        NoreaStyles.StyleInput(_filterBox, palette);
+        _pathCard.FillColor = palette.InputBg;
+        _pathCard.BorderColor = palette.BorderStrong;
+        _pathBox.BackColor = palette.InputBg;
+        _pathBox.ForeColor = palette.TextPrimary;
+        _pathBox.Font = NoreaStyles.CreateDataFont(9f);
+
+        _filterBox.ApplyPalette(palette);
+        _filterBox.Font = NoreaStyles.CreateUiFont(9f);
+
         NoreaStyles.StyleGrid(_grid, palette);
+        _grid.RowTemplate.Height = S(32);
+        _grid.ColumnHeadersHeight = S(36);
+        NoreaFluentChrome.ApplyDarkScrollbars(_grid, palette.IsDark);
+        NoreaFluentChrome.ApplyMenuTheme(_menu, palette);
+        LayoutNavBar();
+        Invalidate(true);
     }
 
     public void NavigateTo(string directoryPath, bool pushHistory = true)
@@ -283,74 +322,86 @@ internal sealed class ExplorerPaneControl : UserControl
         });
     }
 
-    public void FocusFilter()
-    {
-        _filterBox.Focus();
-        _filterBox.SelectAll();
-    }
+    public void FocusFilter() => _filterBox.FocusInput();
 
     private void BuildLayout()
     {
-        var leftNav = new FlowLayoutPanel
+        _navBar.Height = S(46);
+        _navBar.Paint += (_, e) =>
         {
-            Dock = DockStyle.Left,
-            Width = 152,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false
+            using var pen = new Pen(_palette.Border, 1f);
+            e.Graphics.DrawLine(pen, 0, _navBar.Height - 1, _navBar.Width, _navBar.Height - 1);
         };
-        leftNav.Controls.AddRange([_btnBack, _btnForward, _btnUp, _btnRefresh]);
+        _navBar.Resize += (_, _) => LayoutNavBar();
 
-        var rightNav = new Panel { Dock = DockStyle.Right, Width = 184, Padding = new Padding(8, 2, 0, 0) };
-        _filterBox.Dock = DockStyle.Fill;
-        rightNav.Controls.Add(_filterBox);
+        _pathCard.Controls.Add(_pathBox);
+        _navBar.Controls.AddRange([_btnBack, _btnForward, _btnUp, _btnRefresh, _pathCard, _filterBox]);
 
-        var centerNav = new Panel { Dock = DockStyle.Fill, Padding = new Padding(4, 2, 0, 0) };
-        centerNav.Controls.Add(_pathBox);
-
-        _navBar.Controls.Add(centerNav);
-        _navBar.Controls.Add(rightNav);
-        _navBar.Controls.Add(leftNav);
-
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "Nome", Width = 260, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Tags", HeaderText = "Tag", Width = 110 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Git", HeaderText = "Git", Width = 44 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Type", HeaderText = "Tipo", Width = 78 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "Nome", Width = S(240), AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Tags", HeaderText = "Tag", Width = S(105) });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Git", HeaderText = "Git", Width = S(48) });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Type", HeaderText = "Tipo", Width = S(78) });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
             Name = "Size",
             HeaderText = "Dimensione",
-            Width = 92,
+            Width = S(96),
             DefaultCellStyle = new DataGridViewCellStyle { Alignment = DataGridViewContentAlignment.MiddleRight }
         });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Modified", HeaderText = "Modificato", Width = 128 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Modified", HeaderText = "Modificato", Width = S(132) });
 
         _grid.ContextMenuStrip = _menu;
 
         Controls.Add(_grid);
         Controls.Add(_navBar);
+        LayoutNavBar();
+    }
+
+    private void LayoutNavBar()
+    {
+        int h = S(46);
+        _navBar.Height = h;
+        int btnSz = S(30);
+        int by = (h - btnSz) / 2;
+        int x = S(8);
+        int gap = S(4);
+
+        foreach (var b in new[] { _btnBack, _btnForward, _btnUp, _btnRefresh })
+        {
+            b.Bounds = new Rectangle(x, by, btnSz, btnSz);
+            x += btnSz + gap;
+        }
+
+        int filterW = Math.Min(S(210), Math.Max(S(130), _navBar.ClientSize.Width / 4));
+        _filterBox.Bounds = new Rectangle(_navBar.ClientSize.Width - S(8) - filterW, by, filterW, btnSz);
+
+        int pathX = x + S(4);
+        int pathW = Math.Max(S(80), _filterBox.Left - S(8) - pathX);
+        _pathCard.Bounds = new Rectangle(pathX, by, pathW, btnSz);
+        _pathBox.Bounds = new Rectangle(S(10), (_pathCard.Height - _pathBox.PreferredHeight) / 2, Math.Max(40, _pathCard.Width - S(20)), _pathBox.PreferredHeight);
     }
 
     private void WireEvents()
     {
-        _btnBack.Click += (_, _) =>
+        _btnBack.Clicked += (_, _) =>
         {
             if (_backStack.Count == 0) return;
             if (!string.IsNullOrEmpty(CurrentPath)) _forwardStack.Push(CurrentPath);
             NavigateTo(_backStack.Pop(), pushHistory: false);
         };
-        _btnForward.Click += (_, _) =>
+        _btnForward.Clicked += (_, _) =>
         {
             if (_forwardStack.Count == 0) return;
             if (!string.IsNullOrEmpty(CurrentPath)) _backStack.Push(CurrentPath);
             NavigateTo(_forwardStack.Pop(), pushHistory: false);
         };
-        _btnUp.Click += (_, _) =>
+        _btnUp.Clicked += (_, _) =>
         {
             if (string.IsNullOrEmpty(CurrentPath)) return;
             var parent = Directory.GetParent(CurrentPath);
             if (parent != null) NavigateTo(parent.FullName);
         };
-        _btnRefresh.Click += (_, _) => Reload();
+        _btnRefresh.Clicked += (_, _) => Reload();
 
         _pathBox.KeyDown += (_, e) =>
         {
@@ -360,7 +411,7 @@ internal sealed class ExplorerPaneControl : UserControl
                 NavigateTo(_pathBox.Text.Trim());
             }
         };
-        _filterBox.TextChanged += (_, _) => Reload();
+        _filterBox.QueryChanged += (_, _) => Reload();
 
         _grid.Enter += (_, _) => PaneActivated?.Invoke(this, EventArgs.Empty);
         _grid.MouseDown += (_, _) => PaneActivated?.Invoke(this, EventArgs.Empty);
@@ -462,8 +513,12 @@ internal sealed class ExplorerPaneControl : UserControl
                 _menu.Items.Add("Estrai ZIP qui", null, (_, _) => ExtractSelectedZip());
             _menu.Items.Add("Copia percorso", null, (_, _) =>
             {
-                Clipboard.SetText(primary.FullPath);
-                StatusMessage?.Invoke(this, "Percorso copiato negli appunti");
+                try
+                {
+                    Clipboard.SetText(primary.FullPath);
+                    StatusMessage?.Invoke(this, "Percorso copiato negli appunti");
+                }
+                catch { }
             });
             _menu.Items.Add("Rinomina (F2)", null, (_, _) => RenameSelected());
             _menu.Items.Add("Elimina (Canc)", null, (_, _) => DeleteSelected());
@@ -472,6 +527,7 @@ internal sealed class ExplorerPaneControl : UserControl
 
         _menu.Items.Add("Nuova cartella...", null, (_, _) => CreateNewFolder());
         _menu.Items.Add("Apri PowerShell qui", null, (_, _) => OpenTerminalHere());
+        NoreaFluentChrome.ApplyMenuTheme(_menu, _palette);
     }
 
     private void BindGrid()
@@ -480,7 +536,7 @@ internal sealed class ExplorerPaneControl : UserControl
         _grid.Rows.Clear();
         foreach (var e in _entries)
         {
-            string displayName = e.IsDirectory ? $"[Dir] {e.Name}" : e.Name;
+            string displayName = e.IsDirectory ? $"▸ {e.Name}" : e.Name;
             _grid.Rows.Add(
                 displayName,
                 e.TagsSummary,

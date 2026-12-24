@@ -43,6 +43,8 @@ public sealed class LauncherTheme
     public static readonly LauncherTheme Dark = new(NoreaStyles.Dark);
     public static readonly LauncherTheme Light = new(NoreaStyles.Light);
 
+    public static LauncherTheme FromPalette(NoreaPalette palette) => new(palette);
+
     public static LauncherTheme FromAppearance(string mode) => mode switch
     {
         "Light" => Light,

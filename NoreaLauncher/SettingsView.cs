@@ -330,13 +330,14 @@ public sealed class SettingsView : UserControl
         {
             int padX = S(24);
             int gap = S(16);
-            int availW = Math.Max(S(500), _scrollHost.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - S(12));
-            int canvasW = Math.Min(S(1020), availW);
-            int colW = (canvasW - padX * 2 - gap) / 2;
+            int availW = Math.Max(S(360), _scrollHost.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - S(12));
+            bool singleCol = availW < S(760);
+            int canvasW = singleCol ? availW : Math.Min(S(1020), availW);
+            int colW = singleCol ? Math.Max(S(280), canvasW - padX * 2) : (canvasW - padX * 2 - gap) / 2;
             int leftX = padX;
-            int rightX = leftX + colW + gap;
+            int rightX = singleCol ? leftX : leftX + colW + gap;
             int cardPad = S(18);
-            int innerW = colW - cardPad * 2;
+            int innerW = Math.Max(S(200), colW - cardPad * 2);
             int btnH = S(32);
 
             _headerBox.Bounds = new Rectangle(leftX, S(14), canvasW - padX * 2, S(48));
@@ -386,8 +387,8 @@ public sealed class SettingsView : UserControl
             _btnSetupAi.Bounds = new Rectangle(cardPad, S(64), S(148), btnH);
             ly = _cardAi.Bottom + S(20);
 
-            // Right column
-            int ry = _headerBox.Bottom + S(10);
+            // Right column (stacks below left column on narrow / high-DPI windows)
+            int ry = singleCol ? ly : _headerBox.Bottom + S(10);
 
             _cardFolder.Bounds = new Rectangle(rightX, ry, colW, S(190));
             PositionHeader(_cardFolder, cardPad);

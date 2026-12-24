@@ -79,9 +79,11 @@ public sealed partial class MainForm : Form
     public static string LauncherVersion => "v" + (typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "3.0.0");
 
     // Internal accessors for automated UI/accessibility tests
+    internal bool? HighContrastOverride { get; set; }
     internal IReadOnlyList<AppEntry> LoadedApps => _apps;
     internal AppEntry? SelectedApp => _selectedApp;
     internal IReadOnlyList<AppListSideItem> SidebarRows => _rowControls;
+    internal NoreaCardPanel LeftCardPanel => _leftCard;
     internal NoreaSearchBox SearchBoxControl => _searchBox;
     internal NoreaFluentButton RefreshButton => _btnRefresh;
     internal NoreaFluentButton ThemeButton => _btnTheme;
@@ -91,6 +93,7 @@ public sealed partial class MainForm : Form
     internal AppDetailView DetailPanel => _detailView;
     internal bool IsSettingsVisible => _inSettings;
     internal string ActiveFilter => _activeFilter;
+    internal LauncherTheme ActiveTheme => _theme;
 
     public MainForm() : this(LauncherSettings.Load(), enableBackgroundServices: true, workspaceOverride: null, persistOnClose: true)
     {
@@ -162,6 +165,8 @@ public sealed partial class MainForm : Form
 
             _procTimer.Tick += (_, _) => CheckProcessStatus();
             _procTimer.Start();
+
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         }
 
         BuildHeader();
@@ -191,47 +196,57 @@ public sealed partial class MainForm : Form
 
     void OnFormKeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Control && e.KeyCode == Keys.K)
+        if (HandleKeyShortcut(e.KeyData))
         {
-            OpenCommandPalette();
             e.Handled = true;
             e.SuppressKeyPress = true;
         }
-        else if (e.Control && e.KeyCode == Keys.F)
+    }
+
+    internal bool HandleKeyShortcut(Keys keyData)
+    {
+        bool ctrl = (keyData & Keys.Control) == Keys.Control;
+        Keys key = keyData & Keys.KeyCode;
+
+        if (ctrl && key == Keys.K)
+        {
+            OpenCommandPalette();
+            return true;
+        }
+        if (ctrl && key == Keys.F)
         {
             if (_inSettings) ToggleSettings(false);
             _searchBox.FocusInput();
-            e.Handled = true;
-            e.SuppressKeyPress = true;
+            return true;
         }
-        else if (e.Control && e.KeyCode == Keys.Oemcomma)
+        if (ctrl && key == Keys.Oemcomma)
         {
             ToggleSettings(!_inSettings);
-            e.Handled = true;
-            e.SuppressKeyPress = true;
+            return true;
         }
-        else if (e.KeyCode == Keys.Escape)
+        if (key == Keys.Escape)
         {
             if (_inSettings) ToggleSettings(false);
             else if (_infoBar.Visible) _infoBar.Visible = false;
             else if (!string.IsNullOrEmpty(_searchBox.Text)) _searchBox.ClearInput();
-            e.Handled = true;
+            return true;
         }
-        else if ((e.KeyCode == Keys.Down || e.KeyCode == Keys.Up) && !_inSettings && !ActiveControlIsInput())
+        if ((key == Keys.Down || key == Keys.Up) && !_inSettings && !ActiveControlIsInput())
         {
-            NavigateList(e.KeyCode == Keys.Down ? 1 : -1);
-            e.Handled = true;
+            NavigateList(key == Keys.Down ? 1 : -1);
+            return true;
         }
-        else if (e.KeyCode == Keys.Enter && !_inSettings && ActiveControl is AppListSideItem && _selectedApp is not null)
+        if (key == Keys.Enter && !_inSettings && ActiveControl is AppListSideItem && _selectedApp is not null)
         {
             LaunchApp(_selectedApp);
-            e.Handled = true;
+            return true;
         }
-        else if (e.KeyCode == Keys.F5)
+        if (key == Keys.F5)
         {
             ReloadCatalog();
-            e.Handled = true;
+            return true;
         }
+        return false;
     }
 
     bool ActiveControlIsInput()
@@ -464,9 +479,10 @@ public sealed partial class MainForm : Form
             _btnTheme.Bounds = new Rectangle(_btnSettings.Left - S(8) - themeW, (headerH - btnH) / 2, themeW, btnH);
             _btnRefresh.Bounds = new Rectangle(_btnTheme.Left - S(8) - refreshW, (headerH - btnH) / 2, refreshW, btnH);
 
-            int searchMinX = _versionBadge.Right + S(24);
-            int searchMaxRight = _btnRefresh.Left - S(24);
-            int searchW = Math.Clamp(searchMaxRight - searchMinX, S(180), S(460));
+            int searchMinX = _versionBadge.Right + S(16);
+            int searchMaxRight = _btnRefresh.Left - S(16);
+            int availSearch = Math.Max(S(90), searchMaxRight - searchMinX);
+            int searchW = Math.Min(availSearch, S(460));
             int searchX = Math.Max(searchMinX, (_headerPanel.ClientSize.Width - searchW) / 2);
             if (searchX + searchW > searchMaxRight) searchX = Math.Max(searchMinX, searchMaxRight - searchW);
             _searchBox.Bounds = new Rectangle(searchX, (headerH - S(34)) / 2, searchW, S(34));

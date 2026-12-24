@@ -20,6 +20,74 @@ public static class NoreaFluentChrome
     [DllImport("user32.dll")]
     private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hWnd, string? pszSubAppName, string? pszSubIdList);
+
+    public static void ApplyDarkScrollbars(Control control, bool isDark)
+    {
+        if (!control.IsHandleCreated) return;
+        try
+        {
+            SetWindowTheme(control.Handle, isDark ? "DarkMode_Explorer" : "Explorer", null);
+        }
+        catch (DllNotFoundException) { }
+        catch (EntryPointNotFoundException) { }
+    }
+
+    public static readonly NoreaPalette HighContrastPalette = new(
+        Name: "HighContrast",
+        IsDark: true,
+        Bg: Color.FromArgb(0x00, 0x00, 0x00),
+        HeaderBg: Color.FromArgb(0x00, 0x00, 0x00),
+        PanelBg: Color.FromArgb(0x05, 0x05, 0x05),
+        CardBg: Color.FromArgb(0x0A, 0x0A, 0x0A),
+        CardHoverBg: Color.FromArgb(0x1F, 0x1F, 0x1F),
+        CardSelectedBg: Color.FromArgb(0x00, 0x33, 0x44),
+        InputBg: Color.FromArgb(0x00, 0x00, 0x00),
+        Border: Color.FromArgb(0xFF, 0xFF, 0xFF),
+        BorderStrong: Color.FromArgb(0xFF, 0xFF, 0xFF),
+        TextPrimary: Color.FromArgb(0xFF, 0xFF, 0xFF),
+        TextSecondary: Color.FromArgb(0xEE, 0xEE, 0xEE),
+        TextMuted: Color.FromArgb(0xDD, 0xDD, 0xDD),
+        BrandRed: Color.FromArgb(0xFF, 0xFF, 0x00),
+        BrandBlue: Color.FromArgb(0x1A, 0xEB, 0xFF),
+        BadgeBg: Color.FromArgb(0x00, 0x00, 0x00),
+        BadgeFg: Color.FromArgb(0x1A, 0xEB, 0xFF),
+        VersionStableBg: Color.FromArgb(0x1F, 0x1F, 0x1F),
+        VersionStableFg: Color.FromArgb(0xFF, 0xFF, 0xFF),
+        VersionCanaryBg: Color.FromArgb(0x33, 0x33, 0x00),
+        VersionCanaryFg: Color.FromArgb(0xFF, 0xFF, 0x00),
+        StatusGreen: Color.FromArgb(0x3F, 0xF2, 0x3F),
+        StatusAmber: Color.FromArgb(0xFF, 0xFF, 0x00),
+        StatusCoral: Color.FromArgb(0xFF, 0x5A, 0x5A),
+        PrimaryBtnBg: Color.FromArgb(0x1A, 0xEB, 0xFF),
+        PrimaryBtnFg: Color.FromArgb(0x00, 0x00, 0x00),
+        SecondaryBtnBg: Color.FromArgb(0x00, 0x00, 0x00),
+        SecondaryBtnHoverBg: Color.FromArgb(0x1F, 0x1F, 0x1F),
+        SecondaryBtnFg: Color.FromArgb(0xFF, 0xFF, 0xFF));
+
+    public static NoreaPalette ResolvePalette(NoreaPalette requested, bool? highContrastOverride = null) =>
+        (highContrastOverride ?? SystemInformation.HighContrast) ? HighContrastPalette : requested;
+
+    public static double CalculateContrastRatio(Color a, Color b)
+    {
+        static double RelLum(Color c)
+        {
+            static double Chan(byte v)
+            {
+                double s = v / 255.0;
+                return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+            }
+            return 0.2126 * Chan(c.R) + 0.7152 * Chan(c.G) + 0.0722 * Chan(c.B);
+        }
+
+        double l1 = RelLum(a);
+        double l2 = RelLum(b);
+        double hi = Math.Max(l1, l2);
+        double lo = Math.Min(l1, l2);
+        return (hi + 0.05) / (lo + 0.05);
+    }
+
     public static void ApplyWindows11Frame(Form form, NoreaPalette palette)
     {
         if (!form.IsHandleCreated) return;
@@ -361,6 +429,72 @@ public static class NoreaFluentChrome
                 g.DrawEllipse(pen, x + w * 0.12f, y + h * 0.12f, w * 0.76f, h * 0.76f);
                 g.FillEllipse(brush, x + w * 0.46f, y + h * 0.28f, w * 0.08f, h * 0.08f);
                 g.DrawLine(pen, x + w * 0.50f, y + h * 0.46f, x + w * 0.50f, y + h * 0.74f);
+                break;
+            case "arrow-left":
+                g.DrawLine(pen, x + w * 0.84f, y + h * 0.50f, x + w * 0.18f, y + h * 0.50f);
+                g.DrawLine(pen, x + w * 0.44f, y + h * 0.24f, x + w * 0.18f, y + h * 0.50f);
+                g.DrawLine(pen, x + w * 0.44f, y + h * 0.76f, x + w * 0.18f, y + h * 0.50f);
+                break;
+            case "arrow-right":
+                g.DrawLine(pen, x + w * 0.16f, y + h * 0.50f, x + w * 0.82f, y + h * 0.50f);
+                g.DrawLine(pen, x + w * 0.56f, y + h * 0.24f, x + w * 0.82f, y + h * 0.50f);
+                g.DrawLine(pen, x + w * 0.56f, y + h * 0.76f, x + w * 0.82f, y + h * 0.50f);
+                break;
+            case "arrow-up":
+                g.DrawLine(pen, x + w * 0.50f, y + h * 0.84f, x + w * 0.50f, y + h * 0.18f);
+                g.DrawLine(pen, x + w * 0.24f, y + h * 0.44f, x + w * 0.50f, y + h * 0.18f);
+                g.DrawLine(pen, x + w * 0.76f, y + h * 0.44f, x + w * 0.50f, y + h * 0.18f);
+                break;
+            case "plus":
+                g.DrawLine(pen, x + w * 0.50f, y + h * 0.18f, x + w * 0.50f, y + h * 0.82f);
+                g.DrawLine(pen, x + w * 0.18f, y + h * 0.50f, x + w * 0.82f, y + h * 0.50f);
+                break;
+            case "columns":
+                using (var colBox = GraphicsHelper.RoundRect(new RectangleF(x + w * 0.10f, y + h * 0.16f, w * 0.80f, h * 0.68f), Math.Max(1.5f, w * 0.10f)))
+                    g.DrawPath(pen, colBox);
+                g.DrawLine(pen, x + w * 0.50f, y + h * 0.16f, x + w * 0.50f, y + h * 0.84f);
+                break;
+            case "sidebar":
+                using (var sbBox = GraphicsHelper.RoundRect(new RectangleF(x + w * 0.10f, y + h * 0.16f, w * 0.80f, h * 0.68f), Math.Max(1.5f, w * 0.10f)))
+                    g.DrawPath(pen, sbBox);
+                g.DrawLine(pen, x + w * 0.64f, y + h * 0.16f, x + w * 0.64f, y + h * 0.84f);
+                break;
+            case "eye":
+                g.DrawArc(pen, x + w * 0.08f, y + h * 0.18f, w * 0.84f, h * 0.84f, 200, 140);
+                g.DrawArc(pen, x + w * 0.08f, y - h * 0.02f, w * 0.84f, h * 0.84f, 20, 140);
+                g.DrawEllipse(pen, x + w * 0.36f, y + h * 0.36f, w * 0.28f, h * 0.28f);
+                break;
+            case "eye-off":
+                g.DrawArc(pen, x + w * 0.08f, y + h * 0.18f, w * 0.84f, h * 0.84f, 200, 140);
+                g.DrawArc(pen, x + w * 0.08f, y - h * 0.02f, w * 0.84f, h * 0.84f, 20, 140);
+                g.DrawLine(pen, x + w * 0.16f, y + h * 0.84f, x + w * 0.84f, y + h * 0.16f);
+                break;
+            case "hash":
+                g.DrawLine(pen, x + w * 0.18f, y + h * 0.36f, x + w * 0.84f, y + h * 0.36f);
+                g.DrawLine(pen, x + w * 0.16f, y + h * 0.64f, x + w * 0.82f, y + h * 0.64f);
+                g.DrawLine(pen, x + w * 0.38f, y + h * 0.16f, x + w * 0.30f, y + h * 0.84f);
+                g.DrawLine(pen, x + w * 0.70f, y + h * 0.16f, x + w * 0.62f, y + h * 0.84f);
+                break;
+            case "tag":
+                g.DrawPolygon(pen, [
+                    new PointF(x + w * 0.16f, y + h * 0.16f),
+                    new PointF(x + w * 0.50f, y + h * 0.16f),
+                    new PointF(x + w * 0.86f, y + h * 0.52f),
+                    new PointF(x + w * 0.52f, y + h * 0.86f),
+                    new PointF(x + w * 0.16f, y + h * 0.50f)
+                ]);
+                g.FillEllipse(brush, x + w * 0.28f, y + h * 0.28f, w * 0.11f, h * 0.11f);
+                break;
+            case "command":
+                g.DrawPolygon(pen, [
+                    new PointF(x + w * 0.14f, y + h * 0.22f),
+                    new PointF(x + w * 0.86f, y + h * 0.22f),
+                    new PointF(x + w * 0.86f, y + h * 0.78f),
+                    new PointF(x + w * 0.14f, y + h * 0.78f)
+                ]);
+                g.DrawLine(pen, x + w * 0.28f, y + h * 0.38f, x + w * 0.44f, y + h * 0.50f);
+                g.DrawLine(pen, x + w * 0.28f, y + h * 0.62f, x + w * 0.44f, y + h * 0.50f);
+                g.DrawLine(pen, x + w * 0.50f, y + h * 0.62f, x + w * 0.72f, y + h * 0.62f);
                 break;
         }
     }

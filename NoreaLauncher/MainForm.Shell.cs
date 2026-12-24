@@ -20,9 +20,17 @@ public sealed partial class MainForm
         NoreaFluentChrome.ApplyMenuTheme(_trayMenu, _theme.Palette);
     }
 
+    void OnUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        try { BeginInvoke(() => ApplyTheme()); } catch { }
+    }
+
     internal void ApplyTheme(LauncherTheme? explicitTheme = null)
     {
-        _theme = explicitTheme ?? LauncherTheme.FromAppearance(_settings.Appearance);
+        var baseTheme = explicitTheme ?? LauncherTheme.FromAppearance(_settings.Appearance);
+        var resolved = NoreaFluentChrome.ResolvePalette(baseTheme.Palette, HighContrastOverride);
+        _theme = ReferenceEquals(resolved, baseTheme.Palette) ? baseTheme : LauncherTheme.FromPalette(resolved);
         NoreaFluentChrome.ApplyWindows11Frame(this, _theme.Palette);
 
         SuspendLayout();
@@ -101,6 +109,8 @@ public sealed partial class MainForm
     {
         if (disposing)
         {
+            if (_enableBackgroundServices)
+                Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             _procTimer.Dispose();
             _trayIcon?.Dispose();
             _trayMenu.Dispose();
