@@ -4,6 +4,7 @@ using WinSCPREA;
 
 namespace NOREA.Tests;
 
+[Collection("WinScpEnv")]
 public class WinScpReaTests
 {
     [Theory]

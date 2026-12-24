@@ -7,6 +7,7 @@ using Xunit;
 
 namespace NOREA.Tests;
 
+[Collection("WinScpEnv")]
 public sealed class WinScpReaUiTests
 {
     private const string LocalSftpServerScript = """

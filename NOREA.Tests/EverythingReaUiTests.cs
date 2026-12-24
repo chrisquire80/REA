@@ -5,6 +5,7 @@ using Xunit;
 
 namespace NOREA.Tests;
 
+[Collection("EverythingEnv")]
 public class EverythingReaUiTests
 {
     [ThreadStatic]
