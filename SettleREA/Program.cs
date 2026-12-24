@@ -1,3 +1,5 @@
+using NoreaDesign;
+
 namespace SettleREA;
 
 internal static class Program
@@ -18,15 +20,28 @@ internal static class Program
             };
 
             string? workspaceDir = null;
+            string? exportDir = null;
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i].Equals("--workspace", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                     workspaceDir = args[++i];
+                else if (args[i].Equals("--export-preview", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    exportDir = args[++i];
                 else if (!args[i].StartsWith("--", StringComparison.Ordinal) && Directory.Exists(args[i]) && workspaceDir == null)
                     workspaceDir = args[i];
             }
 
             ApplicationConfiguration.Initialize();
+
+            if (!string.IsNullOrWhiteSpace(exportDir))
+            {
+                using var previewForm = new MainForm(workspaceDir, initialPalette: NoreaStyles.Dark);
+                previewForm.Show();
+                Application.DoEvents();
+                previewForm.RunExportPreview(exportDir);
+                return;
+            }
+
             Application.Run(new MainForm(workspaceDir));
         }
         catch (Exception exception)

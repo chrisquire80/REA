@@ -27,6 +27,7 @@
     <ProjectReference Include="..\FilesREA.Core\FilesREA.Core.csproj" />
     <ProjectReference Include="..\FilesREA\FilesREA.csproj" />
     <ProjectReference Include="..\SettleREA.Core\SettleREA.Core.csproj" />
+    <ProjectReference Include="..\SettleREA\SettleREA.csproj" />
   </ItemGroup>
 
   <ItemGroup>
