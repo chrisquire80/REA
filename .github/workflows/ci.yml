@@ -47,6 +47,9 @@ jobs:
       - name: Build
         run: dotnet build NOREA.slnx -c Release --no-restore
 
+      - name: Install paramiko for isolated SFTP tests
+        run: python -m pip install paramiko
+
       - name: Test with coverage
         shell: pwsh
         run: dotnet test NOREA.Tests/NOREA.Tests.csproj -c Release --no-build --verbosity normal --collect:"XPlat Code Coverage" --results-directory coverage

@@ -7,6 +7,7 @@ public sealed class AppDetailView : Panel
     AppEntry? _app;
     LauncherTheme _theme = LauncherTheme.Dark;
     bool _relayouting;
+    bool _guideBuilt;
 
     readonly Panel _scrollPanel = new() { Dock = DockStyle.Fill, AutoScroll = true };
 
@@ -196,8 +197,16 @@ public sealed class AppDetailView : Panel
         _analysisGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _analysisExpander.ContentHost.Controls.Add(_analysisGrid);
 
-        // Quick Guide Expander
-        _guideExpander.ExpandedChanged += (_, _) => LayoutCards();
+        // Quick Guide Expander (lazy-built on expand)
+        _guideExpander.ExpandedChanged += (_, _) =>
+        {
+            if (_guideExpander.IsExpanded && !_guideBuilt && _app?.UsageGuide is not null)
+            {
+                BuildGuideContent(_app.UsageGuide);
+                _guideBuilt = true;
+            }
+            LayoutCards();
+        };
         _guideExpander.ContentHost.Controls.Add(_guideInnerPanel);
 
         _emptyLabel.Font = _taglineFont;
@@ -396,11 +405,27 @@ public sealed class AppDetailView : Panel
         // Quick Guide expander
         bool hasGuide = _app.UsageGuide is not null &&
             (_app.UsageGuide.Examples.Count > 0 || _app.UsageGuide.Notes.Count > 0 || !string.IsNullOrWhiteSpace(_app.UsageGuide.Introduction));
+        _guideBuilt = false;
         _guideExpander.Visible = hasGuide;
         if (hasGuide)
         {
             _guideExpander.Title = _app.UsageGuide!.Title;
-            BuildGuideContent(_app.UsageGuide);
+            if (_guideExpander.IsExpanded)
+            {
+                BuildGuideContent(_app.UsageGuide);
+                _guideBuilt = true;
+            }
+            else if (_guideInnerPanel.Controls.Count > 0)
+            {
+                _guideInnerPanel.SuspendLayout();
+                while (_guideInnerPanel.Controls.Count > 0)
+                {
+                    var c = _guideInnerPanel.Controls[0];
+                    _guideInnerPanel.Controls.RemoveAt(0);
+                    c.Dispose();
+                }
+                _guideInnerPanel.ResumeLayout(false);
+            }
         }
 
         LayoutCards();

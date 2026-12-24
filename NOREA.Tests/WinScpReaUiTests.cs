@@ -232,25 +232,50 @@ if __name__ == "__main__":
 
         public LocalSftpServer(string scriptPath, string rootDir, string keyFile, int port = 0)
         {
-            var psi = new ProcessStartInfo("py")
+            var candidates = new (string FileName, string Prefix)[]
             {
-                Arguments = $"-3.14 \"{scriptPath}\" --root \"{rootDir}\" --host-key-file \"{keyFile}\" --port {port}",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
+                ("python", ""),
+                ("py", "-3.14 "),
+                ("py", "-3 ")
             };
-            _process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start isolated SFTP server via py -3.14");
-            string? ready = _process.StandardOutput.ReadLine();
-            if (string.IsNullOrWhiteSpace(ready) || !ready.StartsWith("READY ", StringComparison.Ordinal))
+
+            string lastError = "";
+            foreach (var (fileName, prefix) in candidates)
             {
-                string err = _process.StandardError.ReadToEnd();
-                Dispose();
-                throw new InvalidOperationException($"SFTP server did not become ready. stdout='{ready}' stderr='{err}'");
+                Process? proc = null;
+                try
+                {
+                    var psi = new ProcessStartInfo(fileName)
+                    {
+                        Arguments = $"{prefix}\"{scriptPath}\" --root \"{rootDir}\" --host-key-file \"{keyFile}\" --port {port}",
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    proc = Process.Start(psi);
+                    if (proc is null) continue;
+                    string? ready = proc.StandardOutput.ReadLine();
+                    if (!string.IsNullOrWhiteSpace(ready) && ready.StartsWith("READY ", StringComparison.Ordinal))
+                    {
+                        _process = proc;
+                        var parts = ready.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+                        Port = int.Parse(parts[1]);
+                        FingerprintSha256 = parts[2].Trim();
+                        return;
+                    }
+                    lastError = $"cmd='{fileName} {prefix.Trim()}' stdout='{ready}' stderr='{proc.StandardError.ReadToEnd()}'";
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    proc.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    lastError = $"cmd='{fileName} {prefix.Trim()}' ex='{ex.Message}'";
+                    proc?.Dispose();
+                }
             }
-            var parts = ready.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
-            Port = int.Parse(parts[1]);
-            FingerprintSha256 = parts[2].Trim();
+
+            throw new InvalidOperationException($"SFTP server did not become ready. {lastError}");
         }
 
         public void Dispose()
