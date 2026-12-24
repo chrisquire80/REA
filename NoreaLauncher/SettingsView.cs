@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using NoreaDesign;
 
 namespace NoreaLauncher;
 
@@ -6,34 +7,76 @@ public sealed class SettingsView : UserControl
 {
     readonly LauncherSettings _settings;
     LauncherTheme _theme = LauncherTheme.Dark;
+    bool _loading;
+    bool _relayouting;
+    bool _layoutReady;
 
     readonly Panel _scrollHost = new() { Dock = DockStyle.Fill, AutoScroll = true };
     readonly Panel _canvas = new();
-    readonly Panel _footer = new() { Dock = DockStyle.Bottom, Height = 64 };
+    readonly Panel _footer = new() { Dock = DockStyle.Bottom };
 
-    // Controlli impostazioni
-    readonly ComboBox _cbUpdateMode = MakeCombo(160);
-    readonly ComboBox _cbInstallFormat = MakeCombo(250);
-    readonly Panel _installFolderBox = new() { Height = 30, Padding = new Padding(6, 5, 6, 4) };
-    readonly TextBox _tbInstallFolder = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 9.2f) };
+    // Header
+    readonly Panel _headerBox = new();
+    readonly Label _titleLabel = new() { Text = "Impostazioni", AutoSize = true, UseMnemonic = false };
+    readonly Label _subLabel = new() { AutoSize = true, UseMnemonic = false };
+
+    // Cards
+    readonly NoreaCardPanel _cardUpd = new() { CornerRadius = 10 };
+    readonly NoreaCardPanel _cardApp = new() { CornerRadius = 10 };
+    readonly NoreaCardPanel _cardCloud = new() { CornerRadius = 10 };
+    readonly NoreaCardPanel _cardPrivacy = new() { CornerRadius = 10 };
+    readonly NoreaCardPanel _cardAi = new() { CornerRadius = 10 };
+    readonly NoreaCardPanel _cardFolder = new() { CornerRadius = 10 };
+    readonly NoreaCardPanel _cardWin = new() { CornerRadius = 10 };
+    readonly NoreaCardPanel _cardBg = new() { CornerRadius = 10 };
+    readonly NoreaCardPanel _cardCommunity = new() { CornerRadius = 10 };
+
+    // Controls — all promoted to fields so SetTheme updates every single one
+    readonly ComboBox _cbUpdateMode = MakeCombo();
+    readonly ComboBox _cbInstallFormat = MakeCombo();
+
+    readonly NoreaCardPanel _installFolderBox = new() { CornerRadius = 6 };
+    readonly TextBox _tbInstallFolder = new() { BorderStyle = BorderStyle.None, ReadOnly = true, AccessibleName = "Cartella di installazione predefinita" };
+
+    readonly NoreaCardPanel _repoBox = new() { CornerRadius = 6 };
+    readonly TextBox _tbRepo = new() { BorderStyle = BorderStyle.None, AccessibleName = "Repository GitHub aggiornamenti cloud" };
+
     readonly ToolTip _toolTip = new();
 
-    readonly CheckBox _chkAutoInstall = new() { AutoSize = true, Text = "Installa automaticamente gli aggiornamenti disponibili", UseMnemonic = false };
-    readonly CheckBox _chkNotify = new() { AutoSize = true, Text = "Mostra notifica quando è disponibile un aggiornamento", UseMnemonic = false };
-    readonly CheckBox _chkHidePlanned = new() { AutoSize = true, Text = "Nascondi applicazioni pianificate non compilate", UseMnemonic = false };
-    readonly CheckBox _chkTray = new() { AutoSize = true, Text = "Riduci nella barra delle applicazioni alla chiusura", UseMnemonic = false };
-    readonly CheckBox _chkLogin = new() { AutoSize = true, Text = "Avvia NOREA Launcher all'accesso di Windows", UseMnemonic = false };
-    readonly CheckBox _chkTelemetry = new() { AutoSize = true, Text = "Mostra RAM, tempo di attività e thread (restano su questo PC)", UseMnemonic = false };
+    readonly CheckBox _chkAutoInstall = new() { AutoSize = true, Text = "Installa automaticamente gli aggiornamenti disponibili", UseMnemonic = false, AccessibleName = "Installa automaticamente aggiornamenti" };
+    readonly CheckBox _chkNotify = new() { AutoSize = true, Text = "Mostra notifica quando è disponibile un aggiornamento", UseMnemonic = false, AccessibleName = "Notifica aggiornamenti disponibili" };
+    readonly CheckBox _chkHidePlanned = new() { AutoSize = true, Text = "Nascondi applicazioni pianificate non compilate", UseMnemonic = false, AccessibleName = "Nascondi applicazioni pianificate" };
+    readonly CheckBox _chkCloudStartup = new() { AutoSize = true, Text = "Verifica aggiornamenti cloud all'avvio", UseMnemonic = false, AccessibleName = "Verifica aggiornamenti cloud all'avvio" };
+    readonly CheckBox _chkTray = new() { AutoSize = true, Text = "Riduci nella barra delle applicazioni alla chiusura", UseMnemonic = false, AccessibleName = "Riduci nella tray alla chiusura" };
+    readonly CheckBox _chkLogin = new() { AutoSize = true, Text = "Avvia NOREA Launcher all'accesso di Windows", UseMnemonic = false, AccessibleName = "Avvia all'accesso di Windows" };
+    readonly CheckBox _chkTelemetry = new() { AutoSize = true, Text = "Mostra RAM, tempo di attività e thread (solo locali)", UseMnemonic = false, AccessibleName = "Mostra telemetria locale processi" };
 
-    readonly Button _btnSys = new(), _btnDark = new(), _btnLight = new();
-    readonly Button _btnBrowse = new(), _btnDefaultFolder = new();
-    readonly Button _btnOpenWs = new(), _btnEditCatalog = new(), _btnAddApp = new();
-    readonly Button _btnQuit = new(), _btnDone = new();
+    readonly NoreaFluentButton _btnSys = new() { Kind = NoreaButtonKind.Secondary, Text = "Sistema", AccessibleName = "Tema di sistema" };
+    readonly NoreaFluentButton _btnDark = new() { Kind = NoreaButtonKind.Secondary, Text = "Scuro", AccessibleName = "Tema scuro" };
+    readonly NoreaFluentButton _btnLight = new() { Kind = NoreaButtonKind.Secondary, Text = "Chiaro", AccessibleName = "Tema chiaro" };
+    readonly NoreaFluentButton _btnCheckCloud = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "refresh", Text = "Verifica ora", AccessibleName = "Verifica aggiornamenti cloud ora" };
+    readonly NoreaFluentButton _btnTestFlyout = new() { Kind = NoreaButtonKind.Secondary, Text = "Prova flyout", AccessibleName = "Mostra demo flyout aggiornamento" };
+    readonly NoreaFluentButton _btnSetupAi = new() { Kind = NoreaButtonKind.Primary, Text = "Collega ad AI", AccessibleName = "Configura integrazione AI MCP" };
+    readonly NoreaFluentButton _btnBrowse = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Sfoglia...", AccessibleName = "Sfoglia cartella di installazione" };
+    readonly NoreaFluentButton _btnDefaultFolder = new() { Kind = NoreaButtonKind.Secondary, Text = "Predefinita", AccessibleName = "Ripristina cartella predefinita" };
+    readonly NoreaFluentButton _btnTogglePath = new() { Kind = NoreaButtonKind.Secondary, AccessibleName = "Aggiungi o rimuovi binari NOREA dal PATH utente" };
+    readonly NoreaFluentButton _btnAddApp = new() { Kind = NoreaButtonKind.Primary, Text = "Nuova app", AccessibleName = "Aggiungi nuova applicazione" };
+    readonly NoreaFluentButton _btnOpenWs = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Workspace", AccessibleName = "Apri cartella workspace" };
+    readonly NoreaFluentButton _btnEditCatalog = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "doc", Text = "Catalogo", AccessibleName = "Apri file catalogo JSON" };
+    readonly NoreaFluentButton _btnQuit = new() { Kind = NoreaButtonKind.Secondary, Text = "Esci", AccessibleName = "Esci da NOREA Launcher" };
+    readonly NoreaFluentButton _btnDone = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "check", Text = "Fatto", AccessibleName = "Chiudi impostazioni" };
 
-    readonly List<Panel> _cards = [];
+    readonly List<NoreaCardPanel> _cards = [];
     readonly List<Label> _headers = [];
     readonly List<Label> _labels = [];
     readonly List<Label> _mutedLabels = [];
+
+    readonly Font _titleFont = NoreaStyles.CreateUiFont(16f, FontStyle.Bold);
+    readonly Font _sectionFont = NoreaStyles.CreateDataFont(8.1f, FontStyle.Bold);
+    readonly Font _bodyFont = NoreaStyles.CreateUiFont(9.1f, FontStyle.Regular);
+    readonly Font _bodyBoldFont = NoreaStyles.CreateUiFont(8.8f, FontStyle.Bold);
+    readonly Font _mutedFont = NoreaStyles.CreateUiFont(8.3f, FontStyle.Regular);
+    readonly Font _monoFont = NoreaStyles.CreateDataFont(8.9f, FontStyle.Regular);
 
     public event EventHandler? DoneRequested;
     public event EventHandler? QuitRequested;
@@ -43,324 +86,360 @@ public sealed class SettingsView : UserControl
     public event EventHandler? TestFlyoutRequested;
     public event EventHandler? SetupAiRequested;
 
+    public CheckBox TelemetryCheckBox => _chkTelemetry;
+    public CheckBox KeepInTrayCheckBox => _chkTray;
+    public TextBox RepoTextBox => _tbRepo;
+    public NoreaFluentButton DoneButton => _btnDone;
+    public NoreaFluentButton DarkThemeButton => _btnDark;
+    public NoreaFluentButton LightThemeButton => _btnLight;
+
     public SettingsView(LauncherSettings settings)
     {
         _settings = settings;
         Dock = DockStyle.Fill;
+        DoubleBuffered = true;
 
         _cbUpdateMode.Items.AddRange(["Automatico", "Manuale"]);
+        _cbUpdateMode.AccessibleName = "Modalità controllo aggiornamenti";
         _cbInstallFormat.Items.AddRange(["Portable (.exe) + Associazioni", "Portable (.exe)", "Collegamento Desktop + Portable"]);
+        _cbInstallFormat.AccessibleName = "Formato di installazione";
 
         BuildLayout();
         LoadFromSettings();
     }
 
-    static ComboBox MakeCombo(int width)
+    int S(int px) => (int)Math.Round(px * (DeviceDpi / 96f));
+
+    static ComboBox MakeCombo() => new()
     {
-        var cb = new ComboBox
-        {
-            Width = width,
-            Height = 28,
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            FlatStyle = FlatStyle.Flat,
-            Font = new Font("Segoe UI", 9f),
-            Cursor = Cursors.Hand
-        };
-        return cb;
-    }
+        DropDownStyle = ComboBoxStyle.DropDownList,
+        FlatStyle = FlatStyle.Flat,
+        Cursor = Cursors.Hand
+    };
 
     void BuildLayout()
     {
+        _scrollHost.Controls.Add(_canvas);
         Controls.Add(_scrollHost);
         Controls.Add(_footer);
 
-        var headerBox = new Panel { Location = new Point(28, 16), Size = new Size(500, 64) };
-        headerBox.Paint += (_, e) =>
+        // Header
+        _headerBox.Paint += (_, e) =>
         {
-            GraphicsHelper.DrawNoreaPrismLogo(e.Graphics, new RectangleF(0, 4, 38, 38), _theme.BrandBlue, _theme.BrandRed);
-            using var fTitle = new Font("Segoe UI", 16f, FontStyle.Bold);
-            using var fSub = new Font("Consolas", 8.2f, FontStyle.Regular);
-            TextRenderer.DrawText(e.Graphics, "Impostazioni", fTitle, new Point(48, 2), _theme.TextPrimary, TextFormatFlags.NoPadding);
-            string lVer = typeof(SettingsView).Assembly.GetName().Version?.ToString(3) ?? "2.6.1";
-            TextRenderer.DrawText(e.Graphics, $"NOREA LAUNCHER v{lVer}", fSub, new Point(50, 36), _theme.TextMuted, TextFormatFlags.NoPadding);
+            NoreaFluentChrome.DrawNoreaPrismLogo(e.Graphics, new RectangleF(0, S(6), S(30), S(30)), _theme.IsDark);
         };
-        _canvas.Controls.Add(headerBox);
-
-        int leftX = 28, rightX = 510, colW = 460;
+        _titleLabel.Font = _titleFont;
+        string lVer = typeof(SettingsView).Assembly.GetName().Version?.ToString(3) ?? "3.0.0";
+        _subLabel.Text = $"NOREA LAUNCHER v{lVer}";
+        _subLabel.Font = _sectionFont;
+        _headerBox.Controls.AddRange([_titleLabel, _subLabel]);
+        _canvas.Controls.Add(_headerBox);
 
         // --- COLONNA SINISTRA ---
-        var cardUpd = MakeCard("AGGIORNAMENTI", leftX, 86, colW, 160);
-        cardUpd.Controls.Add(MakeBodyLabel("Controllo aggiornamenti", 18, 44));
-        _cbUpdateMode.Location = new Point(colW - 18 - _cbUpdateMode.Width, 40);
-        _cbUpdateMode.SelectedIndexChanged += (_, _) => { _settings.CheckUpdatesMode = _cbUpdateMode.Text; _settings.Save(); };
-        cardUpd.Controls.Add(_cbUpdateMode);
+        RegisterCard(_cardUpd, "AGGIORNAMENTI");
+        var lblUpdMode = MakeBodyLabel("Controllo aggiornamenti");
+        _cbUpdateMode.Font = _bodyFont;
+        _cbUpdateMode.SelectedIndexChanged += (_, _) => { if (!_loading) { _settings.CheckUpdatesMode = _cbUpdateMode.Text; _settings.Save(); } };
+        _chkAutoInstall.Font = _bodyFont;
+        _chkNotify.Font = _bodyFont;
+        _chkAutoInstall.CheckedChanged += (_, _) => SyncBooleans();
+        _chkNotify.CheckedChanged += (_, _) => SyncBooleans();
+        _cardUpd.Controls.AddRange([lblUpdMode, _cbUpdateMode, _chkAutoInstall, _chkNotify]);
 
-        _chkAutoInstall.Location = new Point(18, 80);
-        _chkNotify.Location = new Point(18, 114);
-        foreach (var chk in new[] { _chkAutoInstall, _chkNotify })
-        {
-            chk.CheckedChanged += (_, _) => SyncBooleans();
-            cardUpd.Controls.Add(chk);
-        }
-
-        var cardApp = MakeCard("ASPETTO E TEMA", leftX, 260, colW, 134);
-        SetupSegmentButton(_btnSys, "SISTEMA", 18, 44, 110, () => SetAppearance("System"));
-        SetupSegmentButton(_btnDark, "SCURO", 134, 44, 85, () => SetAppearance("Dark"));
-        SetupSegmentButton(_btnLight, "CHIARO", 225, 44, 90, () => SetAppearance("Light"));
-        cardApp.Controls.AddRange([_btnSys, _btnDark, _btnLight]);
-
-        _chkHidePlanned.Location = new Point(18, 92);
+        RegisterCard(_cardApp, "ASPETTO E TEMA");
+        _btnSys.Font = _bodyBoldFont;
+        _btnDark.Font = _bodyBoldFont;
+        _btnLight.Font = _bodyBoldFont;
+        _btnSys.Clicked += (_, _) => SetAppearance("System");
+        _btnDark.Clicked += (_, _) => SetAppearance("Dark");
+        _btnLight.Clicked += (_, _) => SetAppearance("Light");
+        _chkHidePlanned.Font = _bodyFont;
         _chkHidePlanned.CheckedChanged += (_, _) => SyncBooleans();
-        cardApp.Controls.Add(_chkHidePlanned);
+        _cardApp.Controls.AddRange([_btnSys, _btnDark, _btnLight, _chkHidePlanned]);
 
-        var cardCloud = MakeCard("AGGIORNAMENTI CLOUD (GITHUB)", leftX, 408, colW, 160);
-        cardCloud.Controls.Add(MakeMutedLabel("Repository GitHub per release e aggiornamenti:", 18, 36));
-
-        var repoBox = new Panel { Location = new Point(18, 56), Size = new Size(colW - 36, 28), Padding = new Padding(6, 4, 6, 4) };
-        var tbRepo = new TextBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, Text = _settings.GitHubRepo, Font = new Font("Consolas", 9.2f) };
-        tbRepo.TextChanged += (_, _) =>
+        RegisterCard(_cardCloud, "AGGIORNAMENTI CLOUD (GITHUB)");
+        var lblRepo = MakeMutedLabel("Repository GitHub per release e aggiornamenti:");
+        _tbRepo.Font = _monoFont;
+        _tbRepo.Text = _settings.GitHubRepo;
+        _tbRepo.TextChanged += (_, _) =>
         {
-            if (LauncherSettings.IsRetiredGitHubRepo(tbRepo.Text))
+            if (_loading) return;
+            if (LauncherSettings.IsRetiredGitHubRepo(_tbRepo.Text))
             {
-                tbRepo.Text = LauncherSettings.DefaultGitHubRepo;
+                _tbRepo.Text = LauncherSettings.DefaultGitHubRepo;
                 return;
             }
-            _settings.GitHubRepo = tbRepo.Text.Trim();
+            _settings.GitHubRepo = _tbRepo.Text.Trim();
             _settings.Save();
         };
-        repoBox.Controls.Add(tbRepo);
-        repoBox.Paint += (_, e) =>
-        {
-            using var p = new Pen(_theme.BorderStrong);
-            e.Graphics.DrawRectangle(p, 0, 0, repoBox.Width - 1, repoBox.Height - 1);
-        };
-        cardCloud.Controls.Add(repoBox);
+        _repoBox.Controls.Add(_tbRepo);
+        _chkCloudStartup.Font = _bodyFont;
+        _chkCloudStartup.CheckedChanged += (_, _) => { if (!_loading) { _settings.CheckCloudUpdatesOnStartup = _chkCloudStartup.Checked; _settings.Save(); } };
+        _btnCheckCloud.Font = _bodyBoldFont;
+        _btnCheckCloud.Clicked += (_, _) => CheckCloudUpdatesRequested?.Invoke(this, EventArgs.Empty);
+        _btnTestFlyout.Font = _bodyBoldFont;
+        _btnTestFlyout.Clicked += (_, _) => TestFlyoutRequested?.Invoke(this, EventArgs.Empty);
+        _cardCloud.Controls.AddRange([lblRepo, _repoBox, _chkCloudStartup, _btnCheckCloud, _btnTestFlyout]);
 
-        var chkCloudStartup = new CheckBox
-        {
-            Location = new Point(18, 92),
-            AutoSize = true,
-            Text = "Verifica aggiornamenti cloud all'avvio",
-            Checked = _settings.CheckCloudUpdatesOnStartup
-        };
-        chkCloudStartup.CheckedChanged += (_, _) => { _settings.CheckCloudUpdatesOnStartup = chkCloudStartup.Checked; _settings.Save(); };
-        cardCloud.Controls.Add(chkCloudStartup);
-
-        var btnCheckCloud = new Button();
-        SetupOutlineButton(btnCheckCloud, "VERIFICA ORA", 18, 118, 140, () => CheckCloudUpdatesRequested?.Invoke(this, EventArgs.Empty));
-        cardCloud.Controls.Add(btnCheckCloud);
-
-        var btnTestFlyout = new Button();
-        SetupOutlineButton(btnTestFlyout, "PROVA FLYOUT NOTIFICA", 168, 118, 200, () => TestFlyoutRequested?.Invoke(this, EventArgs.Empty));
-        cardCloud.Controls.Add(btnTestFlyout);
-
-        var cardPrivacy = MakeCard("PRIVACY E TELEMETRIA", leftX, 582, colW, 128);
-        cardPrivacy.Controls.Add(MakeMutedLabel("Nessun dato di utilizzo viene inviato a un server.", 18, 40));
-        _chkTelemetry.Location = new Point(18, 64);
+        RegisterCard(_cardPrivacy, "PRIVACY E TELEMETRIA");
+        var lblPriv1 = MakeMutedLabel("Nessun dato di utilizzo viene inviato a server esterni.");
+        _chkTelemetry.Font = _bodyFont;
         _chkTelemetry.CheckedChanged += (_, _) => SyncBooleans();
-        cardPrivacy.Controls.Add(_chkTelemetry);
-        cardPrivacy.Controls.Add(MakeMutedLabel("L'unica richiesta di rete è il controllo aggiornamenti, qui sopra.", 18, 94));
+        var lblPriv2 = MakeMutedLabel("L'unica richiesta di rete è il controllo aggiornamenti configurato sopra.");
+        _cardPrivacy.Controls.AddRange([lblPriv1, _chkTelemetry, lblPriv2]);
 
-        var cardAi = MakeCard("INTEGRAZIONE AI (CLAUDE & ANTIGRAVITY)", leftX, 724, colW, 114);
-        cardAi.Controls.Add(MakeMutedLabel("Collega NotepadREA e NoreaLauncher come strumenti per assistenti AI", 18, 38));
-        var btnSetupAi = new Button();
-        SetupPrimaryButton(btnSetupAi, "COLLEGA AD AI", 18, 64, 160, () => SetupAiRequested?.Invoke(this, EventArgs.Empty));
-        cardAi.Controls.Add(btnSetupAi);
+        RegisterCard(_cardAi, "INTEGRAZIONE AI (CLAUDE & ANTIGRAVITY)");
+        var lblAi = MakeMutedLabel("Collega NotepadREA e NoreaLauncher come strumenti per assistenti AI.");
+        _btnSetupAi.Font = _bodyBoldFont;
+        _btnSetupAi.Clicked += (_, _) => SetupAiRequested?.Invoke(this, EventArgs.Empty);
+        _cardAi.Controls.AddRange([lblAi, _btnSetupAi]);
 
         // --- COLONNA DESTRA ---
-        var cardFolder = MakeCard("CARTELLA DI INSTALLAZIONE", rightX, 86, colW, 194);
-        cardFolder.Controls.Add(MakeBodyLabel("Cartella programmi predefinita", 18, 40));
-        _installFolderBox.Location = new Point(18, 64);
-        _installFolderBox.Width = colW - 36;
-        _installFolderBox.Paint += (_, e) =>
-        {
-            using var p = new Pen(_theme.BorderStrong);
-            e.Graphics.DrawRectangle(p, 0, 0, _installFolderBox.Width - 1, _installFolderBox.Height - 1);
-        };
-        _tbInstallFolder.ReadOnly = true;
+        RegisterCard(_cardFolder, "CARTELLA DI INSTALLAZIONE");
+        var lblFolder = MakeBodyLabel("Cartella programmi predefinita");
+        _tbInstallFolder.Font = _monoFont;
         _installFolderBox.Controls.Add(_tbInstallFolder);
-        cardFolder.Controls.Add(_installFolderBox);
-
-        cardFolder.Controls.Add(MakeMutedLabel("Le applicazioni della suite verranno installate qui.", 18, 100));
-        SetupOutlineButton(_btnBrowse, "SFOGLIA...", 18, 124, 105, BrowseInstallFolder);
-        SetupOutlineButton(_btnDefaultFolder, "PREDEFINITA", 128, 124, 130, () =>
+        var lblFolderHint = MakeMutedLabel("Le applicazioni della suite verranno installate in questa cartella.");
+        _btnBrowse.Font = _bodyBoldFont;
+        _btnBrowse.Clicked += (_, _) => BrowseInstallFolder();
+        _btnDefaultFolder.Font = _bodyBoldFont;
+        _btnDefaultFolder.Clicked += (_, _) =>
         {
             _settings.InstallFolder = LauncherSettings.DefaultInstallFolder;
             _settings.Save();
             _tbInstallFolder.Text = LauncherUtil.AnonymizePath(_settings.InstallFolder);
             _toolTip.SetToolTip(_tbInstallFolder, _settings.InstallFolder);
-        });
-
-        var btnTogglePath = new Button { Height = 28 };
-        void UpdatePathBtn()
-        {
-            bool isSet = LauncherUtil.IsPathConfigured();
-            btnTogglePath.Text = isSet ? "✓ PATH ATTIVO" : "+ INTEGRA NEL PATH";
-        }
-        UpdatePathBtn();
-        SetupOutlineButton(btnTogglePath, btnTogglePath.Text, 264, 124, 175, () =>
+        };
+        _btnTogglePath.Font = _bodyBoldFont;
+        _btnTogglePath.Clicked += (_, _) =>
         {
             bool nowSet = LauncherUtil.IsPathConfigured();
             LauncherUtil.SetUserPathConfigured(!nowSet);
-            UpdatePathBtn();
-        });
-        cardFolder.Controls.AddRange([_btnBrowse, _btnDefaultFolder, btnTogglePath]);
-        cardFolder.Controls.Add(MakeMutedLabel("I file esistenti mantengono la loro posizione corrente.", 18, 162));
+            UpdatePathButtonLabel();
+        };
+        UpdatePathButtonLabel();
+        var lblFolderFoot = MakeMutedLabel("I file esistenti mantengono la loro posizione corrente.");
+        _cardFolder.Controls.AddRange([lblFolder, _installFolderBox, lblFolderHint, _btnBrowse, _btnDefaultFolder, _btnTogglePath, lblFolderFoot]);
 
-        var cardWin = MakeCard("FORMATO DI INSTALLAZIONE", rightX, 294, colW, 112);
-        cardWin.Controls.Add(MakeBodyLabel("Tipo installazione", 18, 44));
-        _cbInstallFormat.Location = new Point(colW - 18 - _cbInstallFormat.Width, 40);
-        _cbInstallFormat.SelectedIndexChanged += (_, _) => { _settings.InstallFormat = _cbInstallFormat.Text; _settings.Save(); };
-        cardWin.Controls.Add(_cbInstallFormat);
-        cardWin.Controls.Add(MakeMutedLabel("Gli aggiornamenti preservano il formato configurato.", 18, 80));
+        RegisterCard(_cardWin, "FORMATO DI INSTALLAZIONE");
+        var lblWin = MakeBodyLabel("Tipo installazione");
+        _cbInstallFormat.Font = _bodyFont;
+        _cbInstallFormat.SelectedIndexChanged += (_, _) => { if (!_loading) { _settings.InstallFormat = _cbInstallFormat.Text; _settings.Save(); } };
+        var lblWinHint = MakeMutedLabel("Gli aggiornamenti preservano il formato configurato.");
+        _cardWin.Controls.AddRange([lblWin, _cbInstallFormat, lblWinHint]);
 
-        var cardBg = MakeCard("ESECUZIONE IN BACKGROUND", rightX, 420, colW, 110);
-        _chkTray.Location = new Point(18, 44);
-        _chkLogin.Location = new Point(18, 74);
+        RegisterCard(_cardBg, "ESECUZIONE IN BACKGROUND");
+        _chkTray.Font = _bodyFont;
+        _chkLogin.Font = _bodyFont;
         _chkTray.CheckedChanged += (_, _) => SyncBooleans();
         _chkLogin.CheckedChanged += (_, _) => { SyncBooleans(); _settings.ApplyStartupRegistry(); };
-        cardBg.Controls.AddRange([_chkTray, _chkLogin]);
+        _cardBg.Controls.AddRange([_chkTray, _chkLogin]);
 
-        var cardCommunity = MakeCard("CATALOGO E AREA DI LAVORO", rightX, 544, colW, 112);
-        cardCommunity.Controls.Add(MakeMutedLabel("Gestione progetti analizzati e catalogo della suite", 18, 40));
-        SetupPrimaryButton(_btnAddApp, "NUOVA APP", 18, 64, 125, () => AddAppRequested?.Invoke(this, EventArgs.Empty));
-        SetupOutlineButton(_btnOpenWs, "WORKSPACE", 152, 64, 125, () =>
+        RegisterCard(_cardCommunity, "CATALOGO E AREA DI LAVORO");
+        var lblComm = MakeMutedLabel("Gestione progetti analizzati e catalogo della suite.");
+        _btnAddApp.Font = _bodyBoldFont;
+        _btnAddApp.Clicked += (_, _) => AddAppRequested?.Invoke(this, EventArgs.Empty);
+        _btnOpenWs.Font = _bodyBoldFont;
+        _btnOpenWs.Clicked += (_, _) =>
         {
             var ws = _settings.WorkspaceDir ?? LauncherSettings.DetectWorkspaceDir();
             if (Directory.Exists(ws)) Process.Start("explorer.exe", ws);
-        });
-        SetupOutlineButton(_btnEditCatalog, "CATALOGO", 286, 64, 125, () =>
+        };
+        _btnEditCatalog.Font = _bodyBoldFont;
+        _btnEditCatalog.Clicked += (_, _) =>
         {
             var cat = CatalogService.GetCatalogPath(_settings);
             var notepadRea = Path.Combine(_settings.WorkspaceDir ?? "", "dist", "NotepadREA.exe");
             if (File.Exists(notepadRea)) Process.Start(notepadRea, $"\"{cat}\"");
             else Process.Start("notepad.exe", $"\"{cat}\"");
-        });
-        cardCommunity.Controls.AddRange([_btnAddApp, _btnOpenWs, _btnEditCatalog]);
-
-        _canvas.Size = new Size(1000, 860);
-        _scrollHost.Controls.Add(_canvas);
-        _scrollHost.Resize += (_, _) =>
-        {
-            int x = Math.Max(0, (_scrollHost.ClientSize.Width - _canvas.Width) / 2);
-            _canvas.Location = new Point(x, _scrollHost.AutoScrollPosition.Y);
         };
+        _cardCommunity.Controls.AddRange([lblComm, _btnAddApp, _btnOpenWs, _btnEditCatalog]);
 
-        // --- FOOTER BAR ---
+        // Footer
         _footer.Paint += (_, e) =>
         {
-            using var p = new Pen(_theme.Border);
+            using var p = new Pen(_theme.Border, 1f);
             e.Graphics.DrawLine(p, 0, 0, _footer.Width, 0);
         };
-
-        SetupOutlineButton(_btnQuit, "ESCI", 28, 14, 100, () => QuitRequested?.Invoke(this, EventArgs.Empty));
-        SetupPrimaryButton(_btnDone, "FATTO", 0, 14, 100, () => DoneRequested?.Invoke(this, EventArgs.Empty));
+        _btnQuit.Font = _bodyBoldFont;
+        _btnQuit.Clicked += (_, _) => QuitRequested?.Invoke(this, EventArgs.Empty);
+        _btnDone.Font = _bodyBoldFont;
+        _btnDone.Clicked += (_, _) => DoneRequested?.Invoke(this, EventArgs.Empty);
         _footer.Controls.AddRange([_btnQuit, _btnDone]);
-        _footer.Resize += (_, _) => _btnDone.Location = new Point(_footer.Width - 28 - _btnDone.Width, 14);
+        _layoutReady = true;
+        _scrollHost.Resize += (_, _) => LayoutCanvas();
+        _footer.Resize += (_, _) => LayoutFooter();
 
         ApplyVisualStyles();
+        LayoutCanvas();
+        LayoutFooter();
     }
 
-    Panel MakeCard(string title, int x, int y, int w, int h)
+    void UpdatePathButtonLabel()
     {
-        var p = new Panel
-        {
-            Location = new Point(x, y),
-            Size = new Size(w, h)
-        };
-        typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-            ?.SetValue(p, true);
-        p.Paint += (_, e) =>
-        {
-            var g = e.Graphics;
-            g.Clear(_theme.CardBg);
-            using var pen = new Pen(_theme.Border);
-            g.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
-        };
+        bool isSet = LauncherUtil.IsPathConfigured();
+        _btnTogglePath.Text = isSet ? "PATH attivo" : "Integra PATH";
+        _btnTogglePath.IconGlyph = isSet ? "check" : null;
+        _btnTogglePath.IsActive = isSet;
+    }
 
+    void RegisterCard(NoreaCardPanel card, string title)
+    {
         var lbl = new Label
         {
             Text = title,
-            Font = new Font("Consolas", 8.2f, FontStyle.Bold),
-            ForeColor = _theme.TextMuted,
-            Location = new Point(18, 16),
+            Font = _sectionFont,
             AutoSize = true,
-            BackColor = Color.Transparent
+            UseMnemonic = false
         };
-        p.Controls.Add(lbl);
+        card.Controls.Add(lbl);
         _headers.Add(lbl);
-        _cards.Add(p);
-        _canvas.Controls.Add(p);
-        return p;
+        _cards.Add(card);
+        _canvas.Controls.Add(card);
     }
 
-    Label MakeBodyLabel(string text, int x, int y)
+    Label MakeBodyLabel(string text)
     {
-        var lbl = new Label
-        {
-            Text = text,
-            Font = new Font("Segoe UI", 9.2f),
-            ForeColor = _theme.TextPrimary,
-            Location = new Point(x, y),
-            AutoSize = true,
-            BackColor = Color.Transparent
-        };
+        var lbl = new Label { Text = text, Font = _bodyFont, AutoSize = true, UseMnemonic = false };
         _labels.Add(lbl);
         return lbl;
     }
 
-    Label MakeMutedLabel(string text, int x, int y)
+    Label MakeMutedLabel(string text)
     {
-        var lbl = new Label
-        {
-            Text = text,
-            Font = new Font("Segoe UI", 8.5f),
-            ForeColor = _theme.TextMuted,
-            Location = new Point(x, y),
-            AutoSize = true,
-            BackColor = Color.Transparent
-        };
+        var lbl = new Label { Text = text, Font = _mutedFont, AutoSize = true, UseMnemonic = false };
         _mutedLabels.Add(lbl);
         return lbl;
     }
 
-    void SetupSegmentButton(Button b, string text, int x, int y, int w, Action onClick)
+    void LayoutFooter()
     {
-        b.Text = text;
-        b.Location = new Point(x, y);
-        b.Size = new Size(w, 32);
-        b.FlatStyle = FlatStyle.Flat;
-        b.FlatAppearance.BorderSize = 1;
-        b.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-        b.Cursor = Cursors.Hand;
-        b.Click += (_, _) => onClick();
+        _footer.Height = S(58);
+        int padX = S(28);
+        int btnH = S(34);
+        int btnY = (_footer.Height - btnH) / 2;
+        _btnQuit.Bounds = new Rectangle(padX, btnY, S(104), btnH);
+        _btnDone.Bounds = new Rectangle(_footer.Width - padX - S(112), btnY, S(112), btnH);
     }
 
-    void SetupOutlineButton(Button b, string text, int x, int y, int w, Action onClick)
+    void LayoutCanvas()
     {
-        b.Text = text;
-        b.Location = new Point(x, y);
-        b.Size = new Size(w, 32);
-        b.FlatStyle = FlatStyle.Flat;
-        b.FlatAppearance.BorderSize = 1;
-        b.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-        b.Cursor = Cursors.Hand;
-        b.Click += (_, _) => onClick();
+        if (!_layoutReady || _relayouting) return;
+        _relayouting = true;
+        try
+        {
+            int padX = S(24);
+            int gap = S(16);
+            int availW = Math.Max(S(500), _scrollHost.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - S(12));
+            int canvasW = Math.Min(S(1020), availW);
+            int colW = (canvasW - padX * 2 - gap) / 2;
+            int leftX = padX;
+            int rightX = leftX + colW + gap;
+            int cardPad = S(18);
+            int innerW = colW - cardPad * 2;
+            int btnH = S(32);
+
+            _headerBox.Bounds = new Rectangle(leftX, S(14), canvasW - padX * 2, S(48));
+            _titleLabel.Location = new Point(S(40), S(0));
+            _subLabel.Location = new Point(S(42), S(28));
+
+            // Left column
+            int ly = _headerBox.Bottom + S(10);
+
+            _cardUpd.Bounds = new Rectangle(leftX, ly, colW, S(148));
+            PositionHeader(_cardUpd, cardPad);
+            _cardUpd.Controls[1].Location = new Point(cardPad, S(46));
+            _cbUpdateMode.Bounds = new Rectangle(colW - cardPad - S(156), S(42), S(156), S(28));
+            _chkAutoInstall.Location = new Point(cardPad, S(82));
+            _chkNotify.Location = new Point(cardPad, S(112));
+            ly = _cardUpd.Bottom + S(14);
+
+            _cardApp.Bounds = new Rectangle(leftX, ly, colW, S(126));
+            PositionHeader(_cardApp, cardPad);
+            int segW = (innerW - S(16)) / 3;
+            _btnSys.Bounds = new Rectangle(cardPad, S(42), segW, btnH);
+            _btnDark.Bounds = new Rectangle(_btnSys.Right + S(8), S(42), segW, btnH);
+            _btnLight.Bounds = new Rectangle(_btnDark.Right + S(8), S(42), innerW - segW * 2 - S(16), btnH);
+            _chkHidePlanned.Location = new Point(cardPad, S(88));
+            ly = _cardApp.Bottom + S(14);
+
+            _cardCloud.Bounds = new Rectangle(leftX, ly, colW, S(164));
+            PositionHeader(_cardCloud, cardPad);
+            _cardCloud.Controls[1].Location = new Point(cardPad, S(38));
+            _repoBox.Bounds = new Rectangle(cardPad, S(58), innerW, S(30));
+            _tbRepo.Bounds = new Rectangle(S(10), (_repoBox.Height - _tbRepo.PreferredHeight) / 2, Math.Max(40, _repoBox.Width - S(20)), _tbRepo.PreferredHeight);
+            _chkCloudStartup.Location = new Point(cardPad, S(96));
+            _btnCheckCloud.Bounds = new Rectangle(cardPad, S(122), S(136), btnH);
+            _btnTestFlyout.Bounds = new Rectangle(_btnCheckCloud.Right + S(10), S(122), S(126), btnH);
+            ly = _cardCloud.Bottom + S(14);
+
+            _cardPrivacy.Bounds = new Rectangle(leftX, ly, colW, S(122));
+            PositionHeader(_cardPrivacy, cardPad);
+            _cardPrivacy.Controls[1].Location = new Point(cardPad, S(40));
+            _chkTelemetry.Location = new Point(cardPad, S(64));
+            _cardPrivacy.Controls[3].Location = new Point(cardPad, S(92));
+            ly = _cardPrivacy.Bottom + S(14);
+
+            _cardAi.Bounds = new Rectangle(leftX, ly, colW, S(108));
+            PositionHeader(_cardAi, cardPad);
+            _cardAi.Controls[1].Location = new Point(cardPad, S(38));
+            _btnSetupAi.Bounds = new Rectangle(cardPad, S(64), S(148), btnH);
+            ly = _cardAi.Bottom + S(20);
+
+            // Right column
+            int ry = _headerBox.Bottom + S(10);
+
+            _cardFolder.Bounds = new Rectangle(rightX, ry, colW, S(190));
+            PositionHeader(_cardFolder, cardPad);
+            _cardFolder.Controls[1].Location = new Point(cardPad, S(40));
+            _installFolderBox.Bounds = new Rectangle(cardPad, S(62), innerW, S(30));
+            _tbInstallFolder.Bounds = new Rectangle(S(10), (_installFolderBox.Height - _tbInstallFolder.PreferredHeight) / 2, Math.Max(40, _installFolderBox.Width - S(20)), _tbInstallFolder.PreferredHeight);
+            _cardFolder.Controls[3].Location = new Point(cardPad, S(98));
+            int fBtnW = (innerW - S(16)) / 3;
+            _btnBrowse.Bounds = new Rectangle(cardPad, S(122), fBtnW, btnH);
+            _btnDefaultFolder.Bounds = new Rectangle(_btnBrowse.Right + S(8), S(122), fBtnW, btnH);
+            _btnTogglePath.Bounds = new Rectangle(_btnDefaultFolder.Right + S(8), S(122), innerW - fBtnW * 2 - S(16), btnH);
+            _cardFolder.Controls[7].Location = new Point(cardPad, S(162));
+            ry = _cardFolder.Bottom + S(14);
+
+            _cardWin.Bounds = new Rectangle(rightX, ry, colW, S(112));
+            PositionHeader(_cardWin, cardPad);
+            _cardWin.Controls[1].Location = new Point(cardPad, S(46));
+            _cbInstallFormat.Bounds = new Rectangle(colW - cardPad - Math.Min(S(245), innerW - S(120)), S(42), Math.Min(S(245), innerW - S(120)), S(28));
+            _cardWin.Controls[3].Location = new Point(cardPad, S(82));
+            ry = _cardWin.Bottom + S(14);
+
+            _cardBg.Bounds = new Rectangle(rightX, ry, colW, S(108));
+            PositionHeader(_cardBg, cardPad);
+            _chkTray.Location = new Point(cardPad, S(42));
+            _chkLogin.Location = new Point(cardPad, S(72));
+            ry = _cardBg.Bottom + S(14);
+
+            _cardCommunity.Bounds = new Rectangle(rightX, ry, colW, S(108));
+            PositionHeader(_cardCommunity, cardPad);
+            _cardCommunity.Controls[1].Location = new Point(cardPad, S(38));
+            int cBtnW = (innerW - S(16)) / 3;
+            _btnAddApp.Bounds = new Rectangle(cardPad, S(64), cBtnW, btnH);
+            _btnOpenWs.Bounds = new Rectangle(_btnAddApp.Right + S(8), S(64), cBtnW, btnH);
+            _btnEditCatalog.Bounds = new Rectangle(_btnOpenWs.Right + S(8), S(64), innerW - cBtnW * 2 - S(16), btnH);
+            ry = _cardCommunity.Bottom + S(20);
+
+            int canvasH = Math.Max(ly, ry);
+            _canvas.Size = new Size(canvasW, canvasH);
+            int cx = Math.Max(0, (_scrollHost.ClientSize.Width - canvasW) / 2);
+            _canvas.Location = new Point(cx, _scrollHost.AutoScrollPosition.Y);
+        }
+        finally
+        {
+            _relayouting = false;
+        }
     }
 
-    void SetupPrimaryButton(Button b, string text, int x, int y, int w, Action onClick)
+    void PositionHeader(NoreaCardPanel card, int padX)
     {
-        b.Text = text;
-        b.Location = new Point(x, y);
-        b.Size = new Size(w, 32);
-        b.FlatStyle = FlatStyle.Flat;
-        b.FlatAppearance.BorderSize = 0;
-        b.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
-        b.Cursor = Cursors.Hand;
-        b.Click += (_, _) => onClick();
+        if (card.Controls.Count > 0)
+            card.Controls[0].Location = new Point(padX, S(14));
     }
-
-    bool _loading;
 
     public void LoadFromSettings()
     {
@@ -369,15 +448,18 @@ public sealed class SettingsView : UserControl
         _cbInstallFormat.SelectedItem = _cbInstallFormat.Items.Contains(_settings.InstallFormat) ? _settings.InstallFormat : _cbInstallFormat.Items[0];
         _tbInstallFolder.Text = LauncherUtil.AnonymizePath(_settings.InstallFolder);
         _toolTip.SetToolTip(_tbInstallFolder, _settings.InstallFolder);
+        _tbRepo.Text = _settings.GitHubRepo;
 
         _chkAutoInstall.Checked = _settings.AutoInstallUpdates;
         _chkNotify.Checked = _settings.NotifyUpdates;
         _chkHidePlanned.Checked = _settings.HidePlannedApps;
+        _chkCloudStartup.Checked = _settings.CheckCloudUpdatesOnStartup;
         _chkTray.Checked = _settings.KeepInTray;
         _chkLogin.Checked = _settings.StartOnLogin;
         _chkTelemetry.Checked = _settings.CollectProcessTelemetry;
         _loading = false;
         UpdateAppearanceButtons();
+        UpdatePathButtonLabel();
     }
 
     void SyncBooleans()
@@ -421,16 +503,9 @@ public sealed class SettingsView : UserControl
     void UpdateAppearanceButtons()
     {
         string cur = _settings.Appearance;
-        StyleSegment(_btnSys, cur == "System");
-        StyleSegment(_btnDark, cur == "Dark");
-        StyleSegment(_btnLight, cur == "Light");
-    }
-
-    void StyleSegment(Button b, bool selected)
-    {
-        b.BackColor = selected ? _theme.PrimaryBtnBg : _theme.SecondaryBtnBg;
-        b.ForeColor = selected ? _theme.PrimaryBtnFg : _theme.SecondaryBtnFg;
-        b.FlatAppearance.BorderColor = selected ? _theme.PrimaryBtnBg : _theme.BorderStrong;
+        _btnSys.IsActive = cur == "System";
+        _btnDark.IsActive = cur == "Dark";
+        _btnLight.IsActive = cur == "Light";
     }
 
     public void SetTheme(LauncherTheme theme)
@@ -445,12 +520,18 @@ public sealed class SettingsView : UserControl
         BackColor = t.Bg;
         _scrollHost.BackColor = t.Bg;
         _canvas.BackColor = t.Bg;
-        _footer.BackColor = t.CardBg;
+        _footer.BackColor = t.HeaderBg;
 
-        foreach (var p in _cards) { p.BackColor = t.CardBg; p.Invalidate(); }
-        foreach (var h in _headers) h.ForeColor = t.TextMuted;
-        foreach (var l in _labels) l.ForeColor = t.TextPrimary;
-        foreach (var m in _mutedLabels) m.ForeColor = t.TextMuted;
+        _headerBox.BackColor = t.Bg;
+        _titleLabel.BackColor = t.Bg;
+        _titleLabel.ForeColor = t.TextPrimary;
+        _subLabel.BackColor = t.Bg;
+        _subLabel.ForeColor = t.TextMuted;
+
+        foreach (var c in _cards) c.ApplyPalette(t.Palette);
+        foreach (var h in _headers) { h.ForeColor = t.TextMuted; h.BackColor = t.CardBg; }
+        foreach (var l in _labels) { l.ForeColor = t.TextPrimary; l.BackColor = t.CardBg; }
+        foreach (var m in _mutedLabels) { m.ForeColor = t.TextMuted; m.BackColor = t.CardBg; }
 
         foreach (var cb in new[] { _cbUpdateMode, _cbInstallFormat })
         {
@@ -458,31 +539,50 @@ public sealed class SettingsView : UserControl
             cb.ForeColor = t.TextPrimary;
         }
 
-        foreach (var chk in new[] { _chkAutoInstall, _chkNotify, _chkHidePlanned, _chkTray, _chkLogin, _chkTelemetry })
+        foreach (var chk in new[] { _chkAutoInstall, _chkNotify, _chkHidePlanned, _chkCloudStartup, _chkTray, _chkLogin, _chkTelemetry })
         {
             chk.ForeColor = t.TextPrimary;
-            chk.BackColor = Color.Transparent;
+            chk.BackColor = t.CardBg;
         }
 
-        _installFolderBox.BackColor = t.InputBg;
+        _installFolderBox.FillColor = t.InputBg;
+        _installFolderBox.BorderColor = t.BorderStrong;
         _tbInstallFolder.BackColor = t.InputBg;
         _tbInstallFolder.ForeColor = t.TextPrimary;
 
-        foreach (var ob in new[] { _btnBrowse, _btnDefaultFolder, _btnOpenWs, _btnEditCatalog, _btnQuit })
-        {
-            ob.BackColor = t.SecondaryBtnBg;
-            ob.ForeColor = t.SecondaryBtnFg;
-            ob.FlatAppearance.BorderColor = t.BorderStrong;
-            ob.FlatAppearance.MouseOverBackColor = t.SecondaryBtnHoverBg;
-        }
+        _repoBox.FillColor = t.InputBg;
+        _repoBox.BorderColor = t.BorderStrong;
+        _tbRepo.BackColor = t.InputBg;
+        _tbRepo.ForeColor = t.TextPrimary;
 
-        foreach (var pb in new[] { _btnAddApp, _btnDone })
+        foreach (var b in new[]
         {
-            pb.BackColor = t.PrimaryBtnBg;
-            pb.ForeColor = t.PrimaryBtnFg;
+            _btnSys, _btnDark, _btnLight,
+            _btnCheckCloud, _btnTestFlyout, _btnSetupAi,
+            _btnBrowse, _btnDefaultFolder, _btnTogglePath,
+            _btnAddApp, _btnOpenWs, _btnEditCatalog,
+            _btnQuit, _btnDone
+        })
+        {
+            b.ApplyPalette(t.Palette);
         }
 
         UpdateAppearanceButtons();
         Invalidate(true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _toolTip.Dispose();
+            _titleFont.Dispose();
+            _sectionFont.Dispose();
+            _bodyFont.Dispose();
+            _bodyBoldFont.Dispose();
+            _mutedFont.Dispose();
+            _monoFont.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }

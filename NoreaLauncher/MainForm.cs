@@ -1,68 +1,122 @@
 using System.Diagnostics;
-using System.Drawing.Drawing2D;
-using System.Drawing.Text;
-using System.Runtime.InteropServices;
 using NoreaDesign;
 
 namespace NoreaLauncher;
 
 public sealed partial class MainForm : Form
 {
-    readonly LauncherSettings _settings = LauncherSettings.Load();
+    readonly LauncherSettings _settings;
+    readonly bool _enableBackgroundServices;
+    readonly bool _persistOnClose;
+    readonly string? _workspaceOverride;
+
     List<AppEntry> _apps = [];
     LauncherTheme _theme = LauncherTheme.Dark;
     AppEntry? _selectedApp;
+    bool _relayouting;
 
-    // Struttura interfaccia
-    readonly Panel _titleBar = new() { Dock = DockStyle.Top, Height = 48 };
-    readonly Panel _toolbar = new() { Dock = DockStyle.Top, Height = 54 };
+    // Header
+    readonly Panel _headerPanel = new() { Dock = DockStyle.Top };
+    readonly Panel _logoBox = new() { BackColor = Color.Transparent, AccessibleName = "Logo NOREA" };
+    readonly Label _brandLabel = new() { Text = "NOREA", AutoSize = true, BackColor = Color.Transparent, UseMnemonic = false };
+    readonly Label _versionBadge = new() { BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleCenter };
+    readonly NoreaSearchBox _searchBox = new()
+    {
+        PlaceholderText = "Cerca applicazioni...",
+        ShortcutChipText = "Ctrl+K",
+        AccessibleName = "Cerca applicazioni"
+    };
+    readonly NoreaFluentButton _btnRefresh = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "refresh", AccessibleName = "Aggiorna catalogo (F5)" };
+    readonly NoreaFluentButton _btnTheme = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "sun", AccessibleName = "Cambia tema chiaro o scuro" };
+    readonly NoreaFluentButton _btnSettings = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "settings", AccessibleName = "Apri impostazioni (Ctrl+,)" };
+
+    // InfoBar
     readonly InfoBarControl _infoBar = new();
-    readonly Panel _statusBar = new() { Dock = DockStyle.Bottom, Height = 34 };
 
-    // Layout Master-Detail
+    // Body Master-Detail
     readonly Panel _mainHost = new() { Dock = DockStyle.Fill };
-    readonly Panel _sidebar = new() { Dock = DockStyle.Left, Width = 328 };
-    readonly Panel _sidebarList = new() { Dock = DockStyle.Fill, AutoScroll = true };
-    readonly Panel _sidebarHeader = new() { Dock = DockStyle.Top, Height = 40 };
-    readonly AppDetailView _detailView = new();
-    readonly Panel _emptyStatePanel = new() { Dock = DockStyle.Fill };
+    readonly NoreaCardPanel _leftCard = new() { CornerRadius = 10 };
+    readonly Panel _filterBar = new();
+    readonly NoreaFluentButton _filterAllBtn = new() { Kind = NoreaButtonKind.Pill, IsActive = true, AccessibleName = "Mostra tutte le applicazioni" };
+    readonly NoreaFluentButton _filterInstalledBtn = new() { Kind = NoreaButtonKind.Pill, AccessibleName = "Filtra applicazioni installate" };
+    readonly NoreaFluentButton _filterReadyBtn = new() { Kind = NoreaButtonKind.Pill, AccessibleName = "Filtra applicazioni pronte" };
+    readonly NoreaFluentButton _filterRunningBtn = new() { Kind = NoreaButtonKind.Pill, AccessibleName = "Filtra applicazioni attive" };
+    readonly Panel _sidebarList = new() { AutoScroll = true };
+    readonly List<AppListSideItem> _rowControls = [];
 
+    readonly AppDetailView _detailView = new();
+    readonly NoreaCardPanel _emptyStatePanel = new() { CornerRadius = 10, Visible = false };
+    readonly Label _emptyTitle = new() { Text = "Nessuna applicazione trovata", AutoSize = true, UseMnemonic = false };
+    readonly Label _emptySub = new() { Text = "Prova a modificare i filtri o la ricerca.", AutoSize = true, UseMnemonic = false };
+    readonly NoreaFluentButton _btnResetFilters = new() { Kind = NoreaButtonKind.Secondary, Text = "Reimposta filtri", AccessibleName = "Reimposta filtri e ricerca" };
+
+    // Settings
     readonly SettingsView _settingsView;
 
-    // Toolbar controls
-    readonly Button _btnRefresh = new() { Text = "", Size = new Size(36, 34), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
-    readonly Panel _searchBox = new() { Size = new Size(300, 34), Padding = new Padding(10, 6, 76, 6) };
-    readonly TextBox _tbSearch = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, PlaceholderText = "Cerca applicazioni", Font = new Font("Segoe UI", 9.8f) };
-    readonly Button _chipCtrlK = new() { Text = "Ctrl+K", Size = new Size(64, 22), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 8f, FontStyle.Bold) };
+    // Status Bar
+    readonly Panel _statusBar = new() { Dock = DockStyle.Bottom };
+    readonly Label _statusLeftLabel = new() { AutoSize = false, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
+    readonly Label _statusRightLabel = new() { AutoSize = false, TextAlign = ContentAlignment.MiddleRight, UseMnemonic = false };
 
-    // Filtri interattivi barra di stato
-    string _activeFilter = "ALL"; // "ALL", "INSTALLED", "READY"
-    Rectangle _chipInstalledRect, _chipReadyRect, _chipTotalRect;
+    // Filters: "ALL" | "INSTALLED" | "READY" | "RUNNING"
+    string _activeFilter = "ALL";
 
     readonly System.Windows.Forms.Timer _procTimer = new() { Interval = 3000 };
-    readonly NotifyIcon _trayIcon;
+    readonly NotifyIcon? _trayIcon;
     readonly ContextMenuStrip _trayMenu = new();
 
-    Rectangle _gearRect, _minRect, _maxRect, _closeRect;
-    int _hoverTitleBtn = -1;
+    readonly Font _brandFont = NoreaStyles.CreateUiFont(12f, FontStyle.Bold);
+    readonly Font _badgeFont = NoreaStyles.CreateDataFont(7.6f, FontStyle.Bold);
+    readonly Font _bodyFont = NoreaStyles.CreateUiFont(9.2f, FontStyle.Regular);
+    readonly Font _bodyBoldFont = NoreaStyles.CreateUiFont(8.8f, FontStyle.Bold);
+    readonly Font _pillFont = NoreaStyles.CreateUiFont(7.7f, FontStyle.Bold);
+    readonly Font _emptyTitleFont = NoreaStyles.CreateUiFont(12.5f, FontStyle.Bold);
+    readonly Font _footerFont = NoreaStyles.CreateUiFont(8.3f, FontStyle.Regular);
+
     bool _inSettings;
     bool _forceQuit;
 
-    [DllImport("user32.dll")] static extern bool ReleaseCapture();
-    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+    public static string LauncherVersion => "v" + (typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "3.0.0");
 
-    public static string LauncherVersion => "v" + (typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "2.6.1");
+    // Internal accessors for automated UI/accessibility tests
+    internal IReadOnlyList<AppEntry> LoadedApps => _apps;
+    internal AppEntry? SelectedApp => _selectedApp;
+    internal IReadOnlyList<AppListSideItem> SidebarRows => _rowControls;
+    internal NoreaSearchBox SearchBoxControl => _searchBox;
+    internal NoreaFluentButton RefreshButton => _btnRefresh;
+    internal NoreaFluentButton ThemeButton => _btnTheme;
+    internal NoreaFluentButton SettingsButton => _btnSettings;
+    internal InfoBarControl NotificationBar => _infoBar;
+    internal SettingsView SettingsPanel => _settingsView;
+    internal AppDetailView DetailPanel => _detailView;
+    internal bool IsSettingsVisible => _inSettings;
+    internal string ActiveFilter => _activeFilter;
 
-    public MainForm()
+    public MainForm() : this(LauncherSettings.Load(), enableBackgroundServices: true, workspaceOverride: null, persistOnClose: true)
     {
+    }
+
+    internal MainForm(LauncherSettings settings, bool enableBackgroundServices = true, string? workspaceOverride = null, bool persistOnClose = true)
+    {
+        _settings = settings;
+        _enableBackgroundServices = enableBackgroundServices;
+        _workspaceOverride = workspaceOverride;
+        _persistOnClose = persistOnClose;
+
         Text = $"NOREA Launcher {LauncherVersion}";
-        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
-        FormBorderStyle = FormBorderStyle.None;
-        MinimumSize = new Size(960, 620);
-        Size = new Size(1180, 720);
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application; }
+        catch { Icon = SystemIcons.Application; }
+        FormBorderStyle = FormBorderStyle.Sizable;
         StartPosition = FormStartPosition.CenterScreen;
         DoubleBuffered = true;
         KeyPreview = true;
+        AutoScaleMode = AutoScaleMode.Dpi;
+
+        var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
+        int targetW = Math.Min(S(1240), wa.Width - 40);
+        int targetH = Math.Min(S(780), wa.Height - 40);
+        Size = new Size(targetW, targetH);
+        MinimumSize = new Size(Math.Min(S(940), wa.Width - 60), Math.Min(S(620), wa.Height - 60));
 
         if (_settings.Bounds is { } b && SystemInformation.VirtualScreen.IntersectsWith(b))
         {
@@ -72,6 +126,7 @@ public sealed partial class MainForm : Form
         if (_settings.Maximized) WindowState = FormWindowState.Maximized;
 
         ProcessTelemetryGate.Apply(_settings);
+
         _settingsView = new SettingsView(_settings) { Visible = false };
         _settingsView.DoneRequested += (_, _) => ToggleSettings(false);
         _settingsView.QuitRequested += (_, _) => QuitApplication();
@@ -80,52 +135,59 @@ public sealed partial class MainForm : Form
         _settingsView.TestFlyoutRequested += (_, _) => ShowUpdateFlyoutDemo();
         _settingsView.SetupAiRequested += (_, _) => ConfigureAiBridge();
 
-        if (_settings.CheckCloudUpdatesOnStartup)
+        if (_enableBackgroundServices)
         {
-            Task.Delay(3000).ContinueWith(_ =>
+            _trayIcon = new NotifyIcon
             {
-                try
+                Icon = Icon,
+                Text = $"NOREA Launcher {LauncherVersion}",
+                Visible = true,
+                ContextMenuStrip = _trayMenu
+            };
+            _trayIcon.DoubleClick += (_, _) => RestoreFromTray();
+            _trayMenu.Opening += (_, _) => RebuildTrayMenu();
+
+            if (_settings.CheckCloudUpdatesOnStartup)
+            {
+                Task.Delay(3000).ContinueWith(_ =>
                 {
-                    if (IsHandleCreated && !IsDisposed)
-                        BeginInvoke(async () => await CheckCloudUpdatesAsync(manual: false));
-                }
-                catch { }
-            });
+                    try
+                    {
+                        if (IsHandleCreated && !IsDisposed)
+                            BeginInvoke(async () => await CheckCloudUpdatesAsync(manual: false));
+                    }
+                    catch { }
+                });
+            }
+
+            _procTimer.Tick += (_, _) => CheckProcessStatus();
+            _procTimer.Start();
         }
 
-        _trayIcon = new NotifyIcon
-        {
-            Icon = Icon,
-            Text = $"NOREA Launcher {LauncherVersion}",
-            Visible = true,
-            ContextMenuStrip = _trayMenu,
-        };
-        _trayIcon.DoubleClick += (_, _) => RestoreFromTray();
-        _trayMenu.Opening += (_, _) => RebuildTrayMenu();
-
-        BuildTitleBar();
-        BuildToolbar();
+        BuildHeader();
         BuildMasterDetail();
-        BuildStatusBar();
         BuildEmptyState();
+        BuildStatusBar();
 
         Controls.Add(_mainHost);
         Controls.Add(_settingsView);
         Controls.Add(_infoBar);
-        Controls.Add(_toolbar);
-        Controls.Add(_titleBar);
+        Controls.Add(_headerPanel);
         Controls.Add(_statusBar);
 
-        _procTimer.Tick += (_, _) => CheckProcessStatus();
-        _procTimer.Start();
-
         KeyDown += OnFormKeyDown;
-        HandleCreated += (_, _) => ApplyDwmDarkFrame();
+        HandleCreated += (_, _) => NoreaFluentChrome.ApplyWindows11Frame(this, _theme.Palette);
+        Resize += (_, _) => LayoutChrome();
 
         ReloadCatalog();
         ApplyTheme();
-        ShowPendingDeferredUpdateStatus();
+        LayoutChrome();
+
+        if (_enableBackgroundServices)
+            ShowPendingDeferredUpdateStatus();
     }
+
+    int S(int px) => (int)Math.Round(px * (DeviceDpi / 96f));
 
     void OnFormKeyDown(object? sender, KeyEventArgs e)
     {
@@ -135,18 +197,32 @@ public sealed partial class MainForm : Form
             e.Handled = true;
             e.SuppressKeyPress = true;
         }
+        else if (e.Control && e.KeyCode == Keys.F)
+        {
+            if (_inSettings) ToggleSettings(false);
+            _searchBox.FocusInput();
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+        }
+        else if (e.Control && e.KeyCode == Keys.Oemcomma)
+        {
+            ToggleSettings(!_inSettings);
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+        }
         else if (e.KeyCode == Keys.Escape)
         {
             if (_inSettings) ToggleSettings(false);
-            else if (!string.IsNullOrEmpty(_tbSearch.Text)) _tbSearch.Clear();
+            else if (_infoBar.Visible) _infoBar.Visible = false;
+            else if (!string.IsNullOrEmpty(_searchBox.Text)) _searchBox.ClearInput();
             e.Handled = true;
         }
-        else if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up)
+        else if ((e.KeyCode == Keys.Down || e.KeyCode == Keys.Up) && !_inSettings && !ActiveControlIsInput())
         {
             NavigateList(e.KeyCode == Keys.Down ? 1 : -1);
             e.Handled = true;
         }
-        else if (e.KeyCode == Keys.Enter && !_inSettings && _selectedApp != null)
+        else if (e.KeyCode == Keys.Enter && !_inSettings && ActiveControl is AppListSideItem && _selectedApp is not null)
         {
             LaunchApp(_selectedApp);
             e.Handled = true;
@@ -158,13 +234,21 @@ public sealed partial class MainForm : Form
         }
     }
 
+    bool ActiveControlIsInput()
+    {
+        Control? c = ActiveControl;
+        while (c is ContainerControl cc && cc.ActiveControl is not null)
+            c = cc.ActiveControl;
+        return c is TextBoxBase or ComboBox;
+    }
+
     void NavigateList(int delta)
     {
-        var items = _sidebarList.Controls.OfType<AppListSideItem>().ToList();
-        if (items.Count == 0) return;
-        int idx = items.FindIndex(i => i.App == _selectedApp);
-        int next = Math.Clamp(idx + delta, 0, items.Count - 1);
-        SelectApp(items[next].App);
+        if (_rowControls.Count == 0) return;
+        int idx = _rowControls.FindIndex(i => i.App == _selectedApp);
+        int next = Math.Clamp(idx + delta, 0, _rowControls.Count - 1);
+        SelectApp(_rowControls[next].App);
+        _sidebarList.ScrollControlIntoView(_rowControls[next]);
     }
 
     void CheckProcessStatus()
@@ -173,8 +257,13 @@ public sealed partial class MainForm : Form
         if (CatalogService.RefreshRunningProcesses(_apps))
         {
             _detailView.SetApp(_selectedApp, _theme);
-            foreach (var item in _sidebarList.Controls.OfType<AppListSideItem>())
+            foreach (var item in _rowControls)
+            {
+                item.UpdateAccessibility();
                 item.Invalidate();
+            }
+            UpdateFilterLabels();
+            _statusBar.Invalidate();
         }
     }
 
@@ -190,174 +279,69 @@ public sealed partial class MainForm : Form
     public void QuitApplication()
     {
         _forceQuit = true;
-        _trayIcon.Visible = false;
+        if (_trayIcon is not null) _trayIcon.Visible = false;
         Close();
     }
 
-    void ApplyDwmDarkFrame() => NoreaStyles.ApplyTitleBar(this, _theme.IsDark);
-
-    void BuildTitleBar()
+    void BuildHeader()
     {
-        _titleBar.Paint += (_, e) =>
+        _headerPanel.Paint += (_, e) =>
         {
-            var g = e.Graphics;
-            g.Clear(_theme.HeaderBg);
-            using var border = new Pen(_theme.Border);
-
-            // Brand
-            GraphicsHelper.DrawNoreaPrismLogo(g, new RectangleF(16, 9, 22, 30), _theme.BrandBlue, _theme.BrandRed);
-            int sepX = 110;
-            using (var brandFont = new Font("Segoe UI", 11f, FontStyle.Bold))
-            {
-                var sz = TextRenderer.MeasureText(g, "NOREA", brandFont, Size.Empty, TextFormatFlags.NoPadding);
-                sepX = 44 + sz.Width + 16;
-                TextRenderer.DrawText(g, "NOREA", brandFont, new Point(44, 15), _theme.TextPrimary, TextFormatFlags.NoPadding);
-            }
-
-            g.DrawLine(border, sepX, 12, sepX, 31);
-
-            using (var suiteFont = new Font("Consolas", 8.2f, FontStyle.Regular))
-                TextRenderer.DrawText(g, $"LAUNCHER · {LauncherVersion}", suiteFont, new Point(sepX + 12, 17), _theme.TextSecondary, TextFormatFlags.NoPadding);
-
-            // Pulsanti finestra
-            int w = _titleBar.Width, h = _titleBar.Height;
-            _closeRect = new Rectangle(w - 44, 0, 44, h - 1);
-            _maxRect = new Rectangle(w - 88, 0, 44, h - 1);
-            _minRect = new Rectangle(w - 132, 0, 44, h - 1);
-            _gearRect = new Rectangle(w - 178, 0, 46, h - 1);
-
-            g.DrawLine(border, _gearRect.Left, 0, _gearRect.Left, h - 1);
-            g.DrawLine(border, _minRect.Left, 0, _minRect.Left, h - 1);
-
-            DrawTitleBtn(g, _gearRect, "⚙", _hoverTitleBtn == 0 || _inSettings, false);
-            DrawTitleBtn(g, _minRect, "─", _hoverTitleBtn == 1, false);
-            DrawTitleBtn(g, _maxRect, WindowState == FormWindowState.Maximized ? "❐" : "□", _hoverTitleBtn == 2, false);
-            DrawTitleBtn(g, _closeRect, "✕", _hoverTitleBtn == 3, true);
-
-            g.DrawLine(border, 0, h - 1, w, h - 1);
+            using var pen = new Pen(_theme.Border, 1f);
+            e.Graphics.DrawLine(pen, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
         };
 
-        _titleBar.MouseMove += (_, e) =>
+        _logoBox.Paint += (_, e) =>
+            NoreaFluentChrome.DrawNoreaPrismLogo(e.Graphics, new RectangleF(0, 0, _logoBox.Width, _logoBox.Height), _theme.IsDark);
+
+        _brandLabel.Font = _brandFont;
+
+        _versionBadge.Text = LauncherVersion;
+        _versionBadge.Font = _badgeFont;
+        _versionBadge.AccessibleName = $"Versione launcher {LauncherVersion}";
+        _versionBadge.Paint += (_, e) =>
         {
-            int h = _gearRect.Contains(e.Location) ? 0
-                  : _minRect.Contains(e.Location) ? 1
-                  : _maxRect.Contains(e.Location) ? 2
-                  : _closeRect.Contains(e.Location) ? 3 : -1;
-            _titleBar.Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
-            if (h != _hoverTitleBtn) { _hoverTitleBtn = h; _titleBar.Invalidate(); }
+            NoreaFluentChrome.ConfigureGraphics(e.Graphics);
+            NoreaFluentChrome.DrawPill(
+                e.Graphics,
+                _versionBadge.Text,
+                new RectangleF(0.5f, 0.5f, _versionBadge.Width - 1.5f, _versionBadge.Height - 1.5f),
+                _theme.VersionCanaryBg,
+                _theme.VersionCanaryFg,
+                _badgeFont);
         };
 
-        _titleBar.MouseLeave += (_, _) => { _hoverTitleBtn = -1; _titleBar.Invalidate(); };
+        _searchBox.Font = _bodyFont;
+        _searchBox.QueryChanged += (_, _) => FilterSidebarList();
+        _searchBox.ShortcutChipClicked += (_, _) => OpenCommandPalette();
 
-        _titleBar.MouseDown += (_, e) =>
-        {
-            if (e.Button != MouseButtons.Left) return;
-            if (_gearRect.Contains(e.Location)) { ToggleSettings(!_inSettings); return; }
-            if (_minRect.Contains(e.Location)) { WindowState = FormWindowState.Minimized; return; }
-            if (_maxRect.Contains(e.Location))
-            {
-                WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
-                _titleBar.Invalidate();
-                return;
-            }
-            if (_closeRect.Contains(e.Location)) { Close(); return; }
+        _btnRefresh.Font = _bodyFont;
+        _btnRefresh.Clicked += (_, _) => ReloadCatalog();
 
-            if (e.Clicks == 2)
-            {
-                WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
-                _titleBar.Invalidate();
-            }
-            else
-            {
-                ReleaseCapture();
-                SendMessage(Handle, 0xA1, 0x2, 0);
-            }
-        };
-    }
+        _btnTheme.Font = _bodyBoldFont;
+        _btnTheme.Clicked += (_, _) => ToggleQuickTheme();
 
-    void DrawTitleBtn(Graphics g, Rectangle r, string glyph, bool hover, bool isClose)
-    {
-        if (hover)
-        {
-            using var bg = new SolidBrush(isClose ? Color.FromArgb(200, 50, 50) : _theme.SecondaryBtnHoverBg);
-            g.FillRectangle(bg, r);
-        }
-        using var f = new Font("Segoe UI Symbol", 9.5f);
-        var fg = hover && isClose ? Color.White : hover ? _theme.TextPrimary : _theme.TextSecondary;
-        TextRenderer.DrawText(g, glyph, f, r, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-    }
+        _btnSettings.Font = _bodyFont;
+        _btnSettings.Clicked += (_, _) => ToggleSettings(!_inSettings);
 
-    void BuildToolbar()
-    {
-        _btnRefresh.Location = new Point(16, 10);
-        _btnRefresh.Click += (_, _) => ReloadCatalog();
-        _btnRefresh.Paint += (_, e) =>
-        {
-            var g = e.Graphics;
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            using var p = new Pen(_btnRefresh.ForeColor, 1.8f);
-            var rect = new Rectangle(8, 7, 14, 14);
-            g.DrawArc(p, rect, 45, 270);
-            PointF tip = new PointF(19, 9);
-            PointF p1 = new PointF(14, 6);
-            PointF p2 = new PointF(15, 12);
-            using var brush = new SolidBrush(_btnRefresh.ForeColor);
-            g.FillPolygon(brush, [tip, p1, p2]);
-        };
-
-        _searchBox.Paint += (_, e) =>
-        {
-            using var p = new Pen(_theme.BorderStrong);
-            e.Graphics.DrawRectangle(p, 0, 0, _searchBox.Width - 1, _searchBox.Height - 1);
-        };
-
-        _chipCtrlK.Padding = Padding.Empty;
-        _chipCtrlK.TextAlign = ContentAlignment.MiddleCenter;
-        _chipCtrlK.Click += (_, _) => OpenCommandPalette();
-
-        _searchBox.Controls.Add(_tbSearch);
-        _searchBox.Controls.Add(_chipCtrlK);
-        _searchBox.Resize += (_, _) =>
-        {
-            _chipCtrlK.Location = new Point(_searchBox.Width - _chipCtrlK.Width - 5, (_searchBox.Height - _chipCtrlK.Height) / 2);
-        };
-        _chipCtrlK.Location = new Point(_searchBox.Width - _chipCtrlK.Width - 5, (_searchBox.Height - _chipCtrlK.Height) / 2);
-        _tbSearch.TextChanged += (_, _) => FilterSidebarList();
-
-        _toolbar.Controls.AddRange([_btnRefresh, _searchBox]);
-        _toolbar.Resize += (_, _) => LayoutToolbar();
-        LayoutToolbar();
-    }
-
-    void LayoutToolbar()
-    {
-        int right = _toolbar.Width - 16;
-        _searchBox.Location = new Point(right - _searchBox.Width, (_toolbar.Height - _searchBox.Height) / 2);
-        _btnRefresh.Location = new Point(16, (_toolbar.Height - _btnRefresh.Height) / 2);
+        _headerPanel.Controls.AddRange([_logoBox, _brandLabel, _versionBadge, _searchBox, _btnRefresh, _btnTheme, _btnSettings]);
     }
 
     void BuildMasterDetail()
     {
-        // Sidebar sinistra
-        _sidebarHeader.Paint += (_, e) =>
-        {
-            var g = e.Graphics;
-            g.Clear(_theme.PanelBg);
-            using var font = new Font("Consolas", 8f, FontStyle.Bold);
-            TextRenderer.DrawText(g, "LE TUE APPLICAZIONI", font, new Point(18, 12), _theme.TextMuted);
-            using var p = new Pen(_theme.Border);
-            g.DrawLine(p, 0, _sidebarHeader.Height - 1, _sidebar.Width, _sidebarHeader.Height - 1);
-        };
-        _sidebar.Controls.Add(_sidebarList);
-        _sidebar.Controls.Add(_sidebarHeader);
+        _filterAllBtn.Font = _pillFont;
+        _filterInstalledBtn.Font = _pillFont;
+        _filterReadyBtn.Font = _pillFont;
+        _filterRunningBtn.Font = _pillFont;
 
-        _sidebar.Paint += (_, e) =>
-        {
-            using var p = new Pen(_theme.Border);
-            e.Graphics.DrawLine(p, _sidebar.Width - 1, 0, _sidebar.Width - 1, _sidebar.Height);
-        };
+        _filterAllBtn.Clicked += (_, _) => SetFilter("ALL");
+        _filterInstalledBtn.Clicked += (_, _) => SetFilter("INSTALLED");
+        _filterReadyBtn.Clicked += (_, _) => SetFilter("READY");
+        _filterRunningBtn.Clicked += (_, _) => SetFilter("RUNNING");
 
-        // Area Dettaglio Destra
+        _filterBar.Controls.AddRange([_filterAllBtn, _filterInstalledBtn, _filterReadyBtn, _filterRunningBtn]);
+        _leftCard.Controls.AddRange([_filterBar, _sidebarList]);
+
         _detailView.OpenRequested += (_, app) => LaunchApp(app);
         _detailView.InstallRequested += async (_, app) => await InstallOrUpdateApp(app);
         _detailView.UpdateRequested += async (_, app) => await InstallOrUpdateApp(app);
@@ -370,6 +354,7 @@ public sealed partial class MainForm : Form
         _detailView.CleanCacheRequested += (_, app) => CleanAppCache(app);
         _detailView.VerifyIntegrityRequested += (_, app) => VerifyAppIntegrity(app);
         _detailView.RollbackRequested += (_, app) => RollbackAppVersion(app);
+        _detailView.InfoRequested += (_, msg) => _infoBar.ShowMessage(msg, InfoBarControl.BarType.Info, _theme);
         _detailView.OpenRecentFileRequested += (_, args) =>
         {
             var (app, filePath) = args;
@@ -407,117 +392,160 @@ public sealed partial class MainForm : Form
             }
         };
 
-        _mainHost.Controls.Add(_detailView);
-        _mainHost.Controls.Add(_emptyStatePanel);
-        _mainHost.Controls.Add(_sidebar);
+        _mainHost.Controls.AddRange([_leftCard, _detailView, _emptyStatePanel]);
+        _mainHost.Resize += (_, _) => LayoutChrome();
     }
 
     void BuildEmptyState()
     {
-        _emptyStatePanel.Visible = false;
-        _emptyStatePanel.Paint += (_, e) =>
+        _emptyTitle.Font = _emptyTitleFont;
+        _emptySub.Font = _bodyFont;
+        _btnResetFilters.Font = _bodyBoldFont;
+        _btnResetFilters.Clicked += (_, _) =>
         {
-            var g = e.Graphics;
-            g.Clear(_theme.Bg);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            int cx = _emptyStatePanel.Width / 2;
-            int cy = _emptyStatePanel.Height / 2 - 40;
-
-            using var iconFont = new Font("Segoe UI Symbol", 36f);
-            using var titleFont = new Font("Segoe UI", 13f, FontStyle.Bold);
-            using var subFont = new Font("Segoe UI", 9.5f);
-
-            TextRenderer.DrawText(g, "🔍", iconFont, new Point(cx - 30, cy - 60), _theme.TextMuted);
-            TextRenderer.DrawText(g, "Nessuna applicazione trovata", titleFont, new Point(cx - 130, cy), _theme.TextPrimary);
-            TextRenderer.DrawText(g, "Prova a modificare i filtri o la ricerca.", subFont, new Point(cx - 120, cy + 28), _theme.TextSecondary);
+            _searchBox.ClearInput();
+            SetFilter("ALL");
         };
+        _emptyStatePanel.Controls.AddRange([_emptyTitle, _emptySub, _btnResetFilters]);
+        _emptyStatePanel.Resize += (_, _) => LayoutEmptyState();
+    }
 
-        var btnReset = new Button
-        {
-            Text = "Reimposta filtri",
-            Size = new Size(130, 32),
-            FlatStyle = FlatStyle.Flat,
-            Font = new Font("Segoe UI", 9f),
-            Cursor = Cursors.Hand,
-        };
-        btnReset.Click += (_, _) =>
-        {
-            _tbSearch.Clear();
-            _activeFilter = "ALL";
-            FilterSidebarList();
-            _statusBar.Invalidate();
-        };
-        _emptyStatePanel.Resize += (_, _) =>
-        {
-            btnReset.Location = new Point((_emptyStatePanel.Width - btnReset.Width) / 2, _emptyStatePanel.Height / 2 + 36);
-        };
-        _emptyStatePanel.Controls.Add(btnReset);
+    void LayoutEmptyState()
+    {
+        int cx = _emptyStatePanel.Width / 2;
+        int cy = _emptyStatePanel.Height / 2;
+        _emptyTitle.Location = new Point(cx - _emptyTitle.Width / 2, cy - S(42));
+        _emptySub.Location = new Point(cx - _emptySub.Width / 2, _emptyTitle.Bottom + S(6));
+        _btnResetFilters.Bounds = new Rectangle(cx - S(72), _emptySub.Bottom + S(18), S(144), S(34));
     }
 
     void BuildStatusBar()
     {
+        _statusLeftLabel.Font = _footerFont;
+        _statusRightLabel.Font = _footerFont;
+
         _statusBar.Paint += (_, e) =>
         {
             var g = e.Graphics;
-            g.Clear(_theme.HeaderBg);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
+            NoreaFluentChrome.ConfigureGraphics(g);
+            using var pen = new Pen(_theme.Border, 1f);
+            g.DrawLine(pen, 0, 0, _statusBar.Width, 0);
 
-            using var border = new Pen(_theme.Border);
-            g.DrawLine(border, 0, 0, _statusBar.Width, 0);
+            using var dot = new SolidBrush(_theme.StatusGreen);
+            float d = 7f * (DeviceDpi / 96f);
+            g.FillEllipse(dot, S(18), (_statusBar.Height - d) / 2f, d, d);
+        };
 
-            // Indicatore di stato / connessione a semaforo
-            using var dotBrush = new SolidBrush(_theme.StatusGreen);
-            g.FillEllipse(dotBrush, 18, 13, 8, 8);
+        _statusBar.Controls.AddRange([_statusLeftLabel, _statusRightLabel]);
+    }
 
-            using var fStatus = new Font("Segoe UI", 8.5f);
-            TextRenderer.DrawText(g, "Workspace sincronizzato", fStatus, new Point(34, 9), _theme.TextSecondary);
+    void LayoutChrome()
+    {
+        if (_relayouting) return;
+        _relayouting = true;
+        try
+        {
+            int padX = S(18);
+            int headerH = S(56);
+            _headerPanel.Height = headerH;
 
-            // Chip interattivi contatori
-            using var monoFont = new Font("Consolas", 8f, FontStyle.Bold);
-            int installed = _apps.Count(a => a.IsInstalled);
-            int ready = _apps.Count(a => a.CanBuildOrInstall);
-            int total = _apps.Count;
+            _logoBox.Bounds = new Rectangle(padX, (headerH - S(22)) / 2, S(22), S(22));
+            _brandLabel.Location = new Point(_logoBox.Right + S(10), (headerH - _brandLabel.Height) / 2);
 
-            int right = _statusBar.Width - 16;
-            string totalText = $"TOTAL: {total}";
-            string readyText = $"READY: {ready}";
-            string instText = $"INSTALLED: {installed}";
+            var badgeSz = TextRenderer.MeasureText(_versionBadge.Text, _badgeFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            _versionBadge.Bounds = new Rectangle(_brandLabel.Right + S(10), (headerH - S(22)) / 2, badgeSz.Width + S(16), S(22));
 
-            int wTot = GraphicsHelper.MeasurePillWidth(g, totalText, monoFont, padX: 8);
-            int wRed = GraphicsHelper.MeasurePillWidth(g, readyText, monoFont, padX: 8);
-            int wIns = GraphicsHelper.MeasurePillWidth(g, instText, monoFont, padX: 8);
+            int btnH = S(34);
+            int settingsW = S(38);
+            int themeW = S(96);
+            int refreshW = S(38);
 
-            _chipTotalRect = new Rectangle(right - wTot, 6, wTot, 20);
-            _chipReadyRect = new Rectangle(_chipTotalRect.Left - 8 - wRed, 6, wRed, 20);
-            _chipInstalledRect = new Rectangle(_chipReadyRect.Left - 8 - wIns, 6, wIns, 20);
+            _btnSettings.Bounds = new Rectangle(_headerPanel.ClientSize.Width - padX - settingsW, (headerH - btnH) / 2, settingsW, btnH);
+            _btnTheme.Bounds = new Rectangle(_btnSettings.Left - S(8) - themeW, (headerH - btnH) / 2, themeW, btnH);
+            _btnRefresh.Bounds = new Rectangle(_btnTheme.Left - S(8) - refreshW, (headerH - btnH) / 2, refreshW, btnH);
 
-            void DrawChip(Rectangle r, string text, bool active, Color col)
+            int searchMinX = _versionBadge.Right + S(24);
+            int searchMaxRight = _btnRefresh.Left - S(24);
+            int searchW = Math.Clamp(searchMaxRight - searchMinX, S(180), S(460));
+            int searchX = Math.Max(searchMinX, (_headerPanel.ClientSize.Width - searchW) / 2);
+            if (searchX + searchW > searchMaxRight) searchX = Math.Max(searchMinX, searchMaxRight - searchW);
+            _searchBox.Bounds = new Rectangle(searchX, (headerH - S(34)) / 2, searchW, S(34));
+
+            // Status bar
+            _statusBar.Height = S(30);
+            int leftTextX = S(32);
+            int rightAreaW = S(240);
+            _statusRightLabel.Bounds = new Rectangle(_statusBar.ClientSize.Width - padX - rightAreaW, 0, rightAreaW, _statusBar.Height);
+            _statusLeftLabel.Bounds = new Rectangle(leftTextX, 0, Math.Max(100, _statusRightLabel.Left - leftTextX - S(12)), _statusBar.Height);
+
+            // Body two-column master-detail
+            int outerPad = S(16);
+            int colGap = S(14);
+            int leftW = Math.Min(S(338), Math.Max(S(280), (int)(_mainHost.ClientSize.Width * 0.28)));
+            int innerH = Math.Max(S(200), _mainHost.ClientSize.Height - outerPad * 2);
+
+            _leftCard.Bounds = new Rectangle(outerPad, outerPad, leftW, innerH);
+            _filterBar.Bounds = new Rectangle(S(10), S(12), leftW - S(20), S(30));
+            LayoutFilterButtons();
+            _sidebarList.Bounds = new Rectangle(S(8), _filterBar.Bottom + S(6), leftW - S(16), Math.Max(40, innerH - _filterBar.Bottom - S(14)));
+            LayoutSidebarRows();
+
+            int rightX = _leftCard.Right + colGap;
+            int rightW = Math.Max(S(320), _mainHost.ClientSize.Width - rightX - outerPad);
+            _detailView.Bounds = new Rectangle(rightX, outerPad, rightW, innerH);
+            _emptyStatePanel.Bounds = new Rectangle(rightX, outerPad, rightW, innerH);
+            LayoutEmptyState();
+        }
+        finally
+        {
+            _relayouting = false;
+        }
+    }
+
+    void LayoutFilterButtons()
+    {
+        int x = 0;
+        int y = 0;
+        int h = S(26);
+        int gap = S(4);
+        int maxW = Math.Max(120, _filterBar.Width);
+        foreach (var btn in new[] { _filterAllBtn, _filterInstalledBtn, _filterReadyBtn, _filterRunningBtn })
+        {
+            var sz = TextRenderer.MeasureText(btn.Text, _pillFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            int w = Math.Max(S(50), sz.Width + S(16));
+            if (x > 0 && x + w > maxW)
             {
-                var bg = active ? Color.FromArgb(40, col) : _theme.SecondaryBtnBg;
-                GraphicsHelper.DrawPill(g, text, monoFont, r.Location, bg, col, border: active ? col : _theme.Border, padX: 8, height: 20);
+                x = 0;
+                y += h + gap;
             }
+            btn.Bounds = new Rectangle(x, y, w, h);
+            x += w + gap;
+        }
+        _filterBar.Height = y + h + S(2);
+    }
 
-            DrawChip(_chipInstalledRect, instText, _activeFilter == "INSTALLED", _theme.StatusGreen);
-            DrawChip(_chipReadyRect, readyText, _activeFilter == "READY", _theme.BrandBlue);
-            DrawChip(_chipTotalRect, totalText, _activeFilter == "ALL", _theme.TextPrimary);
-        };
+    void LayoutSidebarRows()
+    {
+        int rowH = S(62);
+        int gap = S(4);
+        int baseW = Math.Max(S(160), _sidebarList.ClientSize.Width - S(4));
+        int totalH = _rowControls.Count * (rowH + gap);
+        int w = totalH > _sidebarList.ClientSize.Height
+            ? Math.Max(S(160), _sidebarList.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - S(6))
+            : baseW;
 
-        _statusBar.MouseMove += (_, e) =>
+        int y = 0;
+        foreach (var row in _rowControls)
         {
-            bool overChip = _chipInstalledRect.Contains(e.Location) || _chipReadyRect.Contains(e.Location) || _chipTotalRect.Contains(e.Location);
-            _statusBar.Cursor = overChip ? Cursors.Hand : Cursors.Default;
-        };
+            row.Bounds = new Rectangle(0, y, w, rowH);
+            y += rowH + gap;
+        }
+        _sidebarList.AutoScrollMinSize = new Size(0, y);
+    }
 
-        _statusBar.MouseClick += (_, e) =>
-        {
-            if (_chipInstalledRect.Contains(e.Location)) _activeFilter = _activeFilter == "INSTALLED" ? "ALL" : "INSTALLED";
-            else if (_chipReadyRect.Contains(e.Location)) _activeFilter = _activeFilter == "READY" ? "ALL" : "READY";
-            else if (_chipTotalRect.Contains(e.Location)) _activeFilter = "ALL";
-            else return;
-
-            FilterSidebarList();
-            _statusBar.Invalidate();
-        };
+    internal void SnapRowAnimations()
+    {
+        foreach (var row in _rowControls)
+            row.SnapAnimation();
     }
 }

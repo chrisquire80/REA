@@ -27,7 +27,7 @@ static class Program
             return;
         }
 
-        if (args.Length == 3 && args[0] == "--cleanup-update" &&
+        if (args.Length >= 3 && args[0] == "--cleanup-update" &&
             int.TryParse(args[2], out int updaterProcessId) &&
             IsTemporaryUpdateDirectory(args[1]))
         {
@@ -41,22 +41,30 @@ static class Program
             {
                 Log.Warn($"Backup di rollback rilevati in {args[1]}: pulizia saltata per consentire il recupero manuale.");
             }
-            args = [];
+            args = args.Skip(3).ToArray();
         }
 
-        if (args.Length >= 2 && args[0] == "--export-preview")
+        string? workspaceOverride = GetArgValue(args, "--workspace");
+        string? exportPreviewDir = GetArgValue(args, "--export-preview");
+
+        if (!string.IsNullOrWhiteSpace(exportPreviewDir))
         {
             try
             {
                 ApplicationConfiguration.Initialize();
-                using var previewForm = new MainForm();
+                var previewSettings = LauncherSettings.Load();
+                if (!string.IsNullOrWhiteSpace(workspaceOverride) && Directory.Exists(workspaceOverride))
+                    previewSettings.WorkspaceDir = Path.GetFullPath(workspaceOverride);
+
+                using var previewForm = new MainForm(previewSettings, enableBackgroundServices: false, workspaceOverride: workspaceOverride, persistOnClose: false);
                 previewForm.Show();
                 Application.DoEvents();
-                previewForm.ExportPreviews(args[1]);
+                previewForm.ExportPreviews(exportPreviewDir);
             }
             catch (Exception ex)
             {
-                File.WriteAllText(Path.Combine(args[1], "export_error.txt"), ex.ToString());
+                Directory.CreateDirectory(exportPreviewDir);
+                File.WriteAllText(Path.Combine(exportPreviewDir, "export_error.txt"), ex.ToString());
             }
             return;
         }
@@ -88,9 +96,23 @@ static class Program
         }
 
         ApplicationConfiguration.Initialize();
-        var form = new MainForm();
+        var settings = LauncherSettings.Load();
+        if (!string.IsNullOrWhiteSpace(workspaceOverride) && Directory.Exists(workspaceOverride))
+            settings.WorkspaceDir = Path.GetFullPath(workspaceOverride);
+
+        var form = new MainForm(settings, enableBackgroundServices: true, workspaceOverride: workspaceOverride);
         StartPipeServer(form);
         Application.Run(form);
+    }
+
+    static string? GetArgValue(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase))
+                return args[i + 1];
+        }
+        return null;
     }
 
     static bool IsTemporaryUpdateDirectory(string path)

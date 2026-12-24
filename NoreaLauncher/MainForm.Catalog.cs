@@ -1,7 +1,4 @@
 using System.Diagnostics;
-using System.Drawing.Drawing2D;
-using System.Drawing.Text;
-using System.Runtime.InteropServices;
 using NoreaDesign;
 
 namespace NoreaLauncher;
@@ -11,27 +8,77 @@ public sealed partial class MainForm
     public void ReloadCatalog()
     {
         _apps = CatalogService.LoadApps(_settings);
+        UpdateFilterLabels();
         FilterSidebarList();
+        UpdateStatusBarText();
         _statusBar.Invalidate();
+    }
+
+    internal void SetFilter(string filter)
+    {
+        _activeFilter = filter;
+        _filterAllBtn.IsActive = _activeFilter == "ALL";
+        _filterInstalledBtn.IsActive = _activeFilter == "INSTALLED";
+        _filterReadyBtn.IsActive = _activeFilter == "READY";
+        _filterRunningBtn.IsActive = _activeFilter == "RUNNING";
+        FilterSidebarList();
+    }
+
+    void UpdateFilterLabels()
+    {
+        int total = _apps.Count;
+        int installed = _apps.Count(a => a.IsInstalled);
+        int ready = _apps.Count(a => a.CanBuildOrInstall);
+        int running = _apps.Count(a => a.IsRunning);
+
+        _filterAllBtn.Text = $"Tutte ({total})";
+        _filterInstalledBtn.Text = $"Installate ({installed})";
+        _filterReadyBtn.Text = $"Pronte ({ready})";
+        _filterRunningBtn.Text = $"Attive ({running})";
+        LayoutFilterButtons();
+    }
+
+    void UpdateStatusBarText()
+    {
+        int total = _apps.Count;
+        int installed = _apps.Count(a => a.IsInstalled);
+        int ready = _apps.Count(a => a.CanBuildOrInstall);
+        int running = _apps.Count(a => a.IsRunning);
+
+        _statusLeftLabel.Text = $"{total} app · {installed} installate · {ready} pronte · {running} in esecuzione · Workspace sincronizzato";
+        string catPath = CatalogService.GetCatalogPath(_settings);
+        _statusRightLabel.Text = $"Catalogo: {Path.GetFileName(catPath)}";
     }
 
     void FilterSidebarList()
     {
         _sidebarList.SuspendLayout();
-        _sidebarList.Controls.Clear();
+        foreach (var old in _rowControls)
+        {
+            _sidebarList.Controls.Remove(old);
+            old.Dispose();
+        }
+        _rowControls.Clear();
 
-        string q = _tbSearch.Text.Trim();
-        var filtered = _apps.AsEnumerable();
+        string q = _searchBox.Text.Trim();
+        IEnumerable<AppEntry> filtered = _apps;
 
-        if (_activeFilter == "INSTALLED") filtered = filtered.Where(a => a.IsInstalled);
-        else if (_activeFilter == "READY") filtered = filtered.Where(a => a.CanBuildOrInstall);
+        filtered = _activeFilter switch
+        {
+            "INSTALLED" => filtered.Where(a => a.IsInstalled),
+            "READY" => filtered.Where(a => a.CanBuildOrInstall),
+            "RUNNING" => filtered.Where(a => a.IsRunning),
+            _ => filtered
+        };
 
         if (!string.IsNullOrEmpty(q))
         {
             filtered = filtered.Where(a =>
                 a.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
                 a.Tagline.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                a.Description.Contains(q, StringComparison.OrdinalIgnoreCase));
+                a.Runtime.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                a.Description.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                a.Version.Contains(q, StringComparison.OrdinalIgnoreCase));
         }
 
         var list = filtered.ToList();
@@ -47,47 +94,57 @@ public sealed partial class MainForm
             _emptyStatePanel.Visible = false;
             _detailView.Visible = true;
 
-            int y = 0;
             var defaultApp = list.FirstOrDefault(a => a.IsInstalled) ?? list[0];
+            var target = _selectedApp is not null && list.Contains(_selectedApp) ? _selectedApp : defaultApp;
+
             foreach (var app in list)
             {
                 var item = new AppListSideItem(app, _theme)
                 {
-                    Dock = DockStyle.Top,
-                    IsSelected = app == _selectedApp || (_selectedApp == null && app == defaultApp)
+                    IsSelected = app == target
                 };
+                item.SnapAnimation();
                 var a = app;
                 item.Click += (_, _) => SelectApp(a);
+                item.Activated += (_, _) => LaunchApp(a);
+                _rowControls.Add(item);
                 _sidebarList.Controls.Add(item);
-                y += item.Height;
             }
 
-            if (_selectedApp == null || !list.Contains(_selectedApp))
-                SelectApp(defaultApp);
-            else
-                _detailView.SetApp(_selectedApp, _theme);
+            LayoutSidebarRows();
+            SelectApp(target);
         }
 
-        _sidebarList.ResumeLayout();
+        _sidebarList.ResumeLayout(true);
     }
 
-    void SelectApp(AppEntry app)
+    internal void SelectApp(AppEntry app)
     {
         _selectedApp = app;
-        foreach (var item in _sidebarList.Controls.OfType<AppListSideItem>())
+        foreach (var item in _rowControls)
             item.IsSelected = item.App == app;
-        _sidebarList.Invalidate(true);
         _detailView.SetApp(app, _theme);
     }
 
     internal void ToggleSettings(bool showSettings)
     {
         _inSettings = showSettings;
-        _toolbar.Visible = !showSettings;
         _mainHost.Visible = !showSettings;
         _settingsView.Visible = showSettings;
-        if (!showSettings) ReloadCatalog();
-        _titleBar.Invalidate();
+        _btnSettings.IsActive = showSettings;
+        _searchBox.Enabled = !showSettings;
+        if (showSettings)
+            _settingsView.LoadFromSettings();
+        else
+            ReloadCatalog();
+    }
+
+    void ToggleQuickTheme()
+    {
+        _settings.Appearance = _theme.IsDark ? "Light" : "Dark";
+        _settings.Save();
+        _settingsView.LoadFromSettings();
+        ApplyTheme();
     }
 
     void OpenCommandPalette()
@@ -103,7 +160,8 @@ public sealed partial class MainForm
                 if (Directory.Exists(ws)) Process.Start("explorer.exe", ws);
             },
             onCheckCloudUpdates: () => _ = CheckCloudUpdatesAsync(manual: true),
-            onShowUpdateDemo: ShowUpdateFlyoutDemo);
+            onShowUpdateDemo: ShowUpdateFlyoutDemo,
+            onToggleTheme: ToggleQuickTheme);
         cp.ShowDialog(this);
     }
 
