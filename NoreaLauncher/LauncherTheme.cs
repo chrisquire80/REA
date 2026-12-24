@@ -264,6 +264,15 @@ public static class GraphicsHelper
                     g.FillEllipse(tagBrush, ox + 19f * u, oy + 6.5f * u, 6.5f * u, 6.5f * u);
                 break;
 
+            case "board":
+                g.FillRectangle(white, ox + 6.0f * u, oy + 7.5f * u, 5.5f * u, 17.0f * u);
+                g.FillRectangle(white, ox + 13.25f * u, oy + 7.5f * u, 5.5f * u, 12.0f * u);
+                using (var softCol = new SolidBrush(Color.FromArgb(255, 168, 202, 255)))
+                    g.FillRectangle(softCol, ox + 20.5f * u, oy + 7.5f * u, 5.5f * u, 14.5f * u);
+                using (var coralCard = new SolidBrush(Color.FromArgb(255, 242, 120, 103)))
+                    g.FillRectangle(coralCard, ox + 13.25f * u, oy + 20.8f * u, 5.5f * u, 3.7f * u);
+                break;
+
             default:
                 using (var f = new Font("Segoe UI", 11f * u, FontStyle.Bold, GraphicsUnit.Pixel))
                 {

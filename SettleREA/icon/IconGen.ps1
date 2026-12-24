@@ -1,0 +1,92 @@
+<#
+  Genera l'icona originale di SettleREA: tre colonne Kanban / vista Notion-style su sfondo blu NOREA con card corallo.
+  Disegno vettoriale con System.Drawing, senza immagini di terzi.
+#>
+param([string]$Out, [string]$Preview)
+
+Add-Type -AssemblyName System.Drawing
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+
+function C([string]$hex) { [System.Drawing.ColorTranslator]::FromHtml($hex) }
+function Brush($color) { New-Object System.Drawing.SolidBrush $color }
+
+function Draw([int]$size) {
+    $bmp = New-Object System.Drawing.Bitmap $size, $size, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = 'AntiAlias'
+    $g.PixelOffsetMode = 'HighQuality'
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $u = $size / 32.0
+
+    $bg = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $bg.AddArc((1*$u), (1*$u), (14*$u), (14*$u), 180, 90)
+    $bg.AddArc((17*$u), (1*$u), (14*$u), (14*$u), 270, 90)
+    $bg.AddArc((17*$u), (17*$u), (14*$u), (14*$u), 0, 90)
+    $bg.AddArc((1*$u), (17*$u), (14*$u), (14*$u), 90, 90)
+    $bg.CloseFigure()
+    $grad = New-Object System.Drawing.Drawing2D.LinearGradientBrush ([System.Drawing.PointF]::new(0, 0)), ([System.Drawing.PointF]::new($size, $size)), (C '#2B88D8'), (C '#14448A')
+    $g.FillPath($grad, $bg)
+
+    $white = Brush (C '#F8FAFC')
+    $soft = Brush (C '#A8CAFF')
+    $coral = Brush (C '#F27867')
+
+    # Tre colonne Kanban / tabella auto-generata
+    $g.FillRectangle($white, (6.0*$u), (7.5*$u), (5.5*$u), (17.0*$u))
+    $g.FillRectangle($white, (13.25*$u), (7.5*$u), (5.5*$u), (12.0*$u))
+    $g.FillRectangle($soft, (20.5*$u), (7.5*$u), (5.5*$u), (14.5*$u))
+
+    # Card evidenziata corallo NOREA nella colonna centrale
+    $g.FillRectangle($coral, (13.25*$u), (20.8*$u), (5.5*$u), (3.7*$u))
+
+    $g.Dispose()
+    $grad.Dispose()
+    $bg.Dispose()
+    $white.Dispose()
+    $soft.Dispose()
+    $coral.Dispose()
+    return $bmp
+}
+
+if (-not $Out) { $Out = Join-Path $root 'app.ico' }
+$outPath = [IO.Path]::GetFullPath($Out)
+
+if ($Preview) {
+    $previewPath = [IO.Path]::GetFullPath($Preview)
+    $previewBitmap = Draw 256
+    $previewBitmap.Save($previewPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    $previewBitmap.Dispose()
+}
+
+$sizes = 16, 20, 24, 32, 40, 48, 64, 128, 256
+$pngs = foreach ($size in $sizes) {
+    $bitmap = Draw $size
+    $stream = New-Object IO.MemoryStream
+    $bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bitmap.Dispose()
+    ,$stream.ToArray()
+}
+
+$file = [IO.File]::Create($outPath)
+$writer = New-Object IO.BinaryWriter $file
+$writer.Write([uint16]0)
+$writer.Write([uint16]1)
+$writer.Write([uint16]$sizes.Count)
+$offset = 6 + 16 * $sizes.Count
+for ($i = 0; $i -lt $sizes.Count; $i++) {
+    $size = $sizes[$i]
+    $data = $pngs[$i]
+    $writer.Write([byte]($size % 256))
+    $writer.Write([byte]($size % 256))
+    $writer.Write([byte]0)
+    $writer.Write([byte]0)
+    $writer.Write([uint16]1)
+    $writer.Write([uint16]32)
+    $writer.Write([uint32]$data.Length)
+    $writer.Write([uint32]$offset)
+    $offset += $data.Length
+}
+foreach ($data in $pngs) { $writer.Write([byte[]]$data) }
+$writer.Close()
+"Icona scritta: $outPath"

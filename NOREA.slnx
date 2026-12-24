@@ -6,6 +6,7 @@
   <Project Path="EverythingREA.Core/EverythingREA.Core.csproj" />
   <Project Path="TriliumREA.Core/TriliumREA.Core.csproj" />
   <Project Path="FilesREA.Core/FilesREA.Core.csproj" />
+  <Project Path="SettleREA.Core/SettleREA.Core.csproj" />
   <Project Path="NoreaDesign/NoreaDesign.csproj" />
   <Project Path="NoreaLauncher/NoreaLauncher.csproj" />
   <Project Path="NotepadREA/NotepadREA.csproj" />
@@ -13,4 +14,5 @@
   <Project Path="EverythingREA/EverythingREA.csproj" />
   <Project Path="TriliumREA/TriliumREA.csproj" />
   <Project Path="FilesREA/FilesREA.csproj" />
+  <Project Path="SettleREA/SettleREA.csproj" />
 </Solution>

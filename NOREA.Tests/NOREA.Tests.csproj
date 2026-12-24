@@ -23,6 +23,7 @@
     <ProjectReference Include="..\EverythingREA.Core\EverythingREA.Core.csproj" />
     <ProjectReference Include="..\TriliumREA.Core\TriliumREA.Core.csproj" />
     <ProjectReference Include="..\FilesREA.Core\FilesREA.Core.csproj" />
+    <ProjectReference Include="..\SettleREA.Core\SettleREA.Core.csproj" />
   </ItemGroup>
 
   <ItemGroup>

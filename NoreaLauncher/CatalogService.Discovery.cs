@@ -236,6 +236,7 @@ public static partial class CatalogService
         !string.IsNullOrWhiteSpace(value) && !value.Contains("$(");
 
     static string GuessIconType(string id) =>
+        id.Contains("settle", StringComparison.OrdinalIgnoreCase) || id.Contains("board", StringComparison.OrdinalIgnoreCase) ? "board" :
         id.Contains("files", StringComparison.OrdinalIgnoreCase) || id.Contains("explorer", StringComparison.OrdinalIgnoreCase) ? "files" :
         id.Contains("trilium", StringComparison.OrdinalIgnoreCase) || id.Contains("knowledge", StringComparison.OrdinalIgnoreCase) ? "knowledge" :
         id.Contains("note", StringComparison.OrdinalIgnoreCase) ? "notepad" :
@@ -354,6 +355,24 @@ public static partial class CatalogService
                 [
                     new AnalysisRow { Label = "Target analizzato:", Value = "Files v4.3 (files-community/Files, MIT, WinUI 3 / Windows App SDK)" },
                     new AnalysisRow { Label = "Ricostruzione NOREA:", Value = "C# .NET 10 WinForms nativo con motore FilesREA.Core" }
+                ]
+            }
+        },
+        new()
+        {
+            Id = "SettleREA", Prefix = "Settle", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v1.0.0",
+            Runtime = "Markdown + Auto-Kanban + MCP · .NET 10",
+            Tagline = "Alternativa local-first a Notion su file .md con Tabelle, Kanban e Git",
+            Description = "Ricostruzione nativa da zero ispirata a Settle (XDA Developers, Nolen Jonker).",
+            IconType = "board", AccentHex = "#6DA9FF", ProjectPath = "SettleREA", BinaryPath = @"dist\SettleREA.exe",
+            AnalysisPath = "ANALISI_SETTLE_REA.md", EstimatedSizeMb = 0.3, LastUpdatedText = "24 dic 2026", IsPlanned = false,
+            Analysis = new AnalysisSection
+            {
+                Title = "Esito analisi architetturale (Settle · XDA Developers)",
+                Rows =
+                [
+                    new AnalysisRow { Label = "Riferimento:", Value = "Settle (Nolen Jonker, XDA) — alternativa local-first a Notion su file .md" },
+                    new AnalysisRow { Label = "Ricostruzione NOREA:", Value = "C# .NET 10 WinForms nativo senza Electron con motore SettleREA.Core e MCP sicuro" }
                 ]
             }
         }

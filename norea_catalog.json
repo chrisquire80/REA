@@ -241,5 +241,52 @@
         "Fai clic destro su uno o più file per assegnare tag, comprimere/estrarre ZIP o aprire in NotepadREA."
       ]
     }
+  },
+  {
+    "Id": "SettleREA",
+    "Prefix": "Settle",
+    "Suffix": "REA",
+    "AuthorBadge": "BY NOREA",
+    "Version": "v1.0.0",
+    "Runtime": "Markdown + Auto-Kanban + MCP · .NET 10",
+    "Tagline": "Alternativa local-first a Notion su file .md con Tabelle, Kanban e Git",
+    "Description": "Ricostruzione nativa da zero ispirata a Settle (XDA Developers, Nolen Jonker). Ogni nota è un file .md locale con frontmatter YAML; genera automaticamente Tabelle e Bacheche Kanban dalle proprietà, include Checkpoint Git con rollback e connettore MCP sicuro senza cancellazione AI.",
+    "IconType": "board",
+    "AccentHex": "#6DA9FF",
+    "ProjectPath": "SettleREA",
+    "BinaryPath": "dist\\SettleREA.exe",
+    "AnalysisPath": "ANALISI_SETTLE_REA.md",
+    "EstimatedSizeMb": 0.3,
+    "LastUpdatedText": "24 dic 2026",
+    "IsPlanned": false,
+    "Analysis": {
+      "Title": "Esito analisi architetturale (Settle · XDA Developers)",
+      "Rows": [
+        { "Label": "Riferimento:", "Value": "Settle (Nolen Jonker, XDA) — alternativa local-first a Notion su file .md puri" },
+        { "Label": "Funzioni chiave:", "Value": "File .md + YAML frontmatter, Auto-Table & Auto-Kanban senza schemi, Git Checkpoints, MCP sicuro" },
+        { "Label": "Ricostruzione NOREA:", "Value": "C# .NET 10 WinForms nativo senza Electron con motore condiviso SettleREA.Core" },
+        { "Label": "Sicurezza AI/MCP:", "Value": "Strumenti MCP norea_settle_list/read/upsert/board con blocco architetturale della cancellazione" }
+      ]
+    },
+    "UsageGuide": {
+      "Title": "Guida rapida · Markdown, Kanban & MCP",
+      "Introduction": "SettleREA salva le note come normali file .md in %LocalAppData%\\NOREA\\SettleREA\\workspace. Puoi gestirle dalla GUI, da NotepadREA, da CLI (norea settle) o da Claude/Antigravity via MCP.",
+      "Examples": [
+        {
+          "Title": "Elenca, crea o aggiorna note e proprietà",
+          "Command": "norea settle list --json\nnorea settle upsert \"Nuovo Task\" --body \"Dettagli\" --prop status=\"In corso\" --prop priority=Alta\nnorea settle board status",
+          "Description": "Le nuove proprietà YAML diventano automaticamente colonne nella vista Tabella e Kanban."
+        },
+        {
+          "Title": "Crea un checkpoint Git o controlla la cronologia",
+          "Command": "norea settle checkpoint \"Prima della revisione\"\nnorea settle history",
+          "Description": "Salva snapshot Git dello workspace Markdown con rollback sicuro dalla GUI."
+        }
+      ],
+      "Notes": [
+        "Sicurezza AI: né la CLI né il server MCP (norea_settle_*) espongono comandi di eliminazione; per archiviare imposta status=Archiviato.",
+        "Puoi aprire qualsiasi nota direttamente in NotepadREA o nella cartella locale dei file .md."
+      ]
+    }
   }
 ]

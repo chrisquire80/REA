@@ -22,6 +22,7 @@ if ($SelfContained) {
     dotnet publish "$root\EverythingREA\EverythingREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
     dotnet publish "$root\TriliumREA\TriliumREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
     dotnet publish "$root\FilesREA\FilesREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
+    dotnet publish "$root\SettleREA\SettleREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
 } else {
     Write-Host "[1/3] Compilazione Portatile ad alte prestazioni..." -ForegroundColor Yellow
     dotnet publish "$root\NotepadREA\NotepadREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
@@ -31,6 +32,7 @@ if ($SelfContained) {
     dotnet publish "$root\EverythingREA\EverythingREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
     dotnet publish "$root\TriliumREA\TriliumREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
     dotnet publish "$root\FilesREA\FilesREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
+    dotnet publish "$root\SettleREA\SettleREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
 }
 if (Test-Path "$outDir\NoreaCli.exe") { Copy-Item "$outDir\NoreaCli.exe" "$outDir\norea.exe" -Force }
 Set-Content -Path "$outDir\norea.cmd" -Value "@echo off`r`n`"%~dp0norea.exe`" %*" -Encoding ASCII
@@ -45,6 +47,7 @@ Copy-Item "$root\ANALISI_WINSCP_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_EVERYTHING_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_TRILIUM_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_FILES_REA.md" -Destination "$outDir\" -Force
+Copy-Item "$root\ANALISI_SETTLE_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\CHANGELOG.md" -Destination "$outDir\" -Force -ErrorAction SilentlyContinue
 Copy-Item "$root\docs\TELEMETRIA.md" -Destination "$outDir\" -Force -ErrorAction SilentlyContinue
 
@@ -62,7 +65,8 @@ COME USARE LA SUITE SU QUESTO PC:
    - Apri "EverythingREA.exe" per la ricerca istantanea di file e cartelle.
    - Apri "TriliumREA.exe" per la knowledge base gerarchica con note collegate e diario.
    - Apri "FilesREA.exe" per il file manager multi-tab, doppio pannello e tag.
-   - Dal terminale, "norea search", "norea notes" e "norea files" usano i motori nativi.
+   - Apri "SettleREA.exe" per le note .md locali con Tabelle/Kanban auto-generate e Git checkpoints.
+   - Dal terminale, "norea search", "norea notes", "norea files" e "norea settle" usano i motori nativi.
 
 2. Requisiti:
    - Windows 10 o Windows 11 (x64).
