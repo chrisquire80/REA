@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using SettleREA;
 
 namespace NoreaCli;
 
@@ -193,6 +194,66 @@ public static class McpServer
                     },
                     ["required"] = new JsonArray { "appId" }
                 }
+            },
+            new JsonObject
+            {
+                ["name"] = "norea_settle_list",
+                ["description"] = "Elenca le note Markdown (.md) nello workspace SettleREA con le loro proprietà YAML frontmatter (read-only).",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["query"] = new JsonObject { ["type"] = "string", ["description"] = "Filtro opzionale testo o chiave:valore (es. 'status:In corso')." },
+                        ["workspaceDir"] = new JsonObject { ["type"] = "string", ["description"] = "Cartella workspace personalizzata (opzionale)." }
+                    }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "norea_settle_read",
+                ["description"] = "Legge il contenuto e le proprietà YAML di una nota Markdown di SettleREA.",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["note"] = new JsonObject { ["type"] = "string", ["description"] = "Nome file .md o titolo della nota." },
+                        ["workspaceDir"] = new JsonObject { ["type"] = "string", ["description"] = "Cartella workspace personalizzata (opzionale)." }
+                    },
+                    ["required"] = new JsonArray { "note" }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "norea_settle_upsert",
+                ["description"] = "Crea o aggiorna una nota Markdown (.md) e le sue proprietà YAML in SettleREA. Per sicurezza non elimina mai note esistenti.",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["title"] = new JsonObject { ["type"] = "string", ["description"] = "Titolo della nota." },
+                        ["body"] = new JsonObject { ["type"] = "string", ["description"] = "Corpo Markdown della nota." },
+                        ["properties"] = new JsonObject { ["type"] = "object", ["description"] = "Mappa chiave-valore di proprietà YAML (es. status, priority, category)." },
+                        ["workspaceDir"] = new JsonObject { ["type"] = "string", ["description"] = "Cartella workspace personalizzata (opzionale)." }
+                    },
+                    ["required"] = new JsonArray { "title" }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "norea_settle_board",
+                ["description"] = "Restituisce la bacheca Kanban auto-generata raggruppando le note .md di SettleREA per una proprietà YAML (default: status).",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["groupBy"] = new JsonObject { ["type"] = "string", ["description"] = "Proprietà YAML di raggruppamento (es. status, priority, category)." },
+                        ["workspaceDir"] = new JsonObject { ["type"] = "string", ["description"] = "Cartella workspace personalizzata (opzionale)." }
+                    }
+                }
             }
         };
 
@@ -218,6 +279,10 @@ public static class McpServer
                 "norea_notify" => ExecuteNotify(args),
                 "norea_list_apps" => ExecuteListApps(args),
                 "norea_launch_app" => ExecuteLaunchApp(args),
+                "norea_settle_list" => ExecuteSettleList(args),
+                "norea_settle_read" => ExecuteSettleRead(args),
+                "norea_settle_upsert" => ExecuteSettleUpsert(args),
+                "norea_settle_board" => ExecuteSettleBoard(args),
                 _ => throw new InvalidOperationException($"Strumento sconosciuto: {name}")
             };
 
@@ -310,6 +375,51 @@ public static class McpServer
         bool ok = NoreaBridge.LaunchApp(appId);
         if (!ok) throw new InvalidOperationException($"Impossibile trovare o avviare {appId}");
         return $"Applicazione {appId} avviata con successo";
+    }
+
+    private static string ExecuteSettleList(JsonObject args)
+    {
+        var ws = new SettleWorkspace(args["workspaceDir"]?.GetValue<string>());
+        string? query = args["query"]?.GetValue<string>();
+        var notes = ws.LoadAllNotes(query).Select(n => new { n.FileName, n.Title, n.Properties, n.ModifiedUtc });
+        return JsonSerializer.Serialize(notes, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string ExecuteSettleRead(JsonObject args)
+    {
+        var ws = new SettleWorkspace(args["workspaceDir"]?.GetValue<string>());
+        string key = args["note"]?.GetValue<string>() ?? throw new ArgumentException("note mancante");
+        var note = ws.GetNote(key) ?? throw new InvalidOperationException($"Nota non trovata: {key}");
+        return JsonSerializer.Serialize(note, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string ExecuteSettleUpsert(JsonObject args)
+    {
+        var ws = new SettleWorkspace(args["workspaceDir"]?.GetValue<string>());
+        string title = args["title"]?.GetValue<string>() ?? throw new ArgumentException("title mancante");
+        string? body = args["body"]?.GetValue<string>();
+        var existing = ws.GetNote(title);
+        var props = existing != null
+            ? new Dictionary<string, string>(existing.Properties, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (args["properties"] is JsonObject propObj)
+        {
+            foreach (var kv in propObj)
+                if (kv.Value != null) props[kv.Key] = kv.Value.ToString();
+        }
+
+        var saved = ws.CreateOrUpdateNote(title, body ?? existing?.Body ?? "", props, existing?.FileName);
+        return JsonSerializer.Serialize(new { saved.FileName, saved.Title, saved.Properties }, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string ExecuteSettleBoard(JsonObject args)
+    {
+        var ws = new SettleWorkspace(args["workspaceDir"]?.GetValue<string>());
+        string groupBy = args["groupBy"]?.GetValue<string>() ?? "status";
+        var board = ws.BuildKanbanBoard(groupBy);
+        var payload = board.ToDictionary(kv => kv.Key, kv => kv.Value.Select(n => new { n.FileName, n.Title, n.Properties }).ToArray());
+        return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
     }
 
     private static JsonObject MakeSuccessResponse(JsonNode? id, JsonObject result)

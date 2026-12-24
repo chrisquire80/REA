@@ -2,6 +2,15 @@
 
 Generato dai messaggi di commit fra i tag `v*`. Se esiste `docs/release-notes/<tag>.md`, quella sezione usa quel testo. Il workflow di release aggiorna questo file e usa la sezione del tag come note della release.
 
+## v2.6.3
+
+- NoreaLauncher: installazione e disinstallazione transazionali. Rimosse le eccezioni silenziose su copia DLL/`runtimes`, rimozione cartella e salvataggio di `manifest.json`. La disinstallazione sposta prima la cartella in staging atomico e ripristina integralmente tutti i file se l'operazione viene interrotta.
+- Rollback locale completo: ripristina eseguibile, tutte le DLL e la cartella `runtimes` dallo snapshot `.rollback_prev`, aggiornando correttamente versione e SHA-256 nel `manifest.json` (con fallback retrocompatibile per le installazioni con solo `.prev`).
+- Aggiornamento cloud e differito: se fallisce anche il rollback, i backup in `backup\` vengono conservati con `rollback-manifest.txt`, la pulizia `--cleanup-update` li rispetta e l'esito viene salvato in `deferred-update-status.json` per essere mostrato all'utente al riavvio (con pulsante *Apri backup*).
+- Nuove applicazioni native integrate nella suite, nel launcher e in CLI/MCP: **TriliumREA** (v1.0.0), **FilesREA** (v1.0.0) e **SettleREA** (v1.0.0).
+- Verifica reale dell'aggiornamento da `v2.6.2` a `v2.6.3` in cartella isolata completata con successo.
+- Nota firma: il pacchetto MSIX resta esplicitamente non firmato (`NOREA_Suite_unsigned.msix`) finché non viene configurato un certificato Authenticode o Azure Artifact Signing nei segreti GitHub.
+
 ## v2.6.2
 
 - NoreaLauncher: verifica SHA-256 prima della sostituzione locale dell'eseguibile, mantenendo la versione precedente in `.prev`.
