@@ -174,6 +174,7 @@ public sealed class Document : UserControl
         e.Margins[SeparatorMargin].BackColor = theme.UiBorder;
         e.Indicators[SmartIndicator].ForeColor = theme.SmartHighlight;
         e.Indicators[FindPanel.MarkIndicator].ForeColor = theme.IsDark ? Color.FromArgb(255, 170, 0) : Color.FromArgb(255, 200, 0);
+        NoreaDesign.NoreaFluentChrome.ApplyDarkScrollbars(e, theme.IsDark);
     }
 
     void UpdateLineNumberWidth()
@@ -328,11 +329,20 @@ public sealed class Document : UserControl
     public async Task LoadAsync(string path, Theme theme, string font, int size)
     {
         var before = ReadFileMetadata(path);
-        var bytes = await File.ReadAllBytesAsync(path);
-        var decoded = await Task.Run(() => DecodeFile(bytes));
+        var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+        var decoded = await Task.Run(() => DecodeFile(bytes)).ConfigureAwait(false);
         if (IsDisposed) return;
         var after = DiskFileSnapshot.FromBytes(path, bytes);
         if (before != (after.LastWriteUtc, after.Length)) throw new ExternalFileChangedException(path);
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated) return;
+            Invoke(() =>
+            {
+                if (!IsDisposed) LoadBytes(path, decoded, after, theme, font, size);
+            });
+            return;
+        }
         LoadBytes(path, decoded, after, theme, font, size);
     }
 

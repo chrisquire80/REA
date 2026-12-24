@@ -4,7 +4,7 @@ using NoreaDesign;
 
 namespace NotepadREA;
 
-/// <summary>Tema completo: colori dell'editor (sintassi) e dell'interfaccia (menu, toolbar, schede, barra di stato).</summary>
+/// <summary>Tema completo: colori dell'editor (sintassi Scintilla/Lexilla) e dell'interfaccia NoreaDesign 3.0.</summary>
 public sealed record Theme(
     string Name, bool IsDark,
     // Editor
@@ -18,20 +18,20 @@ public sealed record Theme(
     static Color C(int rgb) => Color.FromArgb(255, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
 
     public static readonly Theme Light = new("Chiaro", false,
-        Back: C(0xFFFFFF), Fore: C(0x000000), Comment: C(0x008000), Keyword: C(0x0000FF), Keyword2: C(0x8000FF),
-        String: C(0x808080), Number: C(0xFF8000), Operator: C(0x000080), Preprocessor: C(0x804000), Tag: C(0x0000FF),
-        Attribute: C(0xFF0000), CaretLine: C(0xE8E8FF), Selection: C(0xC0C0C0), MarginBack: C(0xF0F0F0),
-        MarginFore: C(0x8A8A8A), Caret: C(0x000000), SmartHighlight: C(0x00C800),
-        UiBack: C(0xF3F3F3), UiFore: C(0x1E1E1E), UiBorder: C(0xD4D4D4), UiHover: C(0xDDE8F5),
-        TabActive: C(0xFFFFFF), TabInactive: C(0xE6E6E6), Accent: C(0x0078D4), Dirty: C(0xD13438));
+        Back: C(0xFFFFFF), Fore: C(0x162030), Comment: C(0x2F7D32), Keyword: C(0x1D4ED8), Keyword2: C(0x7C3AED),
+        String: C(0xB45309), Number: C(0xC2410C), Operator: C(0x0F172A), Preprocessor: C(0x7C2D12), Tag: C(0x1D4ED8),
+        Attribute: C(0xBE123C), CaretLine: C(0xEEF4FF), Selection: C(0xC7DDFB), MarginBack: C(0xF6F8FB),
+        MarginFore: C(0x7E8DA2), Caret: C(0x162030), SmartHighlight: C(0x16A34A),
+        UiBack: C(0xF3F6FA), UiFore: C(0x182230), UiBorder: C(0xD4DDE9), UiHover: C(0xE1EAF6),
+        TabActive: C(0xFFFFFF), TabInactive: C(0xE6ECF4), Accent: C(0x2563EB), Dirty: C(0xD13438));
 
     public static readonly Theme Dark = new("Scuro", true,
-        Back: C(0x1E1E1E), Fore: C(0xDCDCDC), Comment: C(0x6A9955), Keyword: C(0x569CD6), Keyword2: C(0xC586C0),
-        String: C(0xCE9178), Number: C(0xB5CEA8), Operator: C(0xD4D4D4), Preprocessor: C(0x9B9B9B), Tag: C(0x569CD6),
-        Attribute: C(0x9CDCFE), CaretLine: C(0x2A2D2E), Selection: C(0x264F78), MarginBack: C(0x1E1E1E),
-        MarginFore: C(0x858585), Caret: C(0xFFFFFF), SmartHighlight: C(0x3FA34D),
-        UiBack: C(0x252526), UiFore: C(0xE0E0E0), UiBorder: C(0x3C3C3C), UiHover: C(0x37373D),
-        TabActive: C(0x1E1E1E), TabInactive: C(0x2D2D2D), Accent: C(0x3794FF), Dirty: C(0xF14C4C));
+        Back: C(0x101722), Fore: C(0xE6EDF6), Comment: C(0x6BA86E), Keyword: C(0x6DA9FF), Keyword2: C(0xC586C0),
+        String: C(0xE0A07A), Number: C(0xB5CEA8), Operator: C(0xD4D4D4), Preprocessor: C(0x9FB1C8), Tag: C(0x6DA9FF),
+        Attribute: C(0x8DD6FF), CaretLine: C(0x1A2535), Selection: C(0x24466E), MarginBack: C(0x121D2B),
+        MarginFore: C(0x6D8099), Caret: C(0xF2F6FB), SmartHighlight: C(0x55C99A),
+        UiBack: C(0x121D2B), UiFore: C(0xF2F6FB), UiBorder: C(0x2B3B50), UiHover: C(0x233348),
+        TabActive: C(0x1B2939), TabInactive: C(0x141F2E), Accent: C(0x2E6DC9), Dirty: C(0xF27867));
 
     public static readonly Theme Monokai = new("Monokai", true,
         Back: C(0x272822), Fore: C(0xF8F8F2), Comment: C(0x75715E), Keyword: C(0xF92672), Keyword2: C(0x66D9EF),
@@ -42,28 +42,81 @@ public sealed record Theme(
         TabActive: C(0x272822), TabInactive: C(0x1E1F1C), Accent: C(0xA6E22E), Dirty: C(0xF92672));
 
     public static readonly Theme Solarized = new("Solarized", true,
-        Back: C(0x002B36), Fore: C(0x839496), Comment: C(0x586E75), Keyword: C(0x859900), Keyword2: C(0x268BD2),
+        Back: C(0x002B36), Fore: C(0x93A1A1), Comment: C(0x586E75), Keyword: C(0x859900), Keyword2: C(0x268BD2),
         String: C(0x2AA198), Number: C(0xD33682), Operator: C(0x93A1A1), Preprocessor: C(0xCB4B16), Tag: C(0x268BD2),
         Attribute: C(0xB58900), CaretLine: C(0x073642), Selection: C(0x274642), MarginBack: C(0x002B36),
         MarginFore: C(0x586E75), Caret: C(0x93A1A1), SmartHighlight: C(0xB58900),
-        UiBack: C(0x00212B), UiFore: C(0x93A1A1), UiBorder: C(0x0A3F4C), UiHover: C(0x073642),
+        UiBack: C(0x00212B), UiFore: C(0xEEE8D5), UiBorder: C(0x0A3F4C), UiHover: C(0x073642),
         TabActive: C(0x002B36), TabInactive: C(0x00212B), Accent: C(0xB58900), Dirty: C(0xDC322F));
 
-    public static readonly Theme[] All = [Light, Dark, Monokai, Solarized];
+    public static readonly Theme HighContrast = new("Alto contrasto", true,
+        Back: C(0x000000), Fore: C(0xFFFFFF), Comment: C(0x3FF23F), Keyword: C(0x1AEBFF), Keyword2: C(0xFFFF00),
+        String: C(0xFFDF00), Number: C(0xFF8CFF), Operator: C(0xFFFFFF), Preprocessor: C(0xFFFF00), Tag: C(0x1AEBFF),
+        Attribute: C(0x3FF23F), CaretLine: C(0x1A1A1A), Selection: C(0x003344), MarginBack: C(0x000000),
+        MarginFore: C(0xFFFFFF), Caret: C(0xFFFF00), SmartHighlight: C(0x3FF23F),
+        UiBack: C(0x000000), UiFore: C(0xFFFFFF), UiBorder: C(0xFFFFFF), UiHover: C(0x1F1F1F),
+        TabActive: C(0x0A0A0A), TabInactive: C(0x000000), Accent: C(0x1AEBFF), Dirty: C(0xFF5A5A));
 
-    public static Theme ByName(string? name) => All.FirstOrDefault(t => t.Name == name) ?? Light;
+    public static readonly Theme[] All = [Light, Dark, Monokai, Solarized, HighContrast];
 
-    public void ApplyTitleBar(Form f) => NoreaStyles.ApplyTitleBar(f, IsDark);
+    public static Theme ByName(string? name) =>
+        All.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)) ?? Dark;
+
+    public NoreaPalette ToNoreaPalette()
+    {
+        if (ReferenceEquals(this, Light)) return NoreaStyles.Light;
+        if (ReferenceEquals(this, Dark)) return NoreaStyles.Dark;
+        if (ReferenceEquals(this, HighContrast)) return NoreaFluentChrome.HighContrastPalette;
+
+        return new NoreaPalette(
+            Name: Name,
+            IsDark: IsDark,
+            Bg: Back,
+            HeaderBg: UiBack,
+            PanelBg: TabInactive,
+            CardBg: TabActive,
+            CardHoverBg: UiHover,
+            CardSelectedBg: Selection,
+            InputBg: Back,
+            Border: UiBorder,
+            BorderStrong: Accent,
+            TextPrimary: UiFore,
+            TextSecondary: Fore,
+            TextMuted: MarginFore,
+            BrandRed: Dirty,
+            BrandBlue: Accent,
+            BadgeBg: UiHover,
+            BadgeFg: UiFore,
+            VersionStableBg: TabInactive,
+            VersionStableFg: Fore,
+            VersionCanaryBg: UiHover,
+            VersionCanaryFg: Dirty,
+            StatusGreen: SmartHighlight,
+            StatusAmber: Number,
+            StatusCoral: Dirty,
+            PrimaryBtnBg: Accent,
+            PrimaryBtnFg: IsDark ? C(0x000000) : C(0xFFFFFF),
+            SecondaryBtnBg: TabInactive,
+            SecondaryBtnHoverBg: UiHover,
+            SecondaryBtnFg: UiFore);
+    }
+
+    public void ApplyTitleBar(Form f) => NoreaFluentChrome.ApplyWindows11Frame(f, ToNoreaPalette());
 
     /// <summary>Colora ricorsivamente controlli standard (TextBox, Button, Label...).</summary>
     public void Paint(Control root)
     {
         foreach (Control c in root.Controls)
         {
+            if (c is NoreaFluentButton fb) { fb.ApplyPalette(ToNoreaPalette()); continue; }
+            if (c is NoreaCardPanel cp) { cp.ApplyPalette(ToNoreaPalette()); if (c.HasChildren) Paint(c); continue; }
+            if (c is NoreaSearchBox sb) { sb.ApplyPalette(ToNoreaPalette()); continue; }
             switch (c)
             {
-                case TextBox or ComboBox or ListBox:
-                    c.BackColor = Back; c.ForeColor = Fore; break;
+                case TextBox or ComboBox or ListBox or TreeView:
+                    c.BackColor = Back; c.ForeColor = Fore;
+                    NoreaFluentChrome.ApplyDarkScrollbars(c, IsDark);
+                    break;
                 case Button b:
                     b.FlatStyle = FlatStyle.Flat; b.BackColor = TabInactive; b.ForeColor = UiFore;
                     b.FlatAppearance.BorderColor = UiBorder; b.FlatAppearance.MouseOverBackColor = UiHover; break;
@@ -170,7 +223,7 @@ public static class Icons
     public const char New = '', Open = '', Save = '', SaveAll = '', Close = '',
         Cut = '', Copy = '', Paste = '', Undo = '', Redo = '', Find = '',
         Replace = '', ZoomIn = '', ZoomOut = '', Wrap = '', Symbols = '',
-        Theme = '', Minimap = '', QuickOpen = '';
+        Theme = '', Minimap = '', QuickOpen = '', Explorer = '', Settings = '';
 
     static readonly string Family = new InstalledFontCollection().Families.Any(f => f.Name == "Segoe Fluent Icons")
         ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";

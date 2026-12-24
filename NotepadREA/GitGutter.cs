@@ -125,28 +125,40 @@ public static class GitGutter
             });
 
             if (sci.IsDisposed) return;
-
-            sci.MarkerDeleteAll(MarkerAdded);
-            sci.MarkerDeleteAll(MarkerModified);
-            sci.MarkerDeleteAll(MarkerDeleted);
-
-            foreach (var h in hunks)
+            void ApplyMarkers()
             {
-                int marker = h.Status switch
-                {
-                    GitLineStatus.Added => MarkerAdded,
-                    GitLineStatus.Modified => MarkerModified,
-                    _ => MarkerDeleted
-                };
+                if (sci.IsDisposed) return;
+                sci.MarkerDeleteAll(MarkerAdded);
+                sci.MarkerDeleteAll(MarkerModified);
+                sci.MarkerDeleteAll(MarkerDeleted);
 
-                for (int i = 0; i < h.Count; i++)
+                foreach (var h in hunks)
                 {
-                    int lineIdx = h.Line + i;
-                    if (lineIdx < sci.Lines.Count)
+                    int marker = h.Status switch
                     {
-                        sci.Lines[lineIdx].MarkerAdd(marker);
+                        GitLineStatus.Added => MarkerAdded,
+                        GitLineStatus.Modified => MarkerModified,
+                        _ => MarkerDeleted
+                    };
+
+                    for (int i = 0; i < h.Count; i++)
+                    {
+                        int lineIdx = h.Line + i;
+                        if (lineIdx < sci.Lines.Count)
+                        {
+                            sci.Lines[lineIdx].MarkerAdd(marker);
+                        }
                     }
                 }
+            }
+
+            if (sci.InvokeRequired)
+            {
+                if (sci.IsHandleCreated) sci.BeginInvoke(ApplyMarkers);
+            }
+            else
+            {
+                ApplyMarkers();
             }
         }
         catch { }

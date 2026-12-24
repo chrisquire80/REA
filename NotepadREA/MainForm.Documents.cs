@@ -164,7 +164,19 @@ public sealed partial class MainForm
             openedDocument.Editor.ReadOnly = true;
             lockedForLoading = true;
             await openedDocument.LoadAsync(path, CurrentTheme, _settings.FontName, _settings.FontSize);
-            if (openedDocument.IsDisposed) return null;
+            if (openedDocument.IsDisposed || IsDisposed) return null;
+            if (InvokeRequired && IsHandleCreated)
+            {
+                Invoke(() =>
+                {
+                    if (openedDocument.IsDisposed || IsDisposed) return;
+                    ApplyViewSettings(openedDocument);
+                    _strip.Select(openedDocument);
+                    _settings.AddRecent(path);
+                    OnActiveDocChanged();
+                });
+                return openedDocument;
+            }
             lockedForLoading = false;
             ApplyViewSettings(openedDocument);
             _strip.Select(openedDocument);
@@ -484,7 +496,7 @@ public sealed partial class MainForm
     }
 
     /// <summary>Scrive i backup dei buffer modificati e la sessione corrente in modo asincrono.</summary>
-    void SnapshotNow()
+    void SnapshotNow(bool synchronous = false)
     {
         if (!SnapshotActive) return;
         var toWrite = new List<(string path, string text)>();
@@ -510,24 +522,27 @@ public sealed partial class MainForm
             Log.Warn("Errore preparazione snapshot", ex);
         }
 
+        void FlushBackups()
+        {
+            foreach (var (path, text) in toWrite)
+            {
+                try
+                {
+                    string tmp = path + ".tmp";
+                    File.WriteAllText(tmp, text, new System.Text.UTF8Encoding(false));
+                    File.Move(tmp, path, overwrite: true);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"Errore scrittura backup {path}", ex);
+                }
+            }
+        }
+
         if (toWrite.Count > 0)
         {
-            Task.Run(() =>
-            {
-                foreach (var (path, text) in toWrite)
-                {
-                    try
-                    {
-                        string tmp = path + ".tmp";
-                        File.WriteAllText(tmp, text, new System.Text.UTF8Encoding(false));
-                        File.Move(tmp, path, overwrite: true);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warn($"Errore scrittura backup {path}", ex);
-                    }
-                }
-            });
+            if (synchronous) FlushBackups();
+            else Task.Run(FlushBackups);
         }
         StoreSession(includeBackups: true);
     }
@@ -553,6 +568,11 @@ public sealed partial class MainForm
     async void RestoreAndOpenArgs()
     {
         ApplyTheme();
+        await RestoreSessionAndOpenStartupAsync();
+    }
+
+    internal async Task RestoreSessionAndOpenStartupAsync()
+    {
         if (_settings.RestoreSession)
         {
             foreach (var entry in _settings.Session)
