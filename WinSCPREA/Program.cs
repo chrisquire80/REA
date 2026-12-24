@@ -1,3 +1,5 @@
+using NoreaDesign;
+
 namespace WinSCPREA;
 
 internal static class Program
@@ -5,7 +7,7 @@ internal static class Program
     private static int _exceptionReported;
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         try
         {
@@ -17,8 +19,28 @@ internal static class Program
                     ReportUnhandledException(exception);
             };
 
+            string? exportDir = null;
+            string? localDir = null;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i].Equals("--export-preview", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    exportDir = args[++i];
+                else if (args[i].Equals("--local-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    localDir = args[++i];
+            }
+
             ApplicationConfiguration.Initialize();
-            Application.Run(new MainForm());
+
+            if (!string.IsNullOrWhiteSpace(exportDir))
+            {
+                using var previewForm = new MainForm(localDirOverride: localDir, initialPalette: NoreaStyles.Dark);
+                previewForm.Show();
+                Application.DoEvents();
+                previewForm.RunExportPreview(exportDir);
+                return;
+            }
+
+            Application.Run(new MainForm(localDirOverride: localDir));
         }
         catch (Exception exception)
         {

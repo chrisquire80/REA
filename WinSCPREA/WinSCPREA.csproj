@@ -6,6 +6,12 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>14</LangVersion>
+    <NoWarn>$(NoWarn);WFO1000</NoWarn>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <TieredPGO>true</TieredPGO>
+    <OptimizationPreference>Speed</OptimizationPreference>
+    <SatelliteResourceLanguages>it;en</SatelliteResourceLanguages>
     <!-- Versione di prodotto: sovrascrive NoreaSuiteVersion. -->
     <Version>1.0.2</Version>
     <Product>WinSCPREA</Product>
@@ -17,6 +23,7 @@
   <ItemGroup>
     <ProjectReference Include="..\WinSCPREA.Core\WinSCPREA.Core.csproj" />
     <ProjectReference Include="..\NoreaDesign\NoreaDesign.csproj" />
+    <InternalsVisibleTo Include="NOREA.Tests" />
     <None Include="..\THIRD_PARTY_NOTICES.md" Link="THIRD_PARTY_NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
