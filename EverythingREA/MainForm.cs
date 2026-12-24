@@ -116,8 +116,18 @@ public sealed class MainForm : Form
     private readonly Font _monoFont = NoreaStyles.CreateDataFont(8.6f, FontStyle.Regular);
     private readonly Font _metaFont = NoreaStyles.CreateUiFont(8.3f, FontStyle.Regular);
 
+    internal enum SearchOutcome { None, Completed, Cancelled, DiscardedStale }
+
+    private int _cancelledSearchCount;
+    private int _discardedStaleSearchCount;
+
     // Internal test/diagnostics accessors
     internal bool? HighContrastOverride { get; set; }
+    internal int CancelledSearchCount => Volatile.Read(ref _cancelledSearchCount);
+    internal int DiscardedStaleSearchCount => Volatile.Read(ref _discardedStaleSearchCount);
+    internal SearchOutcome LastSearchOutcome { get; private set; }
+    internal Func<string, SearchOptions, SortField, bool, CancellationToken, IReadOnlyList<FileIndexEntry>>? SearchExecutorOverride { get; set; }
+    internal IReadOnlyList<FileIndexEntry> CurrentResults => _results;
     internal NoreaPalette CurrentPalette => _palette;
     internal int IndexedCount => _indexService.Count;
     internal int ResultCount => _results.Count;
@@ -195,18 +205,17 @@ public sealed class MainForm : Form
 
         _indexService.IndexUpdated += () =>
         {
-            if (IsHandleCreated && !IsDisposed)
+            if (_isIndexing || !IsHandleCreated || IsDisposed) return;
+            try
             {
-                try
+                BeginInvoke(() =>
                 {
-                    BeginInvoke(() =>
-                    {
-                        _liveRefreshDebounce.Stop();
-                        _liveRefreshDebounce.Start();
-                    });
-                }
-                catch { }
+                    if (_isIndexing || IsDisposed) return;
+                    _liveRefreshDebounce.Stop();
+                    _liveRefreshDebounce.Start();
+                });
             }
+            catch { }
         };
 
         HandleCreated += (_, _) => NoreaFluentChrome.ApplyWindows11Frame(this, _palette);
@@ -659,6 +668,42 @@ public sealed class MainForm : Form
         await RebuildIndexAsync();
     }
 
+    private Task RunOnUiAsync(Action action)
+    {
+        if (IsDisposed) return Task.CompletedTask;
+        if (!InvokeRequired)
+        {
+            action();
+            return Task.CompletedTask;
+        }
+        if (!IsHandleCreated) return Task.CompletedTask;
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            BeginInvoke(() =>
+            {
+                try
+                {
+                    if (!IsDisposed) action();
+                    tcs.TrySetResult();
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            });
+        }
+        catch (ObjectDisposedException)
+        {
+            tcs.TrySetResult();
+        }
+        catch (InvalidOperationException)
+        {
+            tcs.TrySetResult();
+        }
+        return tcs.Task;
+    }
+
     internal async Task<int> RebuildIndexAsync()
     {
         SafeCancel(ref _indexCts);
@@ -666,42 +711,72 @@ public sealed class MainForm : Form
         _indexCts = cts;
         var token = cts.Token;
 
-        SetIndexingState(true);
-        _statusLabel.Text = "Indicizzazione in corso...";
-        _statusBar.Invalidate();
+        await RunOnUiAsync(() =>
+        {
+            SetIndexingState(true);
+            _statusLabel.Text = "Indicizzazione in corso...";
+            _statusBar.Invalidate();
+        });
 
         var progress = new Progress<int>(count =>
         {
-            if (!IsDisposed && ReferenceEquals(_indexCts, cts))
-                _statusLabel.Text = $"Indicizzazione: {count:N0} elementi rilevati...";
+            _ = RunOnUiAsync(() =>
+            {
+                if (ReferenceEquals(_indexCts, cts))
+                    _statusLabel.Text = $"Indicizzazione: {count:N0} elementi rilevati...";
+            });
         });
 
         try
         {
             var sw = Stopwatch.StartNew();
-            int total = await _indexService.RebuildIndexAsync(_settings, progress, token);
+            int total = await _indexService.RebuildIndexAsync(_settings, progress, token).ConfigureAwait(false);
             sw.Stop();
             _indexService.SaveCache();
-            if (ReferenceEquals(_indexCts, cts))
+
+            Task? searchTask = null;
+            int startedGen = 0;
+            await RunOnUiAsync(() =>
             {
-                await ExecuteSearchAsync();
-                _statusLabel.Text = $"{_results.Count:N0} risultati su {total:N0} elementi (indicizzato in {sw.ElapsedMilliseconds:N0} ms)";
+                _liveRefreshDebounce.Stop();
+                if (ReferenceEquals(_indexCts, cts) && !token.IsCancellationRequested)
+                {
+                    searchTask = ExecuteSearchAsync();
+                    startedGen = Volatile.Read(ref _searchGeneration);
+                }
+            }).ConfigureAwait(false);
+
+            if (searchTask is not null)
+            {
+                await searchTask.ConfigureAwait(false);
+                await RunOnUiAsync(() =>
+                {
+                    if (ReferenceEquals(_indexCts, cts)
+                        && Volatile.Read(ref _searchGeneration) == startedGen
+                        && LastSearchOutcome == SearchOutcome.Completed)
+                    {
+                        _statusLabel.Text = $"{_results.Count:N0} risultati su {total:N0} elementi (indicizzato in {sw.ElapsedMilliseconds:N0} ms)";
+                    }
+                }).ConfigureAwait(false);
             }
             return total;
         }
         catch (OperationCanceledException)
         {
-            _statusLabel.Text = "Indicizzazione annullata.";
+            await RunOnUiAsync(() => _statusLabel.Text = "Indicizzazione annullata.").ConfigureAwait(false);
             return _indexService.Count;
         }
         finally
         {
-            if (ReferenceEquals(_indexCts, cts))
+            await RunOnUiAsync(() =>
             {
-                _indexCts = null;
-                SetIndexingState(false);
-                _statusBar.Invalidate();
-            }
+                if (ReferenceEquals(_indexCts, cts))
+                {
+                    _indexCts = null;
+                    SetIndexingState(false);
+                    _statusBar.Invalidate();
+                }
+            }).ConfigureAwait(false);
             cts.Dispose();
         }
     }
@@ -717,13 +792,21 @@ public sealed class MainForm : Form
 
     internal void CancelActiveOperations()
     {
+        bool wasSearching = _isSearching || _searchCts is not null;
+        bool wasIndexing = _isIndexing || _indexCts is not null;
         _searchDebounce.Stop();
         _liveRefreshDebounce.Stop();
         _progressiveTimer.Stop();
+        if (wasSearching)
+            Interlocked.Increment(ref _searchGeneration);
         SafeCancel(ref _indexCts);
         SafeCancel(ref _searchCts);
         _isSearching = false;
         _btnCancelSearch.Visible = false;
+        if (wasSearching && wasIndexing)
+            _statusLabel.Text = "Operazione annullata.";
+        else if (wasSearching)
+            _statusLabel.Text = "Ricerca annullata.";
         LayoutFilterCard();
         _statusBar.Invalidate();
     }
@@ -771,48 +854,66 @@ public sealed class MainForm : Form
     {
         try
         {
+            var executor = SearchExecutorOverride;
             var sw = Stopwatch.StartNew();
             var found = await Task.Run(() =>
             {
                 token.ThrowIfCancellationRequested();
-                var res = _indexService.Search(query, options, sortBy, sortDesc);
-                token.ThrowIfCancellationRequested();
-                return res;
-            }, token);
+                return executor is not null
+                    ? executor(query, options, sortBy, sortDesc, token)
+                    : _indexService.Search(query, options, sortBy, sortDesc, token);
+            }, token).ConfigureAwait(false);
             sw.Stop();
 
-            if (IsDisposed || token.IsCancellationRequested || gen != _searchGeneration)
-                return;
+            await RunOnUiAsync(() =>
+            {
+                if (gen != _searchGeneration || token.IsCancellationRequested)
+                {
+                    Interlocked.Increment(ref _discardedStaleSearchCount);
+                    return;
+                }
 
-            _results = found;
-            InvalidateItemCache();
-            _visibleLimit = Math.Min(found.Count, ProgressiveBatchSize);
-            _listView.VirtualListSize = _visibleLimit;
-            _listView.Invalidate();
+                _results = found;
+                InvalidateItemCache();
+                _visibleLimit = Math.Min(found.Count, ProgressiveBatchSize);
+                _listView.VirtualListSize = _visibleLimit;
+                _listView.Invalidate();
 
-            if (_visibleLimit < found.Count)
-                _progressiveTimer.Start();
+                if (_visibleLimit < found.Count)
+                    _progressiveTimer.Start();
 
-            _statusLabel.Text = SearchSession.FormatStatus(found.Count, _indexService.Count, sw.ElapsedMilliseconds);
-            if (_visibleLimit < found.Count)
-                _statusLabel.Text += $" (visualizzati {_visibleLimit:N0}…)";
+                LastSearchOutcome = SearchOutcome.Completed;
+                _statusLabel.Text = SearchSession.FormatStatus(found.Count, _indexService.Count, sw.ElapsedMilliseconds);
+                if (_visibleLimit < found.Count)
+                    _statusLabel.Text += $" (visualizzati {_visibleLimit:N0}…)";
+            }).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            if (!IsDisposed && gen == _searchGeneration)
-                _statusLabel.Text = "Ricerca annullata.";
+            Interlocked.Increment(ref _cancelledSearchCount);
+            await RunOnUiAsync(() =>
+            {
+                if (gen == _searchGeneration)
+                {
+                    LastSearchOutcome = SearchOutcome.Cancelled;
+                    _statusLabel.Text = "Ricerca annullata.";
+                }
+            }).ConfigureAwait(false);
         }
         finally
         {
-            if (gen == _searchGeneration && !IsDisposed)
+            await RunOnUiAsync(() =>
             {
-                _isSearching = false;
-                _btnCancelSearch.Visible = false;
-                LayoutFilterCard();
-                _statusBar.Invalidate();
-            }
-            if (ReferenceEquals(_searchCts, cts))
-                _searchCts = null;
+                if (gen == _searchGeneration)
+                {
+                    _isSearching = false;
+                    _btnCancelSearch.Visible = false;
+                    LayoutFilterCard();
+                    _statusBar.Invalidate();
+                }
+                if (ReferenceEquals(_searchCts, cts))
+                    _searchCts = null;
+            }).ConfigureAwait(false);
             cts.Dispose();
         }
     }
