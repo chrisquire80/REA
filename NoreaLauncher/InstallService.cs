@@ -205,7 +205,19 @@ public static class InstallService
         }
     }
 
-    public static (bool Success, string Message) RollbackApp(AppEntry app, string? manifestPath = null)
+    public static (bool Success, string Message) RollbackApp(AppEntry app, string? manifestPath = null) =>
+        RollbackAppCore(app, manifestPath, onBeforeManifestSave: null);
+
+    internal static (bool Success, string Message) RollbackAppForTest(
+        AppEntry app,
+        string? manifestPath,
+        Action<string>? onBeforeManifestSave) =>
+        RollbackAppCore(app, manifestPath, onBeforeManifestSave);
+
+    private static (bool Success, string Message) RollbackAppCore(
+        AppEntry app,
+        string? manifestPath,
+        Action<string>? onBeforeManifestSave)
     {
         if (!app.HasRollback || app.InstalledExePath == null || app.RollbackExePath == null)
             return (false, "Nessuna versione precedente (.prev) disponibile per il rollback.");
@@ -261,13 +273,50 @@ public static class InstallService
                         PreviousVersion = existingItem?.Version,
                         PreviousSha256 = existingItem?.Sha256
                     };
+
+                    onBeforeManifestSave?.Invoke(installDir);
                     SaveManifest(manifest, manifestPath);
 
                     PromoteSnapshot(swapBackup, snapshotDir);
                 }
-                catch
+                catch (Exception innerEx)
                 {
-                    // Conserva swapBackup in caso di fallimento
+                    Log.Error("Errore durante il rollback completo; avvio ripristino dello stato corrente.", innerEx);
+                    if (Directory.Exists(swapBackup))
+                    {
+                        var revertErrors = RestoreSnapshotFiles(swapBackup, installDir);
+                        string originalPrevExe = Path.Combine(snapshotDir, Path.GetFileName(curExe));
+                        if (File.Exists(originalPrevExe))
+                        {
+                            try { CopyFileVerified(originalPrevExe, prevExe); }
+                            catch (Exception prevEx) { revertErrors.Add($"{Path.GetFileName(prevExe)}: {prevEx.Message}"); }
+                        }
+
+                        if (revertErrors.Count == 0)
+                        {
+                            TryDeleteDirectory(swapBackup);
+                            return (false, $"Errore rollback: {innerEx.Message} Stato corrente ripristinato.");
+                        }
+
+                        try
+                        {
+                            var lines = new List<string>
+                            {
+                                $"Errore rollback originale: {innerEx.Message}",
+                                $"Data UTC: {DateTime.UtcNow:O}",
+                                $"Directory di installazione: {installDir}",
+                                "Errori ripristino stato corrente:"
+                            };
+                            lines.AddRange(revertErrors);
+                            File.WriteAllLines(Path.Combine(swapBackup, "recovery-info.txt"), lines);
+                        }
+                        catch (Exception infoEx)
+                        {
+                            Log.Warn($"Impossibile scrivere recovery-info.txt in {swapBackup}", infoEx);
+                        }
+
+                        return (false, $"Errore rollback: {innerEx.Message} Ripristino stato corrente incompleto ({string.Join("; ", revertErrors)}). Snapshot di recupero conservato in: {swapBackup}");
+                    }
                     throw;
                 }
             }
@@ -287,7 +336,24 @@ public static class InstallService
                     PreviousVersion = existingItem?.Version,
                     PreviousSha256 = existingItem?.Sha256
                 };
-                SaveManifest(manifest, manifestPath);
+
+                try
+                {
+                    onBeforeManifestSave?.Invoke(installDir);
+                    SaveManifest(manifest, manifestPath);
+                }
+                catch (Exception manifestEx)
+                {
+                    try
+                    {
+                        ReplaceVerifiedBinary(prevExe, curExe, prevExe, requireExistingTarget: true);
+                        return (false, $"Errore rollback: {manifestEx.Message} Eseguibile precedente ripristinato.");
+                    }
+                    catch (Exception revertEx)
+                    {
+                        return (false, $"Errore rollback: {manifestEx.Message} Ripristino dell'eseguibile fallito ({revertEx.Message}). Backup disponibile in: {prevExe}");
+                    }
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(restoredVersion))
@@ -332,13 +398,28 @@ public static class InstallService
     public static Task<(bool Success, string Message)> UninstallAppAsync(AppEntry app) =>
         UninstallAppAsync(app, manifestPath: null);
 
-    public static async Task<(bool Success, string Message)> UninstallAppAsync(AppEntry app, string? manifestPath)
+    public static Task<(bool Success, string Message)> UninstallAppAsync(AppEntry app, string? manifestPath) =>
+        UninstallAppCoreAsync(app, manifestPath, onBeforeTrashDelete: null);
+
+    internal static Task<(bool Success, string Message)> UninstallAppForTestAsync(
+        AppEntry app,
+        string? manifestPath,
+        Action<string>? onBeforeTrashDelete) =>
+        UninstallAppCoreAsync(app, manifestPath, onBeforeTrashDelete);
+
+    private static async Task<(bool Success, string Message)> UninstallAppCoreAsync(
+        AppEntry app,
+        string? manifestPath,
+        Action<string>? onBeforeTrashDelete)
     {
         string? installDir = null;
         string? stagedTrashDir = null;
+        bool manifestCommitted = false;
+
+        // Fase pre-commit: sposta la cartella in staging e aggiorna il manifest.
+        // Qualsiasi errore qui ripristina integralmente stagedTrashDir senza alcuna cancellazione avvenuta.
         try
         {
-            // Esegui script di rimozione se disponibile
             if (!string.IsNullOrEmpty(app.ResolvedUninstallScript) && File.Exists(app.ResolvedUninstallScript))
             {
                 await RunPowerShellScriptAsync(app.ResolvedUninstallScript, app.InstalledExePath ?? "");
@@ -349,33 +430,26 @@ public static class InstallService
                 installDir = Path.GetDirectoryName(app.InstalledExePath);
                 if (!string.IsNullOrEmpty(installDir) && Directory.Exists(installDir))
                 {
-                    // Spostamento atomico prima della cancellazione: se un file è bloccato fallisce senza eliminare nulla
                     stagedTrashDir = installDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                         + $".uninstall_{Guid.NewGuid():N}";
                     Directory.Move(installDir, stagedTrashDir);
                 }
             }
 
-            // Rimuovi dal manifest prima della cancellazione definitiva, così in caso di errore possiamo ripristinare tutti i file
             var manifest = LoadManifest(manifestPath);
             if (manifest.Remove(app.Id))
                 SaveManifest(manifest, manifestPath);
 
-            if (stagedTrashDir != null && Directory.Exists(stagedTrashDir))
-            {
-                Directory.Delete(stagedTrashDir, recursive: true);
-                if (Directory.Exists(stagedTrashDir))
-                    throw new IOException($"La cartella di installazione non è stata rimossa: {stagedTrashDir}");
-            }
-
+            // Commit point: il manifest riflette ufficialmente la rimozione.
+            manifestCommitted = true;
             app.InstalledExePath = null;
-            return (true, $"{app.DisplayName} disinstallato con successo.");
         }
         catch (Exception ex)
         {
-            Log.Error("Errore durante la disinstallazione", ex);
+            Log.Error("Errore durante la disinstallazione (fase pre-commit)", ex);
             string restoreNote = "";
-            if (stagedTrashDir != null && Directory.Exists(stagedTrashDir) &&
+            if (!manifestCommitted &&
+                stagedTrashDir != null && Directory.Exists(stagedTrashDir) &&
                 !string.IsNullOrEmpty(installDir) && !Directory.Exists(installDir))
             {
                 try
@@ -391,6 +465,26 @@ public static class InstallService
             }
             return (false, $"Errore disinstallazione: {ex.Message}{restoreNote}");
         }
+
+        // Fase post-commit: la disinstallazione è già confermata nel manifest.
+        // Se la cancellazione finale fallisce, NON ripristinare mai una cartella parzialmente svuotata.
+        if (stagedTrashDir != null && Directory.Exists(stagedTrashDir))
+        {
+            onBeforeTrashDelete?.Invoke(stagedTrashDir);
+            try
+            {
+                Directory.Delete(stagedTrashDir, recursive: true);
+                if (Directory.Exists(stagedTrashDir))
+                    throw new IOException($"La cartella temporanea non è stata rimossa: {stagedTrashDir}");
+            }
+            catch (Exception deleteEx)
+            {
+                Log.Warn($"Pulizia finale post-disinstallazione incompleta per {stagedTrashDir}", deleteEx);
+                return (false, $"Disinstallazione registrata nel manifest, ma la pulizia finale della cartella temporanea non è riuscita: {deleteEx.Message}. Residuo da rimuovere in: {stagedTrashDir}");
+            }
+        }
+
+        return (true, $"{app.DisplayName} disinstallato con successo.");
     }
 
     public static (bool Valid, string Hash, string Message) VerifyIntegrity(AppEntry app, string? manifestPath = null)

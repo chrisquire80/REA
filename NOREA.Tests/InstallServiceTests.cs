@@ -270,6 +270,155 @@ public class InstallServiceTests
     }
 
     [Fact]
+    public async Task Uninstall_AfterCommitPoint_DoesNotRestorePartialTrashAndReportsResidue()
+    {
+        string root = Directory.CreateTempSubdirectory("norea-uninstall-postcommit-").FullName;
+        FileStream? trashLock = null;
+        try
+        {
+            string installRoot = Path.Combine(root, "programs");
+            string manifestPath = Path.Combine(root, "manifest.json");
+            string distV1 = CreateDistPayload(root, "v1", "TestApp", "exe-v1", "dll-v1", "native-v1");
+            var settings = new LauncherSettings { InstallFormat = "Portatile" };
+
+            var app = new AppEntry
+            {
+                Id = "TestApp",
+                Prefix = "Test",
+                Suffix = "App",
+                Version = "v1.0.0",
+                DistExePath = distV1
+            };
+
+            var installRes = await InstallService.InstallOrUpdateAppAsync(app, settings, installRoot, manifestPath);
+            Assert.True(installRes.Success, installRes.Message);
+
+            string installDir = Path.Combine(installRoot, "TestApp");
+            string? observedTrashDir = null;
+
+            var res = await InstallService.UninstallAppForTestAsync(app, manifestPath, trashDir =>
+            {
+                observedTrashDir = trashDir;
+                trashLock = File.Open(Path.Combine(trashDir, "helper.dll"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            });
+
+            Assert.False(res.Success);
+            Assert.False(Directory.Exists(installDir));
+            Assert.Null(app.InstalledExePath);
+            Assert.False(InstallService.LoadManifest(manifestPath).ContainsKey("TestApp"));
+            Assert.NotNull(observedTrashDir);
+            Assert.True(Directory.Exists(observedTrashDir));
+            Assert.Contains(observedTrashDir!, res.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            trashLock?.Dispose();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Rollback_WhenManifestSaveFails_RestoresCurrentSnapshot()
+    {
+        string root = Directory.CreateTempSubdirectory("norea-rb-revert-").FullName;
+        try
+        {
+            string installRoot = Path.Combine(root, "programs");
+            string manifestPath = Path.Combine(root, "manifest.json");
+            string distV1 = CreateDistPayload(root, "v1", "TestApp", "exe-v1", "dll-v1", "native-v1");
+            string distV2 = CreateDistPayload(root, "v2", "TestApp", "exe-v2", "dll-v2", "native-v2");
+            var settings = new LauncherSettings { InstallFormat = "Portatile" };
+
+            var app = new AppEntry
+            {
+                Id = "TestApp",
+                Prefix = "Test",
+                Suffix = "App",
+                Version = "v1.0.0",
+                DistExePath = distV1
+            };
+
+            Assert.True((await InstallService.InstallOrUpdateAppAsync(app, settings, installRoot, manifestPath)).Success);
+
+            app.Version = "v2.0.0";
+            app.DistExePath = distV2;
+            Assert.True((await InstallService.InstallOrUpdateAppAsync(app, settings, installRoot, manifestPath)).Success);
+
+            string installDir = Path.Combine(installRoot, "TestApp");
+            (bool Success, string Message) rb;
+            using (var lockManifest = File.Open(manifestPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                rb = InstallService.RollbackApp(app, manifestPath);
+            }
+
+            Assert.False(rb.Success);
+            Assert.Equal("v2.0.0", app.Version);
+            Assert.Equal("exe-v2", File.ReadAllText(Path.Combine(installDir, "TestApp.exe")));
+            Assert.Equal("dll-v2", File.ReadAllText(Path.Combine(installDir, "helper.dll")));
+            Assert.Equal("native-v2", File.ReadAllText(Path.Combine(installDir, "runtimes", "win-x64", "native", "lib.dll")));
+            Assert.Equal("v2.0.0", InstallService.LoadManifest(manifestPath)["TestApp"].Version);
+            Assert.Empty(Directory.GetDirectories(installDir, ".rb_swap_*"));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Rollback_WhenManifestSaveAndRevertBothFail_PreservesRecoverySnapshotWithPath()
+    {
+        string root = Directory.CreateTempSubdirectory("norea-rb-preserve-").FullName;
+        FileStream? dllLock = null;
+        try
+        {
+            string installRoot = Path.Combine(root, "programs");
+            string manifestPath = Path.Combine(root, "manifest.json");
+            string distV1 = CreateDistPayload(root, "v1", "TestApp", "exe-v1", "dll-v1", "native-v1");
+            string distV2 = CreateDistPayload(root, "v2", "TestApp", "exe-v2", "dll-v2", "native-v2");
+            var settings = new LauncherSettings { InstallFormat = "Portatile" };
+
+            var app = new AppEntry
+            {
+                Id = "TestApp",
+                Prefix = "Test",
+                Suffix = "App",
+                Version = "v1.0.0",
+                DistExePath = distV1
+            };
+
+            Assert.True((await InstallService.InstallOrUpdateAppAsync(app, settings, installRoot, manifestPath)).Success);
+
+            app.Version = "v2.0.0";
+            app.DistExePath = distV2;
+            Assert.True((await InstallService.InstallOrUpdateAppAsync(app, settings, installRoot, manifestPath)).Success);
+
+            string installDir = Path.Combine(installRoot, "TestApp");
+            (bool Success, string Message) rb;
+            using (var lockManifest = File.Open(manifestPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                rb = InstallService.RollbackAppForTest(app, manifestPath, dir =>
+                {
+                    dllLock = File.Open(Path.Combine(dir, "helper.dll"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                });
+            }
+
+            Assert.False(rb.Success);
+            Assert.Contains("Snapshot di recupero conservato in:", rb.Message, StringComparison.Ordinal);
+
+            string[] swapDirs = Directory.GetDirectories(installDir, ".rb_swap_*");
+            Assert.Single(swapDirs);
+            string swapDir = swapDirs[0];
+            Assert.Contains(swapDir, rb.Message, StringComparison.Ordinal);
+            Assert.True(File.Exists(Path.Combine(swapDir, "recovery-info.txt")));
+            Assert.Equal("exe-v2", File.ReadAllText(Path.Combine(swapDir, "TestApp.exe")));
+            Assert.Equal("dll-v2", File.ReadAllText(Path.Combine(swapDir, "helper.dll")));
+        }
+        finally
+        {
+            dllLock?.Dispose();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void VerifyIntegrity_CreatesBaselineDetectsMatchAndMismatch()
     {
         string root = Directory.CreateTempSubdirectory("norea-integrity-").FullName;

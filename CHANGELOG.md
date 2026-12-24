@@ -2,6 +2,13 @@
 
 Generato dai messaggi di commit fra i tag `v*`. Se esiste `docs/release-notes/<tag>.md`, quella sezione usa quel testo. Il workflow di release aggiorna questo file e usa la sezione del tag come note della release.
 
+## v2.6.4
+
+- NoreaLauncher: introdotto **commit point esplicito** nella disinstallazione (`InstallService.UninstallAppAsync`). Se la pulizia finale della cartella temporanea fallisce dopo il salvataggio del manifest, l'app non ripristina mai una cartella parzialmente svuotata ma mantiene `manifest.json` coerente e segnala il residuo da rimuovere.
+- Rollback locale interrotto (`InstallService.RollbackApp`): se il salvataggio di `manifest.json` fallisce dopo il ripristino dei file, lo snapshot corrente viene automaticamente ripristinato; se fallisce anche questo contro-ripristino, la directory `.rb_swap_*` viene conservata con `recovery-info.txt` e percorso esplicito nel messaggio di errore.
+- Aggiunti 3 nuovi test xUnit simulati (disinstallazione post-commit, rollback interrotto con ripristino stato corrente e rollback con doppio fallimento e snapshot di recupero conservato).
+- Nota firma: il pacchetto MSIX resta esplicitamente non firmato (`NOREA_Suite_unsigned.msix`) in assenza di certificato Authenticode.
+
 ## v2.6.3
 
 - NoreaLauncher: installazione e disinstallazione transazionali. Rimosse le eccezioni silenziose su copia DLL/`runtimes`, rimozione cartella e salvataggio di `manifest.json`. La disinstallazione sposta prima la cartella in staging atomico e ripristina integralmente tutti i file se l'operazione viene interrotta.
