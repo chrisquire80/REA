@@ -141,7 +141,7 @@ public sealed class SettingsView : UserControl
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
             .FirstOrDefault()?.InformationalVersion?.Split('+')[0]
             ?? typeof(SettingsView).Assembly.GetName().Version?.ToString(3)
-            ?? "3.0.0";
+            ?? "3.1.0";
         _subLabel.Text = $"NOREA LAUNCHER v{lVer}";
         _subLabel.Font = _sectionFont;
         _headerBox.Controls.AddRange([_titleLabel, _subLabel]);

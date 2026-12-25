@@ -48,12 +48,15 @@ PublisherUrl: https://github.com/$repo
 PackageName: NOREA Suite
 License: MIT
 LicenseUrl: https://github.com/$repo/blob/main/LICENSE
-ShortDescription: Editor, ricerca file e client SFTP per Windows
-Description: Suite portatile NOREA. Il pacchetto winget scompatta lo zip e registra i comandi portatili.
+ShortDescription: Editor, file manager, note Markdown, ricerca file e client SFTP per Windows
+Description: Suite portatile NOREA v$Version. Include NoreaLauncher, NotepadREA, FilesREA (DirectLook, ZIP virtuale, duplicati, Undo SHA-256), TriliumREA, EverythingREA, SettleREA, WinSCPREA e CLI/MCP. Il pacchetto winget scompatta lo zip e registra i comandi portatili.
 Tags:
 - notepad
 - sftp
 - search
+- file-manager
+- notes
+- markdown
 Installers:
 - Architecture: x64
   InstallerType: zip

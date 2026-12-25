@@ -25,7 +25,7 @@ internal sealed class MainForm : Form
         "v" + (typeof(MainForm).Assembly
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
-            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0");
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.1.0");
 
     private readonly NoreaFluentButton _btnNewTab = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "plus", Text = "Scheda", AccessibleName = "Nuova scheda (Ctrl+T)" };
     private readonly NoreaFluentButton _btnCloseTab = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "close", Text = "Chiudi", AccessibleName = "Chiudi scheda corrente (Ctrl+W)" };

@@ -83,7 +83,7 @@ public sealed partial class MainForm : Form
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
             .FirstOrDefault()?.InformationalVersion?.Split('+')[0]
             ?? typeof(MainForm).Assembly.GetName().Version?.ToString(3)
-            ?? "3.0.0");
+            ?? "3.1.0");
 
     // Internal accessors for automated UI/accessibility tests
     internal bool? HighContrastOverride { get; set; }

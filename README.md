@@ -3,7 +3,7 @@
 [![Build & Release](https://github.com/chrisquire80/REA/actions/workflows/release.yml/badge.svg)](https://github.com/chrisquire80/REA/actions/workflows/release.yml)
 ![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows&logoColor=white)
-![Tests](https://img.shields.io/badge/xUnit-174%20Passed-brightgreen?logo=xunit)
+![Tests](https://img.shields.io/badge/xUnit-194%20Passed-brightgreen?logo=xunit)
 [![Release](https://img.shields.io/github/v/release/chrisquire80/REA?color=blue&label=Latest%20Release)](https://github.com/chrisquire80/REA/releases)
 ![License](https://img.shields.io/badge/License-MIT-orange)
 
@@ -21,7 +21,7 @@
 
 ## 📦 Progetti della Suite
 
-### 1. [NotepadREA](NotepadREA/NotepadREA.csproj) (v3.0.0)
+### 1. [NotepadREA](NotepadREA/NotepadREA.csproj) (v3.1.0)
 Editor di testo e codice sorgente completo, ricostruito da zero a partire dall'analisi statica e dinamica di Notepad++ 8.9.8.1 (PE32+ AMD64).
 * **Terminale PowerShell/CMD Incorporato (`F12` / `Ctrl+~`)**: Console interattiva integrata in un cassetto a scomparsa, aperta automaticamente nella cartella del documento corrente per compilare o eseguire script.
 * **Confronto File Side-by-Side (`Ctrl+Alt+D`)**: Interfaccia a doppio editor Scintilla con scorrimento verticale sincronizzato, evidenziazione a riga intera (aggiunte, rimosse, modificate) e navigazione con `F7` e `Shift+F7`.
@@ -33,7 +33,7 @@ Editor di testo e codice sorgente completo, ricostruito da zero a partire dall'a
 * **Find & Replace in Files**: Finestra multi-thread parallelizzata (`Ctrl+Shift+F`) con supporto a sottocartelle, regex e navigazione rapida.
 * **Librerie Native Incorporate (Self-Healing)**: `Scintilla.dll` e `Lexilla.dll` sono incorporate direttamente nell'eseguibile ed auto-estratte al primo avvio se mancanti su disco, rendendo l'eseguibile autonomo al 100%.
 
-### 2. [NoreaLauncher](NoreaLauncher/NoreaLauncher.csproj) (v3.0.0)
+### 2. [NoreaLauncher](NoreaLauncher/NoreaLauncher.csproj) (v3.1.0)
 Launcher della suite in stile **Master-Detail**, con palette NOREA chiaro/scuro e componenti condivisi.
 * **Layout Master-Detail**: Ricerca rapida, elenco applicazioni, stato e azioni principali coerenti con il sistema di design NOREA.
 * **Sistema di design riutilizzabile**: Token colore, tipografia, spaziatura e controlli per i prossimi programmi NOREA in [docs/NOREA_DESIGN_SYSTEM.md](docs/NOREA_DESIGN_SYSTEM.md).
@@ -41,36 +41,37 @@ Launcher della suite in stile **Master-Detail**, con palette NOREA chiaro/scuro 
 * **Integrazione CLI nel PATH di Windows (1-Click)**: Configura con un clic `%LocalAppData%\Programs\NotepadREA` e `NOREA` nel `PATH` utente con broadcast `WM_SETTINGCHANGE`, permettendo di avviare `notepadrea` o `norea` da qualsiasi terminale.
 * **Client Aggiornamenti Cloud (GitHub Releases)**: Verifica automatica all'avvio o manuale delle release pubblicate su GitHub, con download streaming e aggiornamento a caldo. Il flyout di notifica legge le note da [CHANGELOG.md](CHANGELOG.md), generato dai commit fra i tag: non mostra più il testo di esempio v2.1.0 → v2.2.0.
 * **Cronologia File Recenti**: Accesso rapido ai file aperti di recente dall'editor direttamente dal menu contestuale del launcher.
+* **NOREA Dock flottante (opzionale, disattivato di default)**: barra compatta di accesso rapido (`ShowFloatingDock=false`) attivabile dalle Impostazioni o dalla Command Palette, senza modificare la taskbar di Windows.
 * **Integrità & Rollback**: Calcolo e verifica SHA-256 dei binari con manifesto `manifest.json`. Installazione e disinstallazione transazionali, rollback locale completo (exe, DLL, `runtimes` e versione manifest) e conservazione dei backup di emergenza con notifica visibile al riavvio in caso di errore di aggiornamento cloud differito.
 
-### 3. [WinSCPREA](WinSCPREA/WinSCPREA.csproj) (v3.0.0)
+### 3. [WinSCPREA](WinSCPREA/WinSCPREA.csproj) (v3.1.0)
 Client SFTP e file manager Windows a due pannelli, ricostruito da zero in C# 14 / WinForms modernizzato (`NoreaDesign 3.0`) / .NET 10 sulla base dell'analisi statica di WinSCP 6.7.1.
 * Connessioni SFTP con password o chiave privata SSH e verifica dell'impronta host SHA-256.
 * Salvataggio dei siti senza password; trasferimenti ricorsivi con coda annullabile, staging `.part` univoco e rinomina remota **no-overwrite** (`SSH_FXP_RENAME`, `isPosix: false`) sicura anche in caso di collisione concorrente.
 * Harness Python Click basato su [CLI-Anything](WinSCPREA/agent-harness/cli_anything/winscprea/README.md): `winscprea --json site list`, REPL interattiva e comandi per elenco, trasferimento e gestione remota. La logica SFTP resta condivisa con l'app tramite `NoreaCli` e SSH.NET.
 * Perimetro iniziale limitato a SFTP. Analisi e limiti: [ANALISI_WINSCP_REA.md](ANALISI_WINSCP_REA.md).
 
-### 4. [EverythingREA](EverythingREA/EverythingREA.csproj) (v3.0.0)
+### 4. [EverythingREA](EverythingREA/EverythingREA.csproj) (v3.1.0)
 Motore di ricerca locale istantanea, ricostruito da zero in C# 14 / WinForms modernizzato (`NoreaDesign 3.0`) / .NET 10 sulla base dell'analisi statica di Everything 1.4.1.1032. Il motore è in [EverythingREA.Core](EverythingREA.Core/EverythingREA.Core.csproj); l'interfaccia usa lista virtualizzata e palette condivisa descritta in [docs/NOREA_DESIGN_SYSTEM.md](docs/NOREA_DESIGN_SYSTEM.md).
 * Indicizzazione parallela delle cartelle configurate, cache locale, annullamento cooperativo delle ricerche e protezione contro risultati obsoleti.
 * Sintassi: spazio = AND, `|` = OR, `!` = NOT, wildcard (`*`, `?`), `regex:`, `ext:`, `file:`, `folder:`, `size:>` e `size:<`.
 * Apertura del file selezionato in NotepadREA. Analisi e limiti: [ANALISI_EVERYTHING_REA.md](ANALISI_EVERYTHING_REA.md).
 * Dalla riga di comando, `norea search` usa lo stesso motore su una cartella (per default la directory corrente) senza avviare la GUI né scriverne la cache.
 
-### 5. [TriliumREA](TriliumREA/TriliumREA.csproj) (v3.0.0)
+### 5. [TriliumREA](TriliumREA/TriliumREA.csproj) (v3.1.0)
 Knowledge base gerarchica e note collegate in C# 14 / WinForms modernizzato (`NoreaDesign 3.0`) / .NET 10, basata sull'analisi statica di Trilium Notes 0.108.0 senza Electron/Chromium.
 * Albero note gerarchico, diario giornaliero (`Ctrl+D`), `#tag` ereditabili, wiki-link/backlink, cronologia revisioni e cifratura AES-256-GCM.
 * CLI integrata: `norea notes list|search|add|daily`. Analisi e limiti: [ANALISI_TRILIUM_REA.md](ANALISI_TRILIUM_REA.md).
 
-### 6. [FilesREA](FilesREA/FilesREA.csproj) (v3.0.0)
-File manager moderno multi-tab con doppio pannello affiancato (`F3`), tag colorati persistenti, Command Palette (`Ctrl+Shift+P`), anteprima rapida, stato Git e ZIP sicuro in C# 14 / WinForms modernizzato (`NoreaDesign 3.0`) / .NET 10.
-* CLI integrata: `norea files ls|tag|tagged|zip|unzip`. Analisi e limiti: [ANALISI_FILES_REA.md](ANALISI_FILES_REA.md).
+### 6. [FilesREA](FilesREA/FilesREA.csproj) (v3.1.0)
+File manager moderno multi-tab con doppio pannello affiancato (`F3`), `VirtualMode` asincrono (100.000 file) con stato esplicito, filtro asincrono con debounce, anteprima **DirectLook (`Spazio`)** senza lock su disco, navigazione ZIP virtuale sicura (blocco traversal/symlink/junction/limiti), rinomina massiva (`Ctrl+Shift+R`), ricerca duplicati 3-stage (`Ctrl+Shift+D`), **Undo (`Ctrl+Z`)** con verifica SHA-256, tag colorati persistenti, Command Palette (`Ctrl+Shift+P`) e stato Git in C# 14 / WinForms modernizzato (`NoreaDesign 3.0`) / .NET 10.
+* CLI integrata: `norea files ls|tag|tagged|zip|zip-ls|unzip|duplicates`. Analisi e limiti: [ANALISI_FILES_REA.md](ANALISI_FILES_REA.md).
 
-### 7. [SettleREA](SettleREA/SettleREA.csproj) (v3.0.0)
+### 7. [SettleREA](SettleREA/SettleREA.csproj) (v3.1.0)
 Alternativa local-first a Notion su file `.md` puri con frontmatter YAML, generazione automatica di Tabelle e Bacheche Kanban, Checkpoint Git con rollback e strumenti MCP sicuri senza cancellazione AI (`norea_settle_*`).
 * CLI integrata: `norea settle list|upsert|board|checkpoint|history`. Analisi e limiti: [ANALISI_SETTLE_REA.md](ANALISI_SETTLE_REA.md).
 
-### 8. [NoreaCli & MCP Server](NoreaCli/NoreaCli.csproj) (v3.0.0)
+### 8. [NoreaCli & MCP Server](NoreaCli/NoreaCli.csproj) (v3.1.0)
 Interfaccia a riga di comando universale e **Server MCP (Model Context Protocol)** conforme alle specifiche 2024-11-05 per collegare la suite ad agenti AI come **Claude Code** e **Google Antigravity**:
 * **Comandi CLI nativi**:
   ```powershell
@@ -92,7 +93,7 @@ Interfaccia a riga di comando universale e **Server MCP (Model Context Protocol)
   * `norea_list_apps` & `norea_launch_app`: ispezione e controllo dei processi della suite.
 
 ### 9. [NOREA.Tests](NOREA.Tests/NOREA.Tests.csproj) e [NOREA.Benchmarks](NOREA.Benchmarks/NOREA.Benchmarks.csproj)
-Suite di test automatizzati con **xUnit** (174 test):
+Suite di test automatizzati con **xUnit** (194 test):
 * Test di codifica e decodifica `TextCodec` (UTF-8, UTF-16, BOM, euristica binaria, EOL misti e payload da 16 MiB).
 * Test per `TextTransformTools` (JSON, XML, Base64, URL, ordinamento, rimozione duplicati).
 * Test per algoritmi di diff `DiffEngine` e parser unificato `GitGutter`.
@@ -121,13 +122,13 @@ Il codice sorgente di **NotepadREA**, **WinSCPREA**, **EverythingREA** e **Norea
 
 Requisiti: **.NET 10 SDK** (Windows 10 / 11 x64).
 
-La versione della suite è **3.0.0**, definita in [Directory.Build.props](Directory.Build.props) (`NoreaSuiteVersion`). Tutte le 8 applicazioni eseguibili (`NotepadREA`, `NoreaLauncher`, `WinSCPREA`, `EverythingREA`, `TriliumREA`, `FilesREA`, `SettleREA`, `NoreaCli`) e le librerie Core la ereditano in modo uniforme. Il catalogo del launcher (`norea_catalog.json`) usa gli stessi numeri e viene incluso anche nel pacchetto portatile. Il manifest winget non è versionato a mano: `crea_installer.ps1` legge `NoreaSuiteVersion` al momento della release (gestendo anche suffissi pre-release SemVer come `-rc.1`).
+La versione della suite è **3.1.0**, definita in [Directory.Build.props](Directory.Build.props) (`NoreaSuiteVersion`). Tutte le 8 applicazioni eseguibili (`NotepadREA`, `NoreaLauncher`, `WinSCPREA`, `EverythingREA`, `TriliumREA`, `FilesREA`, `SettleREA`, `NoreaCli`) e le librerie Core la ereditano in modo uniforme. Il catalogo del launcher (`norea_catalog.json`) usa gli stessi numeri e viene incluso anche nel pacchetto portatile. Il manifest winget non è versionato a mano: `crea_installer.ps1` legge `NoreaSuiteVersion` al momento della release (gestendo anche suffissi pre-release SemVer come `-rc.1`).
 
 ```powershell
 # Ripristino e compilazione soluzione
 dotnet build NOREA.slnx -c Release
 
-# Esecuzione test unitari (174 test)
+# Esecuzione test unitari (194 test)
 dotnet test NOREA.Tests\NOREA.Tests.csproj
 
 # Generazione automatica pacchetto portatile
@@ -147,7 +148,7 @@ dotnet publish NoreaCli\NoreaCli.csproj -c Release -r win-x64 --self-contained f
 .\installa_associazioni.ps1
 ```
 
-La CI (`windows-latest`) compila la soluzione con zero warning attesi, esegue i 174 test xUnit raccogliendo la copertura Coverlet (artefatto `coverage`), esegue `pytest` in `WinSCPREA/agent-harness` e, sulle pull request e su `main`, lancia `crea_pacchetto_portatile.ps1` controllando che lo zip contenga tutti gli 8 eseguibili della suite, `norea_catalog.json` e `CHANGELOG.md`.
+La CI (`windows-latest`) compila la soluzione con zero warning attesi, esegue i 194 test xUnit raccogliendo la copertura Coverlet (artefatto `coverage`), esegue `pytest` in `WinSCPREA/agent-harness` e, sulle pull request e su `main`, lancia `crea_pacchetto_portatile.ps1` controllando che lo zip contenga tutti gli 8 eseguibili della suite, `norea_catalog.json` e `CHANGELOG.md`.
 
 Le action usate in CI e nel workflow di release sono quelle che girano su Node.js 24 (`actions/checkout@v5`, `actions/setup-dotnet@v5`, `actions/setup-python@v6`, `actions/upload-artifact@v6`, `actions/attest-build-provenance@v3`, `softprops/action-gh-release@v3`), così GitHub non deve forzare i runtime Node 20. NotepadREA referenzia Scintilla5.NET ma non importa le DLL native `win-x86` e `win-arm64`: in pubblicazione single-file per `win-x64` restano solo `runtimes\win-x64\native\Scintilla.dll` e `Lexilla.dll`, le stesse incorporate nell'eseguibile e riestratte all'avvio se mancano.
 
@@ -199,4 +200,4 @@ Dopo il merge di questa correzione su `main`:
 4. Ripeti per `v2.4.1` se anche quella release è senza zip, sempre con `mark_as_latest` disattivato.
 5. Ripeti con `tag` = `v2.5.0` e `mark_as_latest` disattivato se esiste già `v2.6.0`: la release predefinita è la più recente.
 
-Per pubblicare la suite 3.0.0, crea il tag `v3.0.0` sul commit che porta `NoreaSuiteVersion` a `3.0.0` e fai push del tag. Il push di un tag `v*` avvia lo stesso workflow, che ricostruisce le note dai commit fra `v2.6.4` e `v3.0.0`. Se esiste `docs/release-notes/v3.0.0.md`, quella sezione usa quel testo al posto dei soggetti dei commit. Non serve ricreare i tag già pubblicati se l'obiettivo è solo allegare gli asset mancanti.
+Per pubblicare la suite 3.1.0, crea il tag `v3.1.0` sul commit che porta `NoreaSuiteVersion` a `3.1.0` e fai push del tag. Il push di un tag `v*` avvia lo stesso workflow, che ricostruisce le note dai commit fra `v3.0.0` e `v3.1.0`. Se esiste `docs/release-notes/v3.1.0.md`, quella sezione usa quel testo al posto dei soggetti dei commit. Non serve ricreare i tag già pubblicati se l'obiettivo è solo allegare gli asset mancanti.

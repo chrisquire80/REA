@@ -61,7 +61,7 @@ public sealed class MainForm : Form
         Text = "v" + (typeof(MainForm).Assembly
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
-            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0"),
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.1.0"),
         BackColor = Color.Transparent,
         TextAlign = ContentAlignment.MiddleCenter
     };
