@@ -1,10 +1,11 @@
-using System.Drawing.Drawing2D;
 using System.Diagnostics;
+using System.Drawing.Drawing2D;
+using NoreaDesign;
 
 namespace NoreaLauncher;
 
 /// <summary>
-/// Flyout moderno di notifica aggiornamento in stile ArtCraft / Modern Dark.
+/// Flyout moderno di notifica aggiornamento in stile Fluent Dark.
 /// Mostra logo app, badge UPDATE, confronto versioni (vOld to vNew),
 /// spinner animato con stato download/installazione, link 'What's new' e pulsante 'DISMISS'.
 /// </summary>
@@ -22,10 +23,10 @@ public sealed class UpdateNotificationFlyout : Form
     readonly System.Windows.Forms.Timer _animTimer = new() { Interval = 25 };
     readonly System.Windows.Forms.Timer _autoCloseTimer = new() { Interval = 12000 };
 
-    float _spinnerAngle = 0f;
+    float _spinnerAngle;
     string _statusText = "Downloading and installing update...";
-    bool _isCompleted = false;
-    bool _hasError = false;
+    bool _isCompleted;
+    bool _hasError;
     int _progressPercent = -1;
 
     Rectangle _closeRect;
@@ -67,15 +68,19 @@ public sealed class UpdateNotificationFlyout : Form
         _newVersion = newVersion;
         _changelogText = changelogText;
         _appIcon = appIcon;
-        _accentColor = accentColor ?? Color.FromArgb(197, 22, 45); // Rosso ArtCraft / REA
+        _accentColor = accentColor ?? Color.FromArgb(197, 22, 45);
 
+        float s = DeviceDpi / 96f;
+        Text = $"Aggiornamento {appName}";
+        AccessibleName = $"Notifica aggiornamento {appName} da {_oldVersion} a {_newVersion}";
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
         DoubleBuffered = true;
-        Size = new Size(460, 160);
-        BackColor = Color.FromArgb(28, 28, 30); // Dark Surface
+        KeyPreview = true;
+        Size = new Size((int)(460 * s), (int)(160 * s));
+        BackColor = Color.FromArgb(24, 30, 42);
 
         _animTimer.Tick += (_, _) =>
         {
@@ -96,7 +101,16 @@ public sealed class UpdateNotificationFlyout : Form
             }
         };
 
-        SetRoundedRegion(8);
+        KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                DismissClicked?.Invoke(this, EventArgs.Empty);
+                CloseWithFade();
+            }
+        };
+
+        SetRoundedRegion((int)(10 * s));
     }
 
     void SetRoundedRegion(int radius)
@@ -135,164 +149,118 @@ public sealed class UpdateNotificationFlyout : Form
     {
         var screen = parent != null ? Screen.FromControl(parent) : Screen.PrimaryScreen ?? Screen.AllScreens[0];
         var workArea = screen.WorkingArea;
-        int x = workArea.Right - Width - 24;
-        int y = workArea.Bottom - Height - 24;
-        Location = new Point(x, y);
+        float s = DeviceDpi / 96f;
+        int margin = (int)(24 * s);
+        Location = new Point(workArea.Right - Width - margin, workArea.Bottom - Height - margin);
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        NoreaFluentChrome.ConfigureGraphics(g);
+        float s = DeviceDpi / 96f;
 
-        // Sfondo scuro elegante
-        using (var bgBrush = new SolidBrush(Color.FromArgb(28, 28, 30)))
+        using (var bgBrush = new SolidBrush(Color.FromArgb(24, 30, 42)))
             g.FillRectangle(bgBrush, ClientRectangle);
 
-        // Bordo scuro sottile
-        using (var borderPen = new Pen(Color.FromArgb(50, 50, 54), 1.5f))
-            g.DrawRectangle(borderPen, 0, 0, Width - 1, Height - 1);
+        using (var borderPath = GraphicsHelper.RoundRect(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 10f * s))
+        using (var borderPen = new Pen(NoreaStyles.Dark.BorderStrong, 1.2f))
+            g.DrawPath(borderPen, borderPath);
 
-        // 1. Icona dell'Applicazione con sfondo rosso/accent arrotondato
-        var iconRect = new Rectangle(18, 16, 42, 42);
-        using (var iconPath = GraphicsHelper.RoundRect(iconRect, 8f))
+        int iconSz = (int)(42 * s);
+        var iconRect = new Rectangle((int)(18 * s), (int)(16 * s), iconSz, iconSz);
+        using (var iconPath = GraphicsHelper.RoundRect(iconRect, 8f * s))
         {
             using var iconBg = new SolidBrush(_accentColor);
             g.FillPath(iconBg, iconPath);
 
             if (_appIcon != null)
             {
-                g.DrawIcon(_appIcon, new Rectangle(iconRect.X + 5, iconRect.Y + 5, 32, 32));
+                int pad = (int)(5 * s);
+                g.DrawIcon(_appIcon, new Rectangle(iconRect.X + pad, iconRect.Y + pad, iconSz - pad * 2, iconSz - pad * 2));
             }
             else
             {
-                // Disegna logo stilizzato NOREA
-                GraphicsHelper.DrawNoreaPrismLogo(g, new RectangleF(iconRect.X + 7, iconRect.Y + 7, 28, 28), Color.White, Color.FromArgb(255, 180, 180));
+                int pad = (int)(7 * s);
+                NoreaFluentChrome.DrawNoreaPrismLogo(g, new RectangleF(iconRect.X + pad, iconRect.Y + pad, iconSz - pad * 2, iconSz - pad * 2), Color.White, Color.FromArgb(255, 180, 180));
             }
         }
 
-        // 2. Intestazione: Nome App + by NOREA + Badge UPDATE
-        int textX = 72;
-        int textY = 16;
-        using (var fTitle = new Font("Segoe UI", 11.5f, FontStyle.Bold))
-        using (var fAuthor = new Font("Segoe UI", 9.5f, FontStyle.Regular))
-        using (var fBadge = new Font("Segoe UI", 7.5f, FontStyle.Bold))
+        int textX = iconRect.Right + (int)(14 * s);
+        int textY = (int)(16 * s);
+        using (var fTitle = NoreaStyles.CreateUiFont(11.2f, FontStyle.Bold))
+        using (var fAuthor = NoreaStyles.CreateUiFont(9.2f, FontStyle.Regular))
+        using (var fBadge = NoreaStyles.CreateUiFont(7.2f, FontStyle.Bold))
         {
             var titleSz = TextRenderer.MeasureText(g, _appName, fTitle, Size.Empty, TextFormatFlags.NoPadding);
             TextRenderer.DrawText(g, _appName, fTitle, new Point(textX, textY), Color.White, TextFormatFlags.NoPadding);
 
-            int curX = textX + titleSz.Width + 8;
+            int curX = textX + titleSz.Width + (int)(8 * s);
             var authorSz = TextRenderer.MeasureText(g, _author, fAuthor, Size.Empty, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, _author, fAuthor, new Point(curX, textY + 2), Color.FromArgb(150, 150, 155), TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, _author, fAuthor, new Point(curX, textY + (int)(2 * s)), NoreaStyles.Dark.TextMuted, TextFormatFlags.NoPadding);
 
-            curX += authorSz.Width + 10;
-            // Badge UPDATE rosso vivo compatto
-            var badgeRect = new Rectangle(curX, textY + 2, 54, 18);
-            using (var badgePath = GraphicsHelper.RoundRect(badgeRect, 3f))
-            using (var badgeBrush = new SolidBrush(Color.FromArgb(197, 22, 45)))
-            {
-                g.FillPath(badgeBrush, badgePath);
-            }
-            TextRenderer.DrawText(g, "UPDATE", fBadge, badgeRect, Color.White,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            curX += authorSz.Width + (int)(10 * s);
+            var badgeRect = new Rectangle(curX, textY + (int)(2 * s), (int)(54 * s), (int)(18 * s));
+            NoreaFluentChrome.DrawPill(g, "UPDATE", badgeRect, Color.FromArgb(197, 22, 45), Color.White, fBadge);
         }
 
-        // 3. Versioni: vOld to vNew
-        using (var fVer = new Font("Consolas", 8.8f, FontStyle.Regular))
-        {
-            string verText = $"{_oldVersion} to {_newVersion}";
-            TextRenderer.DrawText(g, verText, fVer, new Point(textX, textY + 24), Color.FromArgb(145, 145, 150), TextFormatFlags.NoPadding);
-        }
+        using (var fVer = NoreaStyles.CreateDataFont(8.6f, FontStyle.Regular))
+            TextRenderer.DrawText(g, $"{_oldVersion} to {_newVersion}", fVer, new Point(textX, textY + (int)(24 * s)), NoreaStyles.Dark.TextSecondary, TextFormatFlags.NoPadding);
 
-        // 4. Pulsante Chiudi ✕ in alto a destra
-        _closeRect = new Rectangle(Width - 36, 14, 22, 22);
-        Color closeCol = _hoverClose ? Color.White : Color.FromArgb(140, 140, 145);
-        using (var fClose = new Font("Segoe UI", 10.5f, FontStyle.Regular))
-        {
-            TextRenderer.DrawText(g, "✕", fClose, _closeRect, closeCol,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-        }
+        int closeSz = (int)(22 * s);
+        _closeRect = new Rectangle(Width - closeSz - (int)(14 * s), (int)(14 * s), closeSz, closeSz);
+        NoreaFluentChrome.DrawGlyphIcon(g, _closeRect, "close", _hoverClose ? Color.White : NoreaStyles.Dark.TextMuted, 1.5f * s);
 
-        // 5. Spinner / Icona di stato e Testo avanzamento
-        int statusY = 74;
+        int statusY = (int)(74 * s);
+        int indSz = (int)(20 * s);
+        var indRect = new RectangleF(18 * s, statusY, indSz, indSz);
         if (_isCompleted)
         {
-            // Spunta verde
-            var checkRect = new Rectangle(18, statusY - 1, 22, 22);
-            using var okBrush = new SolidBrush(Color.FromArgb(46, 204, 113));
-            g.FillEllipse(okBrush, checkRect);
-            using var fCheck = new Font("Segoe UI", 9f, FontStyle.Bold);
-            TextRenderer.DrawText(g, "✓", fCheck, checkRect, Color.White,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            using var okBrush = new SolidBrush(NoreaStyles.Dark.StatusGreen);
+            g.FillEllipse(okBrush, indRect);
+            NoreaFluentChrome.DrawGlyphIcon(g, new RectangleF(indRect.X + 4 * s, indRect.Y + 4 * s, indRect.Width - 8 * s, indRect.Height - 8 * s), "check", Color.White, 1.8f * s);
         }
         else if (_hasError)
         {
-            // Punto esclamativo rosso
-            var errRect = new Rectangle(18, statusY - 1, 22, 22);
             using var errBrush = new SolidBrush(Color.FromArgb(231, 76, 60));
-            g.FillEllipse(errBrush, errRect);
-            using var fErr = new Font("Segoe UI", 9f, FontStyle.Bold);
-            TextRenderer.DrawText(g, "!", fErr, errRect, Color.White,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            g.FillEllipse(errBrush, indRect);
+            NoreaFluentChrome.DrawGlyphIcon(g, new RectangleF(indRect.X + 4 * s, indRect.Y + 4 * s, indRect.Width - 8 * s, indRect.Height - 8 * s), "close", Color.White, 1.8f * s);
         }
         else
         {
-            // Spinner circolare a mezzaluna rotante stile ArtCraft
-            var spinnerRect = new RectangleF(18, statusY, 20, 20);
-            using (var bgPen = new Pen(Color.FromArgb(55, 55, 60), 2.5f))
-                g.DrawArc(bgPen, spinnerRect, 0, 360);
-
-            using (var spinPen = new Pen(Color.White, 2.5f))
-            {
-                spinPen.StartCap = LineCap.Round;
-                spinPen.EndCap = LineCap.Round;
-                g.DrawArc(spinPen, spinnerRect, _spinnerAngle, 110f);
-            }
+            using (var bgPen = new Pen(Color.FromArgb(55, 65, 82), 2.5f * s))
+                g.DrawArc(bgPen, indRect, 0, 360);
+            using var spinPen = new Pen(Color.White, 2.5f * s) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            g.DrawArc(spinPen, indRect, _spinnerAngle, 110f);
         }
 
-        // Testo di stato
-        using (var fStatus = new Font("Segoe UI", 9.2f, FontStyle.Regular))
+        using (var fStatus = NoreaStyles.CreateUiFont(9.1f, FontStyle.Regular))
         {
-            Color statusColor = _hasError ? Color.FromArgb(255, 120, 120) : Color.FromArgb(220, 220, 225);
-            TextRenderer.DrawText(g, _statusText, fStatus, new Point(48, statusY + 1), statusColor, TextFormatFlags.NoPadding);
+            Color statusColor = _hasError ? Color.FromArgb(255, 130, 120) : NoreaStyles.Dark.TextPrimary;
+            var statusRect = new Rectangle((int)(48 * s), statusY - (int)(1 * s), Width - (int)(66 * s), (int)(24 * s));
+            TextRenderer.DrawText(g, _statusText, fStatus, statusRect, statusColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
-        // 6. Footer: What's new link a sinistra con sottolineatura rossa
-        using (var fWhatsNew = new Font("Segoe UI", 9.5f, FontStyle.Underline | FontStyle.Bold))
+        using (var fWn = NoreaStyles.CreateUiFont(9.3f, FontStyle.Bold))
         {
-            var wnSz = TextRenderer.MeasureText(g, "What's new", fWhatsNew, Size.Empty, TextFormatFlags.NoPadding);
-            _whatsNewRect = new Rectangle(18, Height - 36, wnSz.Width, wnSz.Height);
-
-            Color wnCol = _hoverWhatsNew ? Color.FromArgb(255, 120, 120) : Color.White;
-            using (var fWnClean = new Font("Segoe UI", 9.5f, FontStyle.Bold))
-            {
-                TextRenderer.DrawText(g, "What's new", fWnClean, _whatsNewRect.Location, wnCol, TextFormatFlags.NoPadding);
-            }
-
-            // Linea rossa accentuata sotto al link
-            using (var linePen = new Pen(Color.FromArgb(197, 22, 45), 2f))
-            {
-                int lineY = _whatsNewRect.Bottom + 1;
-                g.DrawLine(linePen, _whatsNewRect.Left, lineY, _whatsNewRect.Right, lineY);
-            }
+            var wnSz = TextRenderer.MeasureText(g, "What's new", fWn, Size.Empty, TextFormatFlags.NoPadding);
+            _whatsNewRect = new Rectangle((int)(18 * s), Height - (int)(36 * s), wnSz.Width, wnSz.Height);
+            TextRenderer.DrawText(g, "What's new", fWn, _whatsNewRect.Location, _hoverWhatsNew ? Color.FromArgb(255, 130, 120) : Color.White, TextFormatFlags.NoPadding);
+            using var linePen = new Pen(Color.FromArgb(197, 22, 45), 2f);
+            g.DrawLine(linePen, _whatsNewRect.Left, _whatsNewRect.Bottom + 1, _whatsNewRect.Right, _whatsNewRect.Bottom + 1);
         }
 
-        // 7. Footer: Pulsante DISMISS a destra (outline stile monospace)
-        _dismissRect = new Rectangle(Width - 100, Height - 42, 82, 28);
-        using (var dPath = GraphicsHelper.RoundRect(_dismissRect, 3f))
+        _dismissRect = new Rectangle(Width - (int)(100 * s), Height - (int)(42 * s), (int)(82 * s), (int)(28 * s));
+        using (var dPath = GraphicsHelper.RoundRect(_dismissRect, 5f * s))
         {
-            Color dBg = _hoverDismiss ? Color.FromArgb(42, 42, 46) : Color.FromArgb(32, 32, 35);
-            using (var b = new SolidBrush(dBg)) g.FillPath(b, dPath);
-            using (var p = new Pen(Color.FromArgb(70, 70, 75), 1f)) g.DrawPath(p, dPath);
+            using (var b = new SolidBrush(_hoverDismiss ? NoreaStyles.Dark.SecondaryBtnHoverBg : NoreaStyles.Dark.SecondaryBtnBg))
+                g.FillPath(b, dPath);
+            using (var p = new Pen(NoreaStyles.Dark.BorderStrong, 1f))
+                g.DrawPath(p, dPath);
 
-            using (var fDismiss = new Font("Consolas", 8.8f, FontStyle.Bold))
-            {
-                Color dCol = _hoverDismiss ? Color.White : Color.FromArgb(200, 200, 205);
-                string btnLabel = _isCompleted ? "DISMISS" : "DISMISS";
-                TextRenderer.DrawText(g, btnLabel, fDismiss, _dismissRect, dCol,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            }
+            using var fDismiss = NoreaStyles.CreateDataFont(8.4f, FontStyle.Bold);
+            TextRenderer.DrawText(g, "DISMISS", fDismiss, _dismissRect, _hoverDismiss ? Color.White : NoreaStyles.Dark.TextPrimary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
     }
 
@@ -302,7 +270,6 @@ public sealed class UpdateNotificationFlyout : Form
         bool c = _closeRect.Contains(e.Location);
         bool wn = _whatsNewRect.Contains(e.Location);
         bool d = _dismissRect.Contains(e.Location);
-
         if (c != _hoverClose || wn != _hoverWhatsNew || d != _hoverDismiss)
         {
             _hoverClose = c;
@@ -344,10 +311,7 @@ public sealed class UpdateNotificationFlyout : Form
     {
         if (!string.IsNullOrWhiteSpace(_changelogUrl))
         {
-            try
-            {
-                Process.Start(new ProcessStartInfo(_changelogUrl) { UseShellExecute = true });
-            }
+            try { Process.Start(new ProcessStartInfo(_changelogUrl) { UseShellExecute = true }); }
             catch { }
         }
         else if (!string.IsNullOrWhiteSpace(_changelogText))
@@ -356,10 +320,7 @@ public sealed class UpdateNotificationFlyout : Form
         }
         else
         {
-            try
-            {
-                Process.Start(new ProcessStartInfo("https://github.com/chrisquire80/REA/releases") { UseShellExecute = true });
-            }
+            try { Process.Start(new ProcessStartInfo("https://github.com/chrisquire80/REA/releases") { UseShellExecute = true }); }
             catch { }
         }
     }

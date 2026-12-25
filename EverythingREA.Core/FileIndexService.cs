@@ -127,25 +127,56 @@ public sealed class FileIndexService : IDisposable
         string? query,
         SearchOptions? options = null,
         SortField sortBy = SortField.Name,
-        bool descending = false)
+        bool descending = false) =>
+        Search(query, options, sortBy, descending, CancellationToken.None);
+
+    public IReadOnlyList<FileIndexEntry> Search(
+        string? query,
+        SearchOptions? options,
+        SortField sortBy,
+        bool descending,
+        CancellationToken ct)
     {
         options ??= new SearchOptions();
+        ct.ThrowIfCancellationRequested();
+
         // Copia sotto il lock: i watcher aggiornano la stessa lista mentre la ricerca
         // la enumera. Una lettura concorrente può consegnare un elemento null al
         // predicato e far esplodere CompileQuery con NullReferenceException.
         FileIndexEntry[] snapshot;
         lock (_gate) snapshot = _entries.Where(static entry => entry is not null).ToArray();
 
-        IEnumerable<FileIndexEntry> filtered = snapshot;
+        ct.ThrowIfCancellationRequested();
 
-        if (options.Category != QuickCategory.All)
-            filtered = filtered.Where(e => MatchesCategory(e, options.Category));
+        Func<FileIndexEntry, bool>? matcher = !string.IsNullOrWhiteSpace(query)
+            ? CompileQuery(query.Trim(), options)
+            : null;
+        bool filterCategory = options.Category != QuickCategory.All;
 
-        if (!string.IsNullOrWhiteSpace(query))
+        List<FileIndexEntry> filtered;
+        if (!filterCategory && matcher is null)
         {
-            var matcher = CompileQuery(query.Trim(), options);
-            filtered = filtered.Where(matcher);
+            filtered = new List<FileIndexEntry>(snapshot.Length);
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                if ((i & 0x3FF) == 0) ct.ThrowIfCancellationRequested();
+                filtered.Add(snapshot[i]);
+            }
         }
+        else
+        {
+            filtered = [];
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                if ((i & 0x3FF) == 0) ct.ThrowIfCancellationRequested();
+                var entry = snapshot[i];
+                if (filterCategory && !MatchesCategory(entry, options.Category)) continue;
+                if (matcher is not null && !matcher(entry)) continue;
+                filtered.Add(entry);
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
 
         IOrderedEnumerable<FileIndexEntry> sorted = (sortBy, descending) switch
         {
@@ -162,7 +193,17 @@ public sealed class FileIndexService : IDisposable
             _ => filtered.OrderBy(e => e.Name ?? "", StringComparer.OrdinalIgnoreCase)
         };
 
-        return sorted.Take(Math.Max(1, options.MaxResults)).ToList();
+        int max = Math.Max(1, options.MaxResults);
+        var results = new List<FileIndexEntry>(Math.Min(filtered.Count, max));
+        int count = 0;
+        foreach (var entry in sorted)
+        {
+            if ((count & 0x3FF) == 0) ct.ThrowIfCancellationRequested();
+            results.Add(entry);
+            count++;
+            if (count >= max) break;
+        }
+        return results;
     }
 
     private static void ScanDirectoryTree(

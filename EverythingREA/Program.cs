@@ -17,8 +17,28 @@ internal static class Program
                     ReportUnhandledException(exception);
             };
 
-            string initialQuery = string.Join(" ", args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)));
+            string? exportDir = null;
+            var queryParts = new List<string>();
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i].Equals("--export-preview", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    exportDir = args[++i];
+                else if (!args[i].StartsWith("--", StringComparison.Ordinal))
+                    queryParts.Add(args[i]);
+            }
+
+            string initialQuery = string.Join(" ", queryParts);
             ApplicationConfiguration.Initialize();
+
+            if (!string.IsNullOrWhiteSpace(exportDir))
+            {
+                using var previewForm = new MainForm(initialQuery, settingsOverride: null, autoIndexOnShow: false);
+                previewForm.Show();
+                Application.DoEvents();
+                previewForm.RunExportPreview(exportDir);
+                return;
+            }
+
             Application.Run(new MainForm(initialQuery));
         }
         catch (Exception exception)

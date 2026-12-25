@@ -69,9 +69,11 @@ public sealed partial class MainForm
         Document? lastOpened = null;
         foreach (var f in filesToOpen)
         {
+            if (_closing || IsDisposed || Disposing) break;
             var d = await OpenFileAsync(f);
             if (d != null) lastOpened = d;
         }
+        if (_closing || IsDisposed || Disposing) return;
 
         if (lastOpened != null && gotoLine > 0)
         {
@@ -126,11 +128,16 @@ public sealed partial class MainForm
 
     async Task OpenSelectedFilesAsync(IEnumerable<string> paths)
     {
-        foreach (var path in paths) await OpenFileAsync(path);
+        foreach (var path in paths)
+        {
+            if (_closing || IsDisposed || Disposing) break;
+            await OpenFileAsync(path);
+        }
     }
 
     public async Task<Document?> OpenFileAsync(string path)
     {
+        if (_closing || IsDisposed || Disposing) return null;
         Document? doc = null;
         bool createdDocument = false;
         bool ownsOpeningPath = false;
@@ -147,12 +154,12 @@ public sealed partial class MainForm
             path = normalizedPath;
             if (!File.Exists(path))
             {
-                if (MessageBox.Show(this, $"\"{path}\" non esiste. Crearlo?", "NotepadREA", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return null;
+                if (SuppressMessageBoxes || MessageBox.Show(this, $"\"{path}\" non esiste. Crearlo?", "NotepadREA", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return null;
                 File.WriteAllBytes(path, []);
             }
             var info = new FileInfo(path);
             if (info.Length > 200L * 1024 * 1024 &&
-                MessageBox.Show(this, $"Il file è grande ({info.Length / 1024 / 1024} MB). Aprirlo comunque?", "NotepadREA", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                (SuppressMessageBoxes || MessageBox.Show(this, $"Il file è grande ({info.Length / 1024 / 1024} MB). Aprirlo comunque?", "NotepadREA", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes))
                 return null;
 
             // Riusa la scheda "nuovo 1" vuota, come fa Notepad++
@@ -164,11 +171,29 @@ public sealed partial class MainForm
             openedDocument.Editor.ReadOnly = true;
             lockedForLoading = true;
             await openedDocument.LoadAsync(path, CurrentTheme, _settings.FontName, _settings.FontSize);
-            if (openedDocument.IsDisposed) return null;
+            if (_closing || openedDocument.IsDisposed || openedDocument.Disposing || IsDisposed || Disposing) return null;
+            if (InvokeRequired)
+            {
+                if (!IsHandleCreated) return null;
+                try
+                {
+                    Invoke(() =>
+                    {
+                        if (_closing || openedDocument.IsDisposed || openedDocument.Disposing || IsDisposed || Disposing) return;
+                        ApplyViewSettings(openedDocument);
+                        _strip.Select(openedDocument);
+                        _settings.AddRecent(path);
+                        OnActiveDocChanged();
+                    });
+                }
+                catch (ObjectDisposedException) { return null; }
+                catch (InvalidOperationException) { return null; }
+                return openedDocument;
+            }
             lockedForLoading = false;
             ApplyViewSettings(openedDocument);
             _strip.Select(openedDocument);
-            if (openedDocument.WasDetectedAsBinary)
+            if (openedDocument.WasDetectedAsBinary && !SuppressMessageBoxes)
             {
                 MessageBox.Show(this, $"\"{Path.GetFileName(path)}\" contiene caratteri null o sequenze binarie.\nÈ stato aperto in modalità Sola Lettura per proteggere l'integrità del file.",
                     "File binario", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -179,11 +204,44 @@ public sealed partial class MainForm
         }
         catch (Exception ex)
         {
-            if (doc?.IsDisposed == true) return null;
+            if (ex is OperationCanceledException || _closing || IsDisposed || Disposing || doc?.IsDisposed == true)
+            {
+                if (createdDocument && doc != null && !doc.IsDisposed && !IsDisposed && !Disposing)
+                {
+                    void CleanupDoc()
+                    {
+                        if (!doc.IsDisposed && !IsDisposed && !Disposing)
+                        {
+                            _strip.Remove(doc);
+                            _host.Controls.Remove(doc);
+                            doc.Dispose();
+                        }
+                    }
+                    if (InvokeRequired)
+                    {
+                        try { if (IsHandleCreated) Invoke(CleanupDoc); } catch { }
+                    }
+                    else
+                    {
+                        CleanupDoc();
+                    }
+                }
+                return null;
+            }
             Log.Error($"Impossibile aprire {path}", ex);
-            MessageBox.Show(this, $"Impossibile aprire \"{path}\":\n{ex.Message}", "Errore", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            if (lockedForLoading && doc != null) doc.Editor.ReadOnly = previousReadOnly;
-            if (createdDocument && doc != null)
+            if (!SuppressMessageBoxes && !_closing && !IsDisposed && !Disposing)
+            {
+                if (InvokeRequired)
+                {
+                    try { if (IsHandleCreated) Invoke(() => MessageBox.Show(this, $"Impossibile aprire \"{path}\":\n{ex.Message}", "Errore", MessageBoxButtons.OK, MessageBoxIcon.Error)); } catch { }
+                }
+                else
+                {
+                    MessageBox.Show(this, $"Impossibile aprire \"{path}\":\n{ex.Message}", "Errore", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+            if (lockedForLoading && doc != null && !doc.IsDisposed) doc.Editor.ReadOnly = previousReadOnly;
+            if (createdDocument && doc != null && !doc.IsDisposed && !IsDisposed && !Disposing)
             {
                 _strip.Remove(doc);
                 _host.Controls.Remove(doc);
@@ -484,7 +542,7 @@ public sealed partial class MainForm
     }
 
     /// <summary>Scrive i backup dei buffer modificati e la sessione corrente in modo asincrono.</summary>
-    void SnapshotNow()
+    void SnapshotNow(bool synchronous = false)
     {
         if (!SnapshotActive) return;
         var toWrite = new List<(string path, string text)>();
@@ -510,24 +568,27 @@ public sealed partial class MainForm
             Log.Warn("Errore preparazione snapshot", ex);
         }
 
+        void FlushBackups()
+        {
+            foreach (var (path, text) in toWrite)
+            {
+                try
+                {
+                    string tmp = path + ".tmp";
+                    File.WriteAllText(tmp, text, new System.Text.UTF8Encoding(false));
+                    File.Move(tmp, path, overwrite: true);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"Errore scrittura backup {path}", ex);
+                }
+            }
+        }
+
         if (toWrite.Count > 0)
         {
-            Task.Run(() =>
-            {
-                foreach (var (path, text) in toWrite)
-                {
-                    try
-                    {
-                        string tmp = path + ".tmp";
-                        File.WriteAllText(tmp, text, new System.Text.UTF8Encoding(false));
-                        File.Move(tmp, path, overwrite: true);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warn($"Errore scrittura backup {path}", ex);
-                    }
-                }
-            });
+            if (synchronous) FlushBackups();
+            else Task.Run(FlushBackups);
         }
         StoreSession(includeBackups: true);
     }
@@ -553,10 +614,16 @@ public sealed partial class MainForm
     async void RestoreAndOpenArgs()
     {
         ApplyTheme();
+        await RestoreSessionAndOpenStartupAsync();
+    }
+
+    internal async Task RestoreSessionAndOpenStartupAsync()
+    {
         if (_settings.RestoreSession)
         {
             foreach (var entry in _settings.Session)
             {
+                if (_closing || IsDisposed || Disposing) break;
                 try
                 {
                     Document? d = null;

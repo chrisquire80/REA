@@ -5,121 +5,223 @@ namespace SettleREA;
 
 internal sealed class MainForm : Form
 {
-    private SettleWorkspace _workspace;
+    private readonly SettleWorkspace _workspace;
+    private NoreaPalette _basePalette;
     private NoreaPalette _palette;
+    private List<MarkdownNote> _allNotes = [];
     private List<MarkdownNote> _notes = [];
     private MarkdownNote? _currentNote;
     private bool _loadingNote;
     private bool _dirty;
-    private string _activeView = "editor"; // editor | table | board
+    private bool _relayouting;
+    private string _activeView = "editor"; // dashboard | editor | table | board
+    private string _statusFilter = ""; // "" | "Da fare" | "In corso" | "Completato"
+    private string _priorityFilter = ""; // "" | "Alta" | "Media" | "Bassa"
 
-    // Top bar
-    private readonly Panel _topBar = new() { Dock = DockStyle.Top, Height = 54, Padding = new Padding(12, 9, 12, 9) };
-    private readonly Button _btnNewNote = new() { Text = "+ Nuova nota", Width = 120, Height = 34 };
-    private readonly Button _btnViewEditor = new() { Text = "Editor", Width = 80, Height = 34 };
-    private readonly Button _btnViewTable = new() { Text = "Tabella", Width = 84, Height = 34 };
-    private readonly Button _btnViewBoard = new() { Text = "Bacheca Kanban", Width = 132, Height = 34 };
-    private readonly TextBox _searchBox = new() { Width = 240, PlaceholderText = "Cerca o status:In corso..." };
-    private readonly Button _btnGit = new() { Text = "Checkpoint Git", Width = 122, Height = 34 };
-    private readonly Button _btnOpenFolder = new() { Text = "Cartella .md", Width = 104, Height = 34 };
-    private readonly Button _btnTheme = new() { Text = "Tema", Width = 74, Height = 34 };
+    // Header
+    private readonly Panel _headerPanel = new() { Dock = DockStyle.Top };
+    private readonly Panel _appIconBox = new();
+    private readonly Label _brandLabel = new() { Text = "SettleREA", AutoSize = true, UseMnemonic = false };
+    private readonly Panel _versionBadge = new() { AccessibleName = "Versione SettleREA" };
+    private readonly Label _versionTextSource = new()
+    {
+        Text = "v" + (typeof(MainForm).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0"),
+        Visible = false
+    };
+    private readonly Dictionary<string, NoreaFluentButton> _viewTabs = [];
+    private readonly NoreaSearchBox _searchBox = new() { PlaceholderText = "Cerca o status:In corso...", AccessibleName = "Cerca note e proprietà" };
+    private readonly NoreaFluentButton _btnNewNote = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "plus", Text = "Nuova", AccessibleName = "Crea nuova nota Markdown" };
+    private readonly NoreaFluentButton _btnGit = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "refresh", Text = "Git", AccessibleName = "Apri checkpoint Git" };
+    private readonly NoreaFluentButton _btnOpenFolder = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Cartella", AccessibleName = "Apri cartella workspace" };
+    private readonly NoreaFluentButton _btnTheme = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "sun", Text = "Chiaro", AccessibleName = "Cambia tema chiaro o scuro" };
 
-    // Main split
-    private readonly SplitContainer _split = new() { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1, SplitterWidth = 4 };
+    // Body container
+    private readonly Panel _bodyHost = new() { Dock = DockStyle.Fill };
 
-    // Left sidebar (note list)
-    private readonly Panel _sidebar = new() { Dock = DockStyle.Fill, Padding = new Padding(10) };
-    private readonly Label _lblNotesHeader = new() { Text = "Note Markdown (.md)", Dock = DockStyle.Top, Height = 26 };
-    private readonly ListBox _notesList = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle };
-    private readonly Button _btnDeleteNote = new() { Text = "Elimina nota", Dock = DockStyle.Bottom, Height = 34 };
+    // Filter card
+    private readonly NoreaCardPanel _filterCard = new() { CornerRadius = 10 };
+    private readonly Dictionary<string, NoreaFluentButton> _statusPills = [];
+    private readonly Dictionary<string, NoreaFluentButton> _priorityPills = [];
+    private readonly NoreaFluentButton _btnResetFilters = new() { Kind = NoreaButtonKind.Danger, IconGlyph = "close", Text = "Reset", Visible = false, AccessibleName = "Azzera filtri" };
+    private readonly Label _lblFilterDivider = new() { Text = "Priorità:", AutoSize = true, UseMnemonic = false };
 
-    // Right host (3 views)
-    private readonly Panel _viewHost = new() { Dock = DockStyle.Fill };
+    // Left sidebar card
+    private readonly NoreaCardPanel _sidebarCard = new() { CornerRadius = 10 };
+    private readonly Label _lblNotesHeader = new() { Text = "Note Markdown (.md)", AutoSize = true, UseMnemonic = false };
+    private readonly Panel _notesCountBadge = new();
+    private readonly ListBox _notesList = new() { BorderStyle = BorderStyle.None, DrawMode = DrawMode.OwnerDrawFixed, IntegralHeight = false, AccessibleName = "Elenco note Markdown" };
+    private readonly NoreaFluentButton _btnDeleteNote = new() { Kind = NoreaButtonKind.Danger, IconGlyph = "close", Text = "Elimina nota", AccessibleName = "Elimina nota selezionata" };
 
-    // 1. Editor View
-    private readonly Panel _editorView = new() { Dock = DockStyle.Fill };
-    private readonly Panel _editorHeader = new() { Dock = DockStyle.Top, Height = 54, Padding = new Padding(14, 9, 14, 9) };
-    private readonly TextBox _titleBox = new() { Dock = DockStyle.Fill };
-    private readonly Button _btnNotepad = new() { Text = "NotepadREA", Width = 104, Height = 34 };
-    private readonly Button _btnSave = new() { Text = "Salva (Ctrl+S)", Width = 114, Height = 34 };
+    // Right view host (4 views)
+    private readonly Panel _viewHost = new();
 
-    private readonly Panel _propsPanel = new() { Dock = DockStyle.Top, Height = 128, Padding = new Padding(14, 6, 14, 6) };
+    // 1. Dashboard view
+    private readonly Panel _dashboardView = new() { Visible = false };
+    private readonly NoreaCardPanel _kpiTotalCard = new() { CornerRadius = 10, Cursor = Cursors.Hand };
+    private readonly NoreaCardPanel _kpiTodoCard = new() { CornerRadius = 10, Cursor = Cursors.Hand };
+    private readonly NoreaCardPanel _kpiProgressCard = new() { CornerRadius = 10, Cursor = Cursors.Hand };
+    private readonly NoreaCardPanel _kpiDoneCard = new() { CornerRadius = 10, Cursor = Cursors.Hand };
+    private readonly NoreaCardPanel _recentCard = new() { CornerRadius = 10 };
+    private readonly Label _lblRecentTitle = new() { Text = "Note recenti", AutoSize = true, UseMnemonic = false };
+    private readonly ListBox _recentList = new() { BorderStyle = BorderStyle.None, DrawMode = DrawMode.OwnerDrawFixed, IntegralHeight = false, AccessibleName = "Note modificate di recente" };
+    private readonly NoreaCardPanel _quickCard = new() { CornerRadius = 10 };
+    private readonly Label _lblQuickTitle = new() { Text = "Azioni rapide & Workspace", AutoSize = true, UseMnemonic = false };
+    private readonly Label _lblWorkspaceMeta = new() { AutoSize = false, UseMnemonic = false };
+    private readonly NoreaFluentButton _btnDashNew = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "plus", Text = "Nuova nota Markdown", AccessibleName = "Nuova nota dalla dashboard" };
+    private readonly NoreaFluentButton _btnDashBoard = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "columns", Text = "Apri bacheca Kanban", AccessibleName = "Apri bacheca Kanban" };
+    private readonly NoreaFluentButton _btnDashGit = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "refresh", Text = "Checkpoint Git & Rollback", AccessibleName = "Gestisci checkpoint Git" };
+    private readonly NoreaFluentButton _btnDashFolder = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Apri cartella .md", AccessibleName = "Apri cartella dei file Markdown" };
+    private int _kpiTotal;
+    private int _kpiTodo;
+    private int _kpiProgress;
+    private int _kpiDone;
+
+    // 2. Editor view
+    private readonly Panel _editorView = new();
+    private readonly NoreaCardPanel _editorHeaderCard = new() { CornerRadius = 10 };
+    private readonly TextBox _titleBox = new() { BorderStyle = BorderStyle.None, PlaceholderText = "Titolo della nota...", AccessibleName = "Titolo nota" };
+    private readonly NoreaFluentButton _btnNotepad = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "doc", Text = "NotepadREA", AccessibleName = "Apri nota in NotepadREA" };
+    private readonly NoreaFluentButton _btnSave = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "save", Text = "Salva", AccessibleName = "Salva nota (Ctrl+S)" };
+
+    private readonly NoreaCardPanel _propsCard = new() { CornerRadius = 10 };
+    private readonly Label _lblPropsTitle = new() { Text = "Proprietà YAML frontmatter", AutoSize = true, UseMnemonic = false };
     private readonly DataGridView _propsGrid = new()
     {
-        Dock = DockStyle.Fill,
+        BorderStyle = BorderStyle.None,
         AllowUserToAddRows = false,
         AllowUserToDeleteRows = false,
         AllowUserToResizeRows = false,
+        RowHeadersVisible = false,
         SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-        AutoGenerateColumns = false
+        AutoGenerateColumns = false,
+        AccessibleName = "Proprietà YAML della nota"
     };
-    private readonly Panel _propsAddBar = new() { Dock = DockStyle.Bottom, Height = 34, Padding = new Padding(0, 4, 0, 0) };
-    private readonly TextBox _propKeyBox = new() { Width = 140, PlaceholderText = "Proprietà (es. status)" };
-    private readonly TextBox _propValBox = new() { Width = 180, PlaceholderText = "Valore (es. In corso)" };
-    private readonly Button _btnAddProp = new() { Text = "+ Proprietà", Width = 104, Height = 28 };
-    private readonly Button _btnDelProp = new() { Text = "Rimuovi", Width = 84, Height = 28 };
+    private readonly NoreaCardPanel _propKeyCard = new() { CornerRadius = 6 };
+    private readonly TextBox _propKeyBox = new() { BorderStyle = BorderStyle.None, PlaceholderText = "Chiave (es. status)", AccessibleName = "Nome proprietà" };
+    private readonly NoreaCardPanel _propValCard = new() { CornerRadius = 6 };
+    private readonly TextBox _propValBox = new() { BorderStyle = BorderStyle.None, PlaceholderText = "Valore (es. In corso)", AccessibleName = "Valore proprietà" };
+    private readonly NoreaFluentButton _btnAddProp = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "plus", Text = "Aggiungi", AccessibleName = "Aggiungi proprietà YAML" };
+    private readonly NoreaFluentButton _btnDelProp = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "close", Text = "Rimuovi", AccessibleName = "Rimuovi proprietà selezionata" };
 
+    private readonly NoreaCardPanel _bodyCard = new() { CornerRadius = 10 };
+    private readonly Panel _mdToolbar = new();
+    private readonly List<NoreaFluentButton> _mdButtons = [];
     private readonly TextBox _bodyEditor = new()
     {
-        Dock = DockStyle.Fill,
         Multiline = true,
         AcceptsTab = true,
         AcceptsReturn = true,
         ScrollBars = ScrollBars.Vertical,
         BorderStyle = BorderStyle.None,
-        WordWrap = true
+        WordWrap = true,
+        AccessibleName = "Contenuto Markdown della nota"
     };
 
-    // 2. Auto-Table View
-    private readonly Panel _tableView = new() { Dock = DockStyle.Fill, Visible = false, Padding = new Padding(12) };
-    private readonly Label _lblTableInfo = new() { Dock = DockStyle.Top, Height = 28 };
+    // 3. Table view
+    private readonly Panel _tableView = new() { Visible = false };
+    private readonly NoreaCardPanel _tableCard = new() { CornerRadius = 10 };
+    private readonly Label _lblTableInfo = new() { AutoSize = false, AutoEllipsis = true, UseMnemonic = false };
     private readonly DataGridView _tableGrid = new()
     {
-        Dock = DockStyle.Fill,
+        BorderStyle = BorderStyle.None,
         ReadOnly = true,
         AllowUserToAddRows = false,
         AllowUserToDeleteRows = false,
         AllowUserToResizeRows = false,
+        RowHeadersVisible = false,
         SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-        AutoGenerateColumns = false
+        AutoGenerateColumns = false,
+        AccessibleName = "Tabella proprietà auto-generata"
     };
 
-    // 3. Auto-Kanban Board View
-    private readonly Panel _boardView = new() { Dock = DockStyle.Fill, Visible = false, Padding = new Padding(12) };
-    private readonly Panel _boardTopBar = new() { Dock = DockStyle.Top, Height = 42, Padding = new Padding(0, 4, 0, 6) };
-    private readonly Label _lblGroupBy = new() { Text = "Raggruppa colonne per proprietà:", AutoSize = true, Padding = new Padding(0, 6, 8, 0) };
-    private readonly ComboBox _groupByCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 170 };
+    // 4. Kanban Board view
+    private readonly Panel _boardView = new() { Visible = false };
+    private readonly NoreaCardPanel _boardTopCard = new() { CornerRadius = 10 };
+    private readonly Label _lblGroupBy = new() { Text = "Raggruppa colonne per:", AutoSize = true, UseMnemonic = false };
+    private readonly ComboBox _groupByCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Proprietà raggruppamento Kanban" };
+    private readonly Label _lblBoardHint = new() { Text = "Clic su una scheda per aprire l'editor · Sposta → cambia colonna nel file .md", AutoSize = true, UseMnemonic = false };
     private readonly FlowLayoutPanel _boardColumns = new()
     {
-        Dock = DockStyle.Fill,
         AutoScroll = true,
         WrapContents = false,
-        FlowDirection = FlowDirection.LeftToRight
+        FlowDirection = FlowDirection.LeftToRight,
+        AccessibleName = "Colonne bacheca Kanban"
     };
 
-    // Status strip
-    private readonly StatusStrip _statusStrip = new() { SizingGrip = false };
-    private readonly ToolStripStatusLabel _statusMain = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
-    private readonly ToolStripStatusLabel _statusInfo = new();
+    // Status bar
+    private readonly Panel _statusBar = new() { Dock = DockStyle.Bottom };
+    private readonly Label _statusLabel = new() { AutoSize = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
+    private readonly Label _statusRightLabel = new() { AutoSize = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleRight, UseMnemonic = false };
 
     private readonly System.Windows.Forms.Timer _autosaveTimer = new() { Interval = 1500 };
 
+    // Fonts
+    private readonly Font _brandFont = NoreaStyles.CreateUiFont(11.8f, FontStyle.Bold);
+    private readonly Font _badgeFont = NoreaStyles.CreateDataFont(7.6f, FontStyle.Bold);
+    private readonly Font _btnFont = NoreaStyles.CreateUiFont(8.5f, FontStyle.Bold);
+    private readonly Font _pillFont = NoreaStyles.CreateUiFont(8f, FontStyle.Bold);
+    private readonly Font _sectionFont = NoreaStyles.CreateUiFont(9.8f, FontStyle.Bold);
+    private readonly Font _titleFont = NoreaStyles.CreateUiFont(12.5f, FontStyle.Bold);
+    private readonly Font _kpiValueFont = NoreaStyles.CreateUiFont(20f, FontStyle.Bold);
+    private readonly Font _editorFont = NoreaStyles.CreateUiFont(10.2f);
+    private readonly Font _monoFont = NoreaStyles.CreateDataFont(8.6f);
+    private readonly Font _metaFont = NoreaStyles.CreateUiFont(8.2f);
+    private readonly Font _uiFont = NoreaStyles.CreateUiFont(9f);
+
+    // Internal test / diagnostics hooks
+    internal bool? HighContrastOverride { get; set; }
+    internal Func<string, bool>? ConfirmDeleteOverride { get; set; }
+    internal NoreaPalette CurrentPalette => _palette;
+    internal SettleWorkspace Workspace => _workspace;
+    internal string ActiveView => _activeView;
+    internal int VisibleNoteCount => _notes.Count;
+    internal int TotalNoteCount => _allNotes.Count;
+    internal string CurrentNoteTitle => _currentNote?.Title ?? "";
+    internal string CurrentNoteFileName => _currentNote?.FileName ?? "";
+    internal NoreaSearchBox SearchBoxControl => _searchBox;
+    internal TextBox TitleBoxControl => _titleBox;
+    internal TextBox BodyEditorControl => _bodyEditor;
+    internal TextBox PropKeyBoxControl => _propKeyBox;
+    internal TextBox PropValBoxControl => _propValBox;
+    internal NoreaCardPanel FilterCard => _filterCard;
+    internal NoreaCardPanel SidebarCard => _sidebarCard;
+    internal Panel ViewHostPanel => _viewHost;
+    internal NoreaFluentButton NewNoteButton => _btnNewNote;
+    internal NoreaFluentButton GitButton => _btnGit;
+    internal NoreaFluentButton ThemeButton => _btnTheme;
+    internal NoreaFluentButton SaveButton => _btnSave;
+    internal NoreaFluentButton DeleteNoteButton => _btnDeleteNote;
+    internal string StatusText => _statusLabel.Text;
+
     public MainForm(string? workspaceDir = null)
+        : this(workspaceDir, initialPalette: null)
+    {
+    }
+
+    internal MainForm(string? workspaceDir, NoreaPalette? initialPalette)
     {
         _workspace = new SettleWorkspace(workspaceDir);
-        _palette = NoreaStyles.CurrentPalette;
+        _basePalette = initialPalette ?? NoreaStyles.CurrentPalette;
+        _palette = NoreaFluentChrome.ResolvePalette(_basePalette, HighContrastOverride);
 
         Text = "SettleREA — Note Markdown, Tabelle & Bacheche Kanban";
-        Size = new Size(1360, 820);
-        MinimumSize = new Size(980, 620);
-        StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        DoubleBuffered = true;
         KeyPreview = true;
+        StartPosition = FormStartPosition.CenterScreen;
+        Font = _uiFont;
+
+        var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
+        Size = new Size(Math.Min(S(1340), wa.Width - 40), Math.Min(S(820), wa.Height - 40));
+        MinimumSize = new Size(Math.Min(S(980), wa.Width - 60), Math.Min(S(620), wa.Height - 60));
 
         try
         {
-            string exePath = Environment.ProcessPath ?? "";
-            if (File.Exists(exePath))
-                Icon = Icon.ExtractAssociatedIcon(exePath);
+            string icoPath = Path.Combine(AppContext.BaseDirectory, "app.ico");
+            if (File.Exists(icoPath)) Icon = new Icon(icoPath);
         }
         catch { }
 
@@ -130,113 +232,260 @@ internal sealed class MainForm : Form
 
         if (_notes.Count > 0)
             SelectNote(_notes[0]);
+
+        LayoutChrome();
     }
+
+    private int S(int px) => (int)Math.Round(px * (DeviceDpi / 96f));
 
     private void BuildLayout()
     {
-        // Top bar
-        var leftBar = new FlowLayoutPanel
+        // Header
+        _headerPanel.Paint += (_, e) =>
         {
-            Dock = DockStyle.Left,
-            Width = 450,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false
+            using var pen = new Pen(_palette.Border, 1f);
+            e.Graphics.DrawLine(pen, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
         };
-        leftBar.Controls.AddRange([_btnNewNote, _btnViewEditor, _btnViewTable, _btnViewBoard]);
-
-        var rightBar = new FlowLayoutPanel
+        _appIconBox.Paint += (_, e) =>
+            NoreaFluentChrome.DrawVectorAppIcon(e.Graphics, new RectangleF(0, 0, _appIconBox.Width, _appIconBox.Height), "board", "#435BD2", _palette.IsDark);
+        _brandLabel.Font = _brandFont;
+        _versionBadge.Paint += (_, e) =>
         {
-            Dock = DockStyle.Right,
-            Width = 570,
-            FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false
+            NoreaFluentChrome.ConfigureGraphics(e.Graphics);
+            NoreaFluentChrome.DrawPill(e.Graphics, _versionTextSource.Text, new RectangleF(0.5f, 0.5f, _versionBadge.Width - 1.5f, _versionBadge.Height - 1.5f), _palette.BadgeBg, _palette.BadgeFg, _badgeFont);
         };
-        rightBar.Controls.AddRange([_btnTheme, _btnOpenFolder, _btnGit, _searchBox]);
 
-        _topBar.Controls.Add(rightBar);
-        _topBar.Controls.Add(leftBar);
+        (string Key, string Label, string Glyph)[] views =
+        [
+            ("dashboard", "Dashboard", "hash"),
+            ("editor", "Editor", "doc"),
+            ("table", "Tabella", "sidebar"),
+            ("board", "Kanban", "columns")
+        ];
+        foreach (var (key, label, glyph) in views)
+        {
+            var tab = new NoreaFluentButton
+            {
+                Kind = NoreaButtonKind.Pill,
+                Text = label,
+                IconGlyph = glyph,
+                Font = _pillFont,
+                IsActive = key == _activeView,
+                AccessibleName = $"Vista {label}",
+                Tag = key
+            };
+            tab.Clicked += (_, _) => SwitchView(key);
+            _viewTabs[key] = tab;
+            _headerPanel.Controls.Add(tab);
+        }
 
-        // Sidebar
-        _sidebar.Controls.Add(_notesList);
-        _sidebar.Controls.Add(_lblNotesHeader);
-        _sidebar.Controls.Add(_btnDeleteNote);
-        _split.Panel1.Controls.Add(_sidebar);
+        _searchBox.Font = _uiFont;
+        foreach (var b in new[] { _btnNewNote, _btnGit, _btnOpenFolder, _btnTheme, _btnResetFilters, _btnDeleteNote, _btnNotepad, _btnSave, _btnAddProp, _btnDelProp, _btnDashNew, _btnDashBoard, _btnDashGit, _btnDashFolder })
+            b.Font = _btnFont;
+
+        _headerPanel.Controls.AddRange([_appIconBox, _brandLabel, _versionBadge, _searchBox, _btnNewNote, _btnGit, _btnOpenFolder, _btnTheme]);
+
+        // Filter bar
+        foreach (var st in new[] { ("", "Tutte"), ("Da fare", "Da fare"), ("In corso", "In corso"), ("Completato", "Completato") })
+        {
+            var pill = new NoreaFluentButton
+            {
+                Kind = NoreaButtonKind.Pill,
+                Text = st.Item2,
+                Font = _pillFont,
+                IsActive = st.Item1 == _statusFilter,
+                AccessibleName = $"Filtra stato {st.Item2}"
+            };
+            string val = st.Item1;
+            pill.Clicked += (_, _) =>
+            {
+                _statusFilter = val;
+                UpdateFilterPills();
+                ReloadWorkspace(_currentNote?.FileName);
+            };
+            _statusPills[val] = pill;
+            _filterCard.Controls.Add(pill);
+        }
+
+        _lblFilterDivider.Font = _metaFont;
+        _filterCard.Controls.Add(_lblFilterDivider);
+
+        foreach (var pr in new[] { "Alta", "Media", "Bassa" })
+        {
+            var pill = new NoreaFluentButton
+            {
+                Kind = NoreaButtonKind.Pill,
+                Text = pr,
+                Font = _pillFont,
+                IsActive = pr == _priorityFilter,
+                AccessibleName = $"Filtra priorità {pr}"
+            };
+            string val = pr;
+            pill.Clicked += (_, _) =>
+            {
+                _priorityFilter = string.Equals(_priorityFilter, val, StringComparison.OrdinalIgnoreCase) ? "" : val;
+                UpdateFilterPills();
+                ReloadWorkspace(_currentNote?.FileName);
+            };
+            _priorityPills[val] = pill;
+            _filterCard.Controls.Add(pill);
+        }
+        _btnResetFilters.Font = _pillFont;
+        _filterCard.Controls.Add(_btnResetFilters);
+
+        // Sidebar card
+        _lblNotesHeader.Font = _sectionFont;
+        _notesCountBadge.Paint += (_, e) =>
+        {
+            NoreaFluentChrome.ConfigureGraphics(e.Graphics);
+            NoreaFluentChrome.DrawPill(e.Graphics, _notes.Count.ToString(), new RectangleF(0.5f, 0.5f, _notesCountBadge.Width - 1.5f, _notesCountBadge.Height - 1.5f), _palette.BadgeBg, _palette.BadgeFg, _badgeFont);
+        };
+        _notesList.ItemHeight = S(46);
+        _notesList.DrawItem += OnDrawNoteListItem;
+        _sidebarCard.Controls.AddRange([_lblNotesHeader, _notesCountBadge, _notesList, _btnDeleteNote]);
+
+        // Dashboard view
+        WireKpiCard(_kpiTotalCard, "Totale note", () => _kpiTotal, () => _palette.BrandBlue, () => { _statusFilter = ""; _priorityFilter = ""; UpdateFilterPills(); ReloadWorkspace(_currentNote?.FileName); SwitchView("table"); });
+        WireKpiCard(_kpiTodoCard, "Da fare", () => _kpiTodo, () => _palette.StatusAmber, () => { _statusFilter = "Da fare"; UpdateFilterPills(); ReloadWorkspace(_currentNote?.FileName); SwitchView("board"); });
+        WireKpiCard(_kpiProgressCard, "In corso", () => _kpiProgress, () => _palette.BrandBlue, () => { _statusFilter = "In corso"; UpdateFilterPills(); ReloadWorkspace(_currentNote?.FileName); SwitchView("board"); });
+        WireKpiCard(_kpiDoneCard, "Completate", () => _kpiDone, () => _palette.StatusGreen, () => { _statusFilter = "Completato"; UpdateFilterPills(); ReloadWorkspace(_currentNote?.FileName); SwitchView("board"); });
+
+        _lblRecentTitle.Font = _sectionFont;
+        _recentList.ItemHeight = S(42);
+        _recentList.DrawItem += OnDrawRecentItem;
+        _recentList.DoubleClick += (_, _) => OpenSelectedRecent();
+        _recentList.Click += (_, _) => OpenSelectedRecent();
+        _recentCard.Controls.AddRange([_lblRecentTitle, _recentList]);
+
+        _lblQuickTitle.Font = _sectionFont;
+        _lblWorkspaceMeta.Font = _metaFont;
+        _quickCard.Controls.AddRange([_lblQuickTitle, _lblWorkspaceMeta, _btnDashNew, _btnDashBoard, _btnDashGit, _btnDashFolder]);
+        _dashboardView.Controls.AddRange([_kpiTotalCard, _kpiTodoCard, _kpiProgressCard, _kpiDoneCard, _recentCard, _quickCard]);
 
         // Editor view
-        var headerBtns = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Right,
-            AutoSize = true,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Padding = new Padding(8, 0, 0, 0)
-        };
-        headerBtns.Controls.AddRange([_btnNotepad, _btnSave]);
-        _editorHeader.Controls.Add(_titleBox);
-        _editorHeader.Controls.Add(headerBtns);
+        _titleBox.Font = _titleFont;
+        _editorHeaderCard.Controls.AddRange([_titleBox, _btnNotepad, _btnSave]);
 
-        _propsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Key", HeaderText = "Proprietà YAML", Width = 170, ReadOnly = true });
+        _lblPropsTitle.Font = _pillFont;
+        _propsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Key", HeaderText = "Proprietà YAML", Width = S(165), ReadOnly = true });
         _propsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Value", HeaderText = "Valore (auto-colonna Tabella/Kanban)", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill });
+        _propKeyBox.Font = _monoFont;
+        _propValBox.Font = _uiFont;
+        _propKeyCard.Controls.Add(_propKeyBox);
+        _propValCard.Controls.Add(_propValBox);
+        _propsCard.Controls.AddRange([_lblPropsTitle, _propsGrid, _propKeyCard, _propValCard, _btnAddProp, _btnDelProp]);
 
-        var propAddFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
-        propAddFlow.Controls.AddRange([_propKeyBox, _propValBox, _btnAddProp, _btnDelProp]);
-        _propsAddBar.Controls.Add(propAddFlow);
-        _propsPanel.Controls.Add(_propsGrid);
-        _propsPanel.Controls.Add(_propsAddBar);
+        (string Label, string Prefix, string Suffix)[] mdTools =
+        [
+            ("H1", "# ", ""),
+            ("H2", "## ", ""),
+            ("Grassetto", "**", "**"),
+            ("Elenco", "- ", ""),
+            ("Checklist", "- [ ] ", ""),
+            ("Codice", "`", "`")
+        ];
+        foreach (var (lbl, prefix, suffix) in mdTools)
+        {
+            var mb = new NoreaFluentButton
+            {
+                Kind = NoreaButtonKind.Secondary,
+                Text = lbl,
+                Font = _pillFont,
+                AccessibleName = $"Inserisci formattazione Markdown {lbl}"
+            };
+            mb.Clicked += (_, _) => InsertMarkdownSnippet(prefix, suffix);
+            _mdButtons.Add(mb);
+            _mdToolbar.Controls.Add(mb);
+        }
 
-        var bodyHost = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16, 12, 16, 12) };
-        bodyHost.Controls.Add(_bodyEditor);
-
-        _editorView.Controls.Add(bodyHost);
-        _editorView.Controls.Add(_propsPanel);
-        _editorView.Controls.Add(_editorHeader);
+        _bodyEditor.Font = _editorFont;
+        _bodyCard.Controls.AddRange([_mdToolbar, _bodyEditor]);
+        _editorView.Controls.AddRange([_editorHeaderCard, _propsCard, _bodyCard]);
 
         // Table view
-        _tableView.Controls.Add(_tableGrid);
-        _tableView.Controls.Add(_lblTableInfo);
+        _lblTableInfo.Font = _metaFont;
+        _tableCard.Controls.AddRange([_lblTableInfo, _tableGrid]);
+        _tableView.Controls.Add(_tableCard);
 
         // Board view
-        var boardBarFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
-        boardBarFlow.Controls.AddRange([_lblGroupBy, _groupByCombo]);
-        _boardTopBar.Controls.Add(boardBarFlow);
-        _boardView.Controls.Add(_boardColumns);
-        _boardView.Controls.Add(_boardTopBar);
+        _lblGroupBy.Font = _sectionFont;
+        _lblBoardHint.Font = _metaFont;
+        _groupByCombo.Font = _uiFont;
+        _boardTopCard.Controls.AddRange([_lblGroupBy, _groupByCombo, _lblBoardHint]);
+        _boardView.Controls.AddRange([_boardTopCard, _boardColumns]);
 
-        _viewHost.Controls.AddRange([_editorView, _tableView, _boardView]);
-        _split.Panel2.Controls.Add(_viewHost);
+        _viewHost.Controls.AddRange([_dashboardView, _editorView, _tableView, _boardView]);
+        _bodyHost.Controls.AddRange([_filterCard, _sidebarCard, _viewHost]);
 
-        _statusStrip.Items.AddRange([_statusMain, _statusInfo]);
+        // Status bar
+        _statusLabel.Font = _metaFont;
+        _statusRightLabel.Font = _metaFont;
+        _statusBar.Paint += (_, e) =>
+        {
+            NoreaFluentChrome.ConfigureGraphics(e.Graphics);
+            using var pen = new Pen(_palette.Border, 1f);
+            e.Graphics.DrawLine(pen, 0, 0, _statusBar.Width, 0);
+            Color dotCol = _dirty ? _palette.StatusAmber : _palette.StatusGreen;
+            using var dot = new SolidBrush(dotCol);
+            float d = 7f * (DeviceDpi / 96f);
+            e.Graphics.FillEllipse(dot, S(16), (_statusBar.Height - d) / 2f, d, d);
+        };
+        _statusBar.Controls.AddRange([_statusLabel, _statusRightLabel]);
 
-        Controls.Add(_split);
-        Controls.Add(_topBar);
-        Controls.Add(_statusStrip);
+        Controls.Add(_bodyHost);
+        Controls.Add(_headerPanel);
+        Controls.Add(_statusBar);
+    }
 
-        Shown += (_, _) => _split.SplitterDistance = 260;
+    private void WireKpiCard(NoreaCardPanel card, string title, Func<int> valueGetter, Func<Color> accentGetter, Action onClick)
+    {
+        card.Paint += (_, e) =>
+        {
+            NoreaFluentChrome.ConfigureGraphics(e.Graphics);
+            Color accent = accentGetter();
+            using var bar = new SolidBrush(accent);
+            e.Graphics.FillRectangle(bar, S(12), S(12), S(4), card.Height - S(24));
+
+            var titleRect = new Rectangle(S(26), S(12), Math.Max(40, card.Width - S(36)), S(20));
+            var valRect = new Rectangle(S(26), S(32), Math.Max(40, card.Width - S(36)), S(36));
+            TextRenderer.DrawText(e.Graphics, title, _metaFont, titleRect, _palette.TextSecondary, TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(e.Graphics, valueGetter().ToString(), _kpiValueFont, valRect, _palette.TextPrimary, TextFormatFlags.Left | TextFormatFlags.NoPrefix);
+        };
+        card.Click += (_, _) => onClick();
     }
 
     private void WireEvents()
     {
-        _btnNewNote.Click += (_, _) => CreateNewNote();
-        _btnViewEditor.Click += (_, _) => SwitchView("editor");
-        _btnViewTable.Click += (_, _) => SwitchView("table");
-        _btnViewBoard.Click += (_, _) => SwitchView("board");
-        _btnGit.Click += (_, _) => OpenGitCheckpoints();
-        _btnOpenFolder.Click += (_, _) => Process.Start(new ProcessStartInfo(_workspace.WorkspaceDir) { UseShellExecute = true });
-        _btnTheme.Click += (_, _) =>
+        HandleCreated += (_, _) => NoreaFluentChrome.ApplyWindows11Frame(this, _palette);
+        Resize += (_, _) => LayoutChrome();
+
+        _btnNewNote.Clicked += (_, _) => CreateNewNote();
+        _btnDashNew.Clicked += (_, _) => CreateNewNote();
+        _btnDashBoard.Clicked += (_, _) => SwitchView("board");
+        _btnDashGit.Clicked += (_, _) => OpenGitCheckpoints();
+        _btnDashFolder.Clicked += (_, _) => OpenWorkspaceFolder();
+        _btnGit.Clicked += (_, _) => OpenGitCheckpoints();
+        _btnOpenFolder.Clicked += (_, _) => OpenWorkspaceFolder();
+        _btnTheme.Clicked += (_, _) =>
         {
-            _palette = _palette.IsDark ? NoreaStyles.Light : NoreaStyles.Dark;
+            _basePalette = _palette.IsDark ? NoreaStyles.Light : NoreaStyles.Dark;
             ApplyTheme();
             if (_activeView == "board") RenderKanbanBoard();
         };
 
-        _searchBox.TextChanged += (_, _) => ReloadWorkspace(_currentNote?.FileName);
+        _btnResetFilters.Clicked += (_, _) => ResetAllFilters();
+        _searchBox.QueryChanged += (_, _) =>
+        {
+            UpdateFilterPills();
+            ReloadWorkspace(_currentNote?.FileName);
+        };
 
         _notesList.SelectedIndexChanged += (_, _) =>
         {
-            if (_notesList.SelectedItem is NoteListItem item)
+            if (_notesList.SelectedItem is NoteListItem item && !ReferenceEquals(item.Note, _currentNote))
                 SelectNote(item.Note);
         };
-        _btnDeleteNote.Click += (_, _) => DeleteCurrentNote();
+        _btnDeleteNote.Clicked += (_, _) => DeleteCurrentNote();
 
         _titleBox.TextChanged += (_, _) => MarkDirty();
         _bodyEditor.TextChanged += (_, _) => MarkDirty();
@@ -252,10 +501,10 @@ internal sealed class MainForm : Form
             }
         };
 
-        _btnAddProp.Click += (_, _) => AddPropertyFromBoxes();
-        _btnDelProp.Click += (_, _) => RemoveSelectedProperty();
-        _btnSave.Click += (_, _) => SaveCurrentNote();
-        _btnNotepad.Click += (_, _) => OpenCurrentInNotepad();
+        _btnAddProp.Clicked += (_, _) => AddPropertyFromBoxes();
+        _btnDelProp.Clicked += (_, _) => RemoveSelectedProperty();
+        _btnSave.Clicked += (_, _) => SaveCurrentNote();
+        _btnNotepad.Clicked += (_, _) => OpenCurrentInNotepad();
 
         _tableGrid.CellDoubleClick += (_, e) =>
         {
@@ -277,30 +526,424 @@ internal sealed class MainForm : Form
 
         KeyDown += (_, e) =>
         {
-            if (e.Control && e.KeyCode == Keys.S) { e.SuppressKeyPress = true; SaveCurrentNote(); }
-            else if (e.Control && e.KeyCode == Keys.N) { e.SuppressKeyPress = true; CreateNewNote(); }
-            else if (e.Control && e.KeyCode == Keys.K) { e.SuppressKeyPress = true; _searchBox.Focus(); _searchBox.SelectAll(); }
+            if (HandleKeyShortcut(e.KeyData))
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
         };
 
         FormClosing += (_, _) => { if (_dirty) SaveCurrentNote(); };
     }
 
-    private void SwitchView(string view)
+    internal bool HandleKeyShortcut(Keys keyData)
+    {
+        bool ctrl = (keyData & Keys.Control) == Keys.Control;
+        Keys key = keyData & Keys.KeyCode;
+
+        if (ctrl && key == Keys.S) { SaveCurrentNote(); return true; }
+        if (ctrl && key == Keys.N) { CreateNewNote(); return true; }
+        if (ctrl && (key == Keys.K || key == Keys.F)) { _searchBox.FocusInput(); return true; }
+        if (ctrl && key == Keys.G) { OpenGitCheckpoints(); return true; }
+        if (ctrl && key == Keys.D1) { SwitchView("dashboard"); return true; }
+        if (ctrl && key == Keys.D2) { SwitchView("editor"); return true; }
+        if (ctrl && key == Keys.D3) { SwitchView("table"); return true; }
+        if (ctrl && key == Keys.D4) { SwitchView("board"); return true; }
+        if (key == Keys.Escape && (HasActiveFilters() || !string.IsNullOrEmpty(_searchBox.Text)))
+        {
+            ResetAllFilters();
+            return true;
+        }
+        return false;
+    }
+
+    private bool HasActiveFilters() => !string.IsNullOrEmpty(_statusFilter) || !string.IsNullOrEmpty(_priorityFilter);
+
+    private void ResetAllFilters()
+    {
+        _statusFilter = "";
+        _priorityFilter = "";
+        _searchBox.ClearInput();
+        UpdateFilterPills();
+        ReloadWorkspace(_currentNote?.FileName);
+    }
+
+    private void UpdateFilterPills()
+    {
+        foreach (var kv in _statusPills)
+        {
+            kv.Value.IsActive = string.Equals(kv.Key, _statusFilter, StringComparison.OrdinalIgnoreCase);
+            kv.Value.Invalidate();
+        }
+        foreach (var kv in _priorityPills)
+        {
+            kv.Value.IsActive = string.Equals(kv.Key, _priorityFilter, StringComparison.OrdinalIgnoreCase);
+            kv.Value.Invalidate();
+        }
+        _btnResetFilters.Visible = HasActiveFilters() || !string.IsNullOrEmpty(_searchBox.Text);
+        LayoutFilterCard();
+    }
+
+    internal void SetFilters(string status = "", string priority = "", string? search = null)
+    {
+        _statusFilter = status;
+        _priorityFilter = priority;
+        if (search is not null) _searchBox.Text = search;
+        UpdateFilterPills();
+        ReloadWorkspace(_currentNote?.FileName);
+    }
+
+    internal void ApplyTheme(NoreaPalette? explicitPalette = null)
+    {
+        if (explicitPalette is not null) _basePalette = explicitPalette;
+        _palette = NoreaFluentChrome.ResolvePalette(_basePalette, HighContrastOverride);
+        NoreaFluentChrome.ApplyWindows11Frame(this, _palette);
+
+        SuspendLayout();
+        BackColor = _palette.Bg;
+        ForeColor = _palette.TextPrimary;
+
+        _headerPanel.BackColor = _palette.HeaderBg;
+        _brandLabel.ForeColor = _palette.TextPrimary;
+        _searchBox.ApplyPalette(_palette);
+
+        foreach (var tab in _viewTabs.Values) tab.ApplyPalette(_palette);
+        _btnNewNote.ApplyPalette(_palette);
+        _btnGit.ApplyPalette(_palette);
+        _btnOpenFolder.ApplyPalette(_palette);
+        _btnTheme.IconGlyph = _palette.IsDark ? "sun" : "moon";
+        _btnTheme.Text = _palette.IsDark ? "Chiaro" : "Scuro";
+        _btnTheme.AccessibleName = _palette.IsDark ? "Passa al tema chiaro" : "Passa al tema scuro";
+        _btnTheme.ApplyPalette(_palette);
+
+        _bodyHost.BackColor = _palette.Bg;
+        _filterCard.ApplyPalette(_palette, usePanelBg: true);
+        _lblFilterDivider.BackColor = _palette.PanelBg;
+        _lblFilterDivider.ForeColor = _palette.TextMuted;
+        foreach (var p in _statusPills.Values) p.ApplyPalette(_palette);
+        foreach (var p in _priorityPills.Values) p.ApplyPalette(_palette);
+        _btnResetFilters.ApplyPalette(_palette);
+
+        _sidebarCard.ApplyPalette(_palette, usePanelBg: true);
+        _lblNotesHeader.BackColor = _palette.PanelBg;
+        _lblNotesHeader.ForeColor = _palette.TextPrimary;
+        _notesList.BackColor = _palette.PanelBg;
+        _notesList.ForeColor = _palette.TextPrimary;
+        NoreaFluentChrome.ApplyDarkScrollbars(_notesList, _palette.IsDark);
+        _btnDeleteNote.ApplyPalette(_palette);
+
+        _viewHost.BackColor = _palette.Bg;
+
+        // Dashboard
+        _dashboardView.BackColor = _palette.Bg;
+        foreach (var kc in new[] { _kpiTotalCard, _kpiTodoCard, _kpiProgressCard, _kpiDoneCard }) kc.ApplyPalette(_palette);
+        _recentCard.ApplyPalette(_palette);
+        _lblRecentTitle.BackColor = _palette.CardBg;
+        _lblRecentTitle.ForeColor = _palette.TextPrimary;
+        _recentList.BackColor = _palette.CardBg;
+        _recentList.ForeColor = _palette.TextPrimary;
+        NoreaFluentChrome.ApplyDarkScrollbars(_recentList, _palette.IsDark);
+        _quickCard.ApplyPalette(_palette);
+        _lblQuickTitle.BackColor = _palette.CardBg;
+        _lblQuickTitle.ForeColor = _palette.TextPrimary;
+        _lblWorkspaceMeta.BackColor = _palette.CardBg;
+        _lblWorkspaceMeta.ForeColor = _palette.TextMuted;
+        foreach (var b in new[] { _btnDashNew, _btnDashBoard, _btnDashGit, _btnDashFolder }) b.ApplyPalette(_palette);
+
+        // Editor
+        _editorView.BackColor = _palette.Bg;
+        _editorHeaderCard.ApplyPalette(_palette);
+        _titleBox.BackColor = _palette.CardBg;
+        _titleBox.ForeColor = _palette.TextPrimary;
+        _btnNotepad.ApplyPalette(_palette);
+        _btnSave.ApplyPalette(_palette);
+
+        _propsCard.ApplyPalette(_palette, usePanelBg: true);
+        _lblPropsTitle.BackColor = _palette.PanelBg;
+        _lblPropsTitle.ForeColor = _palette.TextSecondary;
+        NoreaStyles.StyleGrid(_propsGrid, _palette);
+        _propsGrid.BorderStyle = BorderStyle.None;
+        ApplyDataGridScrollbars(_propsGrid, _palette.IsDark);
+        _propKeyCard.FillColor = _palette.InputBg;
+        _propKeyCard.BorderColor = _palette.Border;
+        _propKeyBox.BackColor = _palette.InputBg;
+        _propKeyBox.ForeColor = _palette.TextPrimary;
+        _propValCard.FillColor = _palette.InputBg;
+        _propValCard.BorderColor = _palette.Border;
+        _propValBox.BackColor = _palette.InputBg;
+        _propValBox.ForeColor = _palette.TextPrimary;
+        _btnAddProp.ApplyPalette(_palette);
+        _btnDelProp.ApplyPalette(_palette);
+
+        _bodyCard.ApplyPalette(_palette);
+        _mdToolbar.BackColor = _palette.CardBg;
+        foreach (var mb in _mdButtons) mb.ApplyPalette(_palette);
+        _bodyEditor.BackColor = _palette.CardBg;
+        _bodyEditor.ForeColor = _palette.TextPrimary;
+        NoreaFluentChrome.ApplyDarkScrollbars(_bodyEditor, _palette.IsDark);
+
+        // Table
+        _tableView.BackColor = _palette.Bg;
+        _tableCard.ApplyPalette(_palette);
+        _lblTableInfo.BackColor = _palette.CardBg;
+        _lblTableInfo.ForeColor = _palette.TextMuted;
+        NoreaStyles.StyleGrid(_tableGrid, _palette);
+        _tableGrid.BorderStyle = BorderStyle.None;
+        ApplyDataGridScrollbars(_tableGrid, _palette.IsDark);
+
+        // Board
+        _boardView.BackColor = _palette.Bg;
+        _boardTopCard.ApplyPalette(_palette, usePanelBg: true);
+        _lblGroupBy.BackColor = _palette.PanelBg;
+        _lblGroupBy.ForeColor = _palette.TextPrimary;
+        _lblBoardHint.BackColor = _palette.PanelBg;
+        _lblBoardHint.ForeColor = _palette.TextMuted;
+        _groupByCombo.BackColor = _palette.InputBg;
+        _groupByCombo.ForeColor = _palette.TextPrimary;
+        _boardColumns.BackColor = _palette.Bg;
+        NoreaFluentChrome.ApplyDarkScrollbars(_boardColumns, _palette.IsDark);
+
+        // Status bar
+        _statusBar.BackColor = _palette.HeaderBg;
+        _statusLabel.BackColor = _palette.HeaderBg;
+        _statusLabel.ForeColor = _palette.TextSecondary;
+        _statusRightLabel.BackColor = _palette.HeaderBg;
+        _statusRightLabel.ForeColor = _palette.TextMuted;
+
+        ResumeLayout(true);
+        Invalidate(true);
+    }
+
+    private void LayoutChrome()
+    {
+        if (_relayouting) return;
+        _relayouting = true;
+        try
+        {
+            int padX = S(16);
+            int headerH = S(56);
+            _headerPanel.Height = headerH;
+            int btnH = S(32);
+            int by = (headerH - btnH) / 2;
+            int gap = S(6);
+
+            _appIconBox.Bounds = new Rectangle(padX, (headerH - S(26)) / 2, S(26), S(26));
+            _brandLabel.Location = new Point(_appIconBox.Right + S(10), (headerH - _brandLabel.Height) / 2);
+
+            var badgeSz = TextRenderer.MeasureText(_versionTextSource.Text, _badgeFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            _versionBadge.Bounds = new Rectangle(_brandLabel.Right + S(8), (headerH - S(20)) / 2, badgeSz.Width + S(14), S(20));
+
+            int tx = _versionBadge.Right + S(18);
+            foreach (var kv in _viewTabs)
+            {
+                var sz = TextRenderer.MeasureText(kv.Value.Text, _pillFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                int w = Math.Max(S(82), sz.Width + S(38));
+                kv.Value.Bounds = new Rectangle(tx, by, w, btnH);
+                tx += w + S(5);
+            }
+
+            int rx = _headerPanel.ClientSize.Width - padX;
+            _btnTheme.Bounds = new Rectangle(rx - S(84), by, S(84), btnH); rx = _btnTheme.Left - gap;
+            _btnOpenFolder.Bounds = new Rectangle(rx - S(88), by, S(88), btnH); rx = _btnOpenFolder.Left - gap;
+            _btnGit.Bounds = new Rectangle(rx - S(64), by, S(64), btnH); rx = _btnGit.Left - gap;
+            _btnNewNote.Bounds = new Rectangle(rx - S(84), by, S(84), btnH); rx = _btnNewNote.Left - S(10);
+
+            int searchLeft = tx + S(10);
+            int searchW = Math.Max(S(140), rx - searchLeft);
+            _searchBox.Bounds = new Rectangle(searchLeft, by, searchW, btnH);
+
+            // Status bar
+            _statusBar.Height = S(30);
+            int rightW = Math.Min(S(460), Math.Max(S(180), _statusBar.ClientSize.Width / 2));
+            _statusRightLabel.Bounds = new Rectangle(_statusBar.ClientSize.Width - padX - rightW, 0, rightW, _statusBar.Height);
+            _statusLabel.Bounds = new Rectangle(S(30), 0, Math.Max(100, _statusRightLabel.Left - S(40)), _statusBar.Height);
+
+            // Body
+            int outer = S(14);
+            int colGap = S(12);
+            int cw = Math.Max(S(360), _bodyHost.ClientSize.Width - outer * 2);
+
+            _filterCard.Bounds = new Rectangle(outer, outer, cw, S(42));
+            LayoutFilterCard();
+
+            int top = _filterCard.Bottom + S(10);
+            int ih = Math.Max(S(240), _bodyHost.ClientSize.Height - top - outer);
+            int sideW = S(258);
+
+            _sidebarCard.Bounds = new Rectangle(outer, top, sideW, ih);
+            _lblNotesHeader.Location = new Point(S(12), S(12));
+            _notesCountBadge.Bounds = new Rectangle(sideW - S(44), S(10), S(32), S(20));
+            _btnDeleteNote.Bounds = new Rectangle(S(10), ih - S(42), sideW - S(20), S(32));
+            _notesList.Bounds = new Rectangle(S(6), S(38), sideW - S(12), Math.Max(S(60), _btnDeleteNote.Top - S(46)));
+
+            _viewHost.Bounds = new Rectangle(_sidebarCard.Right + colGap, top, Math.Max(S(300), cw - sideW - colGap), ih);
+            LayoutViews();
+        }
+        finally
+        {
+            _relayouting = false;
+        }
+    }
+
+    private void LayoutFilterCard()
+    {
+        int x = S(10);
+        int ph = S(26);
+        int y = (_filterCard.Height - ph) / 2;
+        foreach (var kv in _statusPills)
+        {
+            var sz = TextRenderer.MeasureText(kv.Value.Text, _pillFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            int w = Math.Max(S(56), sz.Width + S(20));
+            kv.Value.Bounds = new Rectangle(x, y, w, ph);
+            x += w + S(5);
+        }
+
+        x += S(12);
+        _lblFilterDivider.Location = new Point(x, (_filterCard.Height - _lblFilterDivider.Height) / 2);
+        x = _lblFilterDivider.Right + S(6);
+
+        foreach (var kv in _priorityPills)
+        {
+            var sz = TextRenderer.MeasureText(kv.Value.Text, _pillFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            int w = Math.Max(S(54), sz.Width + S(18));
+            kv.Value.Bounds = new Rectangle(x, y, w, ph);
+            x += w + S(5);
+        }
+
+        if (_btnResetFilters.Visible)
+            _btnResetFilters.Bounds = new Rectangle(_filterCard.Width - S(88), y, S(78), ph);
+    }
+
+    private void LayoutViews()
+    {
+        int vw = _viewHost.Width;
+        int vh = _viewHost.Height;
+        _dashboardView.Bounds = new Rectangle(0, 0, vw, vh);
+        _editorView.Bounds = new Rectangle(0, 0, vw, vh);
+        _tableView.Bounds = new Rectangle(0, 0, vw, vh);
+        _boardView.Bounds = new Rectangle(0, 0, vw, vh);
+
+        int gap = S(10);
+
+        // Dashboard
+        int kpiW = Math.Max(S(110), (vw - gap * 3) / 4);
+        int kpiH = S(82);
+        _kpiTotalCard.Bounds = new Rectangle(0, 0, kpiW, kpiH);
+        _kpiTodoCard.Bounds = new Rectangle(kpiW + gap, 0, kpiW, kpiH);
+        _kpiProgressCard.Bounds = new Rectangle((kpiW + gap) * 2, 0, kpiW, kpiH);
+        _kpiDoneCard.Bounds = new Rectangle((kpiW + gap) * 3, 0, vw - (kpiW + gap) * 3, kpiH);
+
+        int lowerY = kpiH + gap;
+        int lowerH = Math.Max(S(120), vh - lowerY);
+        int quickW = Math.Min(S(320), Math.Max(S(240), vw / 3));
+        _recentCard.Bounds = new Rectangle(0, lowerY, Math.Max(S(180), vw - quickW - gap), lowerH);
+        _lblRecentTitle.Location = new Point(S(14), S(12));
+        _recentList.Bounds = new Rectangle(S(8), S(38), _recentCard.Width - S(16), Math.Max(S(60), lowerH - S(48)));
+
+        _quickCard.Bounds = new Rectangle(_recentCard.Right + gap, lowerY, quickW, lowerH);
+        _lblQuickTitle.Location = new Point(S(14), S(12));
+        _lblWorkspaceMeta.Bounds = new Rectangle(S(14), S(38), quickW - S(28), S(90));
+        int qbY = S(138);
+        int qbH = S(34);
+        foreach (var b in new[] { _btnDashNew, _btnDashBoard, _btnDashGit, _btnDashFolder })
+        {
+            b.Bounds = new Rectangle(S(14), qbY, quickW - S(28), qbH);
+            qbY += qbH + S(8);
+        }
+
+        // Editor
+        int eh = S(52);
+        _editorHeaderCard.Bounds = new Rectangle(0, 0, vw, eh);
+        _btnSave.Bounds = new Rectangle(vw - S(104), (eh - S(32)) / 2, S(92), S(32));
+        _btnNotepad.Bounds = new Rectangle(_btnSave.Left - S(122), (eh - S(32)) / 2, S(114), S(32));
+        _titleBox.Bounds = new Rectangle(S(14), (eh - _titleBox.PreferredHeight) / 2, Math.Max(S(120), _btnNotepad.Left - S(28)), _titleBox.PreferredHeight);
+
+        int propsH = S(194);
+        _propsCard.Bounds = new Rectangle(0, eh + gap, vw, propsH);
+        _lblPropsTitle.Location = new Point(S(12), S(8));
+        int addBarY = propsH - S(38);
+        _propsGrid.Bounds = new Rectangle(S(8), S(28), vw - S(16), Math.Max(S(40), addBarY - S(34)));
+
+        int keyW = S(150);
+        int valW = Math.Max(S(120), Math.Min(S(240), vw - keyW - S(230)));
+        _propKeyCard.Bounds = new Rectangle(S(10), addBarY, keyW, S(28));
+        _propKeyBox.Bounds = new Rectangle(S(8), (S(28) - _propKeyBox.PreferredHeight) / 2, keyW - S(16), _propKeyBox.PreferredHeight);
+        _propValCard.Bounds = new Rectangle(_propKeyCard.Right + S(6), addBarY, valW, S(28));
+        _propValBox.Bounds = new Rectangle(S(8), (S(28) - _propValBox.PreferredHeight) / 2, valW - S(16), _propValBox.PreferredHeight);
+        _btnAddProp.Bounds = new Rectangle(_propValCard.Right + S(6), addBarY, S(98), S(28));
+        _btnDelProp.Bounds = new Rectangle(_btnAddProp.Right + S(6), addBarY, S(92), S(28));
+
+        int bodyTop = _propsCard.Bottom + gap;
+        int bodyH = Math.Max(S(120), vh - bodyTop);
+        _bodyCard.Bounds = new Rectangle(0, bodyTop, vw, bodyH);
+        _mdToolbar.Bounds = new Rectangle(S(10), S(8), vw - S(20), S(30));
+        int mx = 0;
+        foreach (var mb in _mdButtons)
+        {
+            var sz = TextRenderer.MeasureText(mb.Text, _pillFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            int mw = Math.Max(S(42), sz.Width + S(18));
+            mb.Bounds = new Rectangle(mx, 0, mw, S(26));
+            mx += mw + S(5);
+        }
+        _bodyEditor.Bounds = new Rectangle(S(14), _mdToolbar.Bottom + S(6), vw - S(28), Math.Max(S(40), bodyH - _mdToolbar.Bottom - S(18)));
+
+        // Table
+        _tableCard.Bounds = new Rectangle(0, 0, vw, vh);
+        _lblTableInfo.Bounds = new Rectangle(S(14), S(10), vw - S(28), S(22));
+        _tableGrid.Bounds = new Rectangle(S(8), S(36), vw - S(16), Math.Max(S(80), vh - S(44)));
+
+        // Board
+        _boardTopCard.Bounds = new Rectangle(0, 0, vw, S(44));
+        _lblGroupBy.Location = new Point(S(12), (S(44) - _lblGroupBy.Height) / 2);
+        _groupByCombo.Bounds = new Rectangle(_lblGroupBy.Right + S(8), (S(44) - _groupByCombo.PreferredHeight) / 2, S(160), _groupByCombo.PreferredHeight);
+        _lblBoardHint.Location = new Point(_groupByCombo.Right + S(14), (S(44) - _lblBoardHint.Height) / 2);
+        _boardColumns.Bounds = new Rectangle(0, _boardTopCard.Bottom + gap, vw, Math.Max(S(120), vh - _boardTopCard.Bottom - gap));
+        foreach (Control lane in _boardColumns.Controls)
+            lane.Height = Math.Max(S(240), _boardColumns.ClientSize.Height - S(14));
+    }
+
+    internal void SwitchView(string view)
     {
         if (_dirty) SaveCurrentNote();
         _activeView = view;
+        _dashboardView.Visible = view == "dashboard";
         _editorView.Visible = view == "editor";
         _tableView.Visible = view == "table";
         _boardView.Visible = view == "board";
 
-        UpdateViewButtonStyles();
-        if (view == "table") RenderAutoTable();
+        foreach (var kv in _viewTabs)
+        {
+            kv.Value.IsActive = kv.Key == view;
+            kv.Value.Invalidate();
+        }
+
+        if (view == "dashboard") RenderDashboard();
+        else if (view == "table") RenderAutoTable();
         else if (view == "board") RenderKanbanBoard();
+        UpdateStatus();
+    }
+
+    private static void ApplyDataGridScrollbars(DataGridView grid, bool isDark)
+    {
+        NoreaFluentChrome.ApplyDarkScrollbars(grid, isDark);
+        foreach (Control child in grid.Controls)
+        {
+            if (child is ScrollBar)
+                NoreaFluentChrome.ApplyDarkScrollbars(child, isDark);
+        }
     }
 
     private void ReloadWorkspace(string? keepFileName = null)
     {
-        _notes = _workspace.LoadAllNotes(_searchBox.Text);
+        _allNotes = _workspace.LoadAllNotes();
+        var filtered = _workspace.LoadAllNotes(_searchBox.Text);
+
+        if (!string.IsNullOrEmpty(_statusFilter))
+            filtered = filtered.Where(n => string.Equals(n.GetProperty("status"), _statusFilter, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!string.IsNullOrEmpty(_priorityFilter))
+            filtered = filtered.Where(n => string.Equals(n.GetProperty("priority"), _priorityFilter, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        _notes = filtered;
 
         _notesList.BeginUpdate();
         _notesList.Items.Clear();
@@ -312,25 +955,57 @@ internal sealed class MainForm : Form
                 selectIdx = i;
         }
         _notesList.EndUpdate();
-
         if (selectIdx >= 0) _notesList.SelectedIndex = selectIdx;
+        _notesCountBadge.Invalidate();
 
-        // Aggiorna combo proprietà raggruppamento Kanban
-        var cols = _workspace.DiscoverPropertyColumns(_notes);
+        // Combo proprietà raggruppamento Kanban
+        var cols = _workspace.DiscoverPropertyColumns(_allNotes);
         if (cols.Count == 0) cols.Add("status");
         string? prevGroup = _groupByCombo.SelectedItem?.ToString();
+        _groupByCombo.BeginUpdate();
         _groupByCombo.Items.Clear();
         foreach (string c in cols) _groupByCombo.Items.Add(c);
         int gIdx = prevGroup != null ? _groupByCombo.Items.IndexOf(prevGroup) : _groupByCombo.Items.IndexOf("status");
         _groupByCombo.SelectedIndex = gIdx >= 0 ? gIdx : 0;
+        _groupByCombo.EndUpdate();
 
-        if (_activeView == "table") RenderAutoTable();
+        // KPI counts
+        _kpiTotal = _allNotes.Count;
+        _kpiTodo = _allNotes.Count(n => string.Equals(n.GetProperty("status"), "Da fare", StringComparison.OrdinalIgnoreCase));
+        _kpiProgress = _allNotes.Count(n => string.Equals(n.GetProperty("status"), "In corso", StringComparison.OrdinalIgnoreCase));
+        _kpiDone = _allNotes.Count(n => string.Equals(n.GetProperty("status"), "Completato", StringComparison.OrdinalIgnoreCase));
+
+        if (_activeView == "dashboard") RenderDashboard();
+        else if (_activeView == "table") RenderAutoTable();
         else if (_activeView == "board") RenderKanbanBoard();
 
         UpdateStatus();
     }
 
-    private void SelectNote(MarkdownNote note)
+    private void RenderDashboard()
+    {
+        foreach (var kc in new[] { _kpiTotalCard, _kpiTodoCard, _kpiProgressCard, _kpiDoneCard }) kc.Invalidate();
+
+        _recentList.BeginUpdate();
+        _recentList.Items.Clear();
+        foreach (var note in _allNotes.Take(12))
+            _recentList.Items.Add(new NoteListItem(note));
+        _recentList.EndUpdate();
+
+        int cpCount = GitCheckpointService.ListCheckpoints(_workspace.WorkspaceDir).Count;
+        _lblWorkspaceMeta.Text = $"Percorso:\n{_workspace.WorkspaceDir}\n\nCheckpoint Git salvati: {cpCount}";
+    }
+
+    private void OpenSelectedRecent()
+    {
+        if (_recentList.SelectedItem is NoteListItem item)
+        {
+            SelectNote(item.Note);
+            SwitchView("editor");
+        }
+    }
+
+    internal void SelectNote(MarkdownNote note)
     {
         if (_dirty && _currentNote != null && !_currentNote.FileName.Equals(note.FileName, StringComparison.OrdinalIgnoreCase))
             SaveCurrentNote();
@@ -341,9 +1016,10 @@ internal sealed class MainForm : Form
         try
         {
             _titleBox.Text = note.Title;
-            _bodyEditor.Text = note.Body;
+            _bodyEditor.Text = note.Body.Replace("\r\n", "\n").Replace("\n", "\r\n");
             BindPropertiesGrid();
             UpdateStatus();
+            _statusBar.Invalidate();
         }
         finally
         {
@@ -359,7 +1035,7 @@ internal sealed class MainForm : Form
             _propsGrid.Rows.Add(kv.Key, kv.Value);
     }
 
-    private void AddPropertyFromBoxes()
+    internal void AddPropertyFromBoxes()
     {
         if (_currentNote == null) return;
         string key = _propKeyBox.Text.Trim();
@@ -383,22 +1059,38 @@ internal sealed class MainForm : Form
         SaveCurrentNote();
     }
 
+    private void InsertMarkdownSnippet(string prefix, string suffix)
+    {
+        int start = _bodyEditor.SelectionStart;
+        int len = _bodyEditor.SelectionLength;
+        string selected = _bodyEditor.SelectedText;
+        string replacement = string.IsNullOrEmpty(suffix)
+            ? prefix + (string.IsNullOrEmpty(selected) ? "Testo" : selected)
+            : prefix + (string.IsNullOrEmpty(selected) ? "testo" : selected) + suffix;
+        _bodyEditor.SelectedText = replacement;
+        _bodyEditor.SelectionStart = start + prefix.Length;
+        _bodyEditor.SelectionLength = Math.Max(0, len > 0 ? len : (string.IsNullOrEmpty(suffix) ? 5 : 5));
+        _bodyEditor.Focus();
+    }
+
     private void MarkDirty()
     {
         if (_loadingNote || _currentNote == null) return;
         _dirty = true;
         _autosaveTimer.Stop();
         _autosaveTimer.Start();
+        _statusBar.Invalidate();
         UpdateStatus("Modifiche non salvate");
     }
 
-    private void SaveCurrentNote()
+    internal void SaveCurrentNote()
     {
         if (_currentNote == null) return;
         var saved = _workspace.CreateOrUpdateNote(_titleBox.Text, _bodyEditor.Text, _currentNote.Properties, _currentNote.FileName);
         _currentNote = saved;
         _dirty = false;
         _autosaveTimer.Stop();
+        _statusBar.Invalidate();
         ReloadWorkspace(saved.FileName);
         UpdateStatus($"Salvato: {saved.FileName}");
     }
@@ -418,33 +1110,60 @@ internal sealed class MainForm : Form
         _bodyEditor.Focus();
     }
 
-    private void DeleteCurrentNote()
+    internal bool DeleteCurrentNote()
     {
-        if (_currentNote == null) return;
-        if (MessageBox.Show(this,
-                $"Eliminare definitivamente il file \"{_currentNote.FileName}\"?\n(Suggerimento: puoi creare prima un Checkpoint Git.)",
-                "Elimina nota", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
-            return;
+        if (_currentNote == null) return false;
+        string fileName = _currentNote.FileName;
+        bool confirmed = ConfirmDeleteOverride is not null
+            ? ConfirmDeleteOverride(fileName)
+            : MessageBox.Show(this,
+                $"Eliminare definitivamente il file \"{fileName}\"?\n(Suggerimento: puoi creare prima un Checkpoint Git.)",
+                "Elimina nota", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
 
-        _workspace.DeleteNote(_currentNote.FileName, allowHumanDelete: true);
+        if (!confirmed) return false;
+
+        _workspace.DeleteNote(fileName, allowHumanDelete: true);
         _currentNote = null;
         _dirty = false;
         ReloadWorkspace();
         if (_notes.Count > 0) SelectNote(_notes[0]);
+        else
+        {
+            _loadingNote = true;
+            _titleBox.Clear();
+            _bodyEditor.Clear();
+            _propsGrid.Rows.Clear();
+            _loadingNote = false;
+        }
+        UpdateStatus($"Eliminato: {fileName}");
+        return true;
+    }
+
+    internal bool MoveNoteToLane(string fileName, string groupByProperty, string targetLane)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) || string.IsNullOrWhiteSpace(groupByProperty) || string.IsNullOrWhiteSpace(targetLane))
+            return false;
+        var updated = _workspace.SetNoteProperty(fileName, groupByProperty, targetLane.Trim());
+        if (updated is null) return false;
+        if (_currentNote is not null && _currentNote.FileName.Equals(updated.FileName, StringComparison.OrdinalIgnoreCase))
+            _currentNote = updated;
+        ReloadWorkspace(updated.FileName);
+        UpdateStatus($"Spostato '{updated.Title}' in '{targetLane.Trim()}'");
+        return true;
     }
 
     private void RenderAutoTable()
     {
         var propCols = _workspace.DiscoverPropertyColumns(_notes);
-        _lblTableInfo.Text = $"Vista Tabella auto-generata: {_notes.Count} file .md · {propCols.Count} proprietà rilevate automaticamente (doppio clic per aprire)";
+        _lblTableInfo.Text = $"Tabella auto-generata: {_notes.Count} file .md · {propCols.Count} proprietà YAML rilevate (doppio clic per aprire l'editor)";
 
         _tableGrid.Columns.Clear();
         _tableGrid.Rows.Clear();
-        _tableGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Title", HeaderText = "Titolo", Width = 240 });
-        _tableGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "File", HeaderText = "File .md", Width = 170 });
+        _tableGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Title", HeaderText = "Titolo", Width = S(220) });
+        _tableGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "File", HeaderText = "File .md", Width = S(160) });
         foreach (string col in propCols)
-            _tableGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = col, HeaderText = col, Width = 135 });
-        _tableGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Modified", HeaderText = "Modificato", Width = 128 });
+            _tableGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = col, HeaderText = col, Width = S(128) });
+        _tableGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Modified", HeaderText = "Modificato", Width = S(124) });
 
         foreach (var note in _notes)
         {
@@ -465,90 +1184,124 @@ internal sealed class MainForm : Form
         _boardColumns.SuspendLayout();
         _boardColumns.Controls.Clear();
 
-        foreach (var (lane, cards) in board)
+        int laneW = S(286);
+        int laneH = Math.Max(S(260), _boardColumns.ClientSize.Height - S(14));
+
+        foreach (var (lane, rawCards) in board)
         {
-            var colPanel = new Panel
+            var cards = rawCards;
+            if (!string.IsNullOrEmpty(_statusFilter))
+                cards = cards.Where(n => string.Equals(n.GetProperty("status"), _statusFilter, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (!string.IsNullOrEmpty(_priorityFilter))
+                cards = cards.Where(n => string.Equals(n.GetProperty("priority"), _priorityFilter, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            var laneCard = new NoreaCardPanel
             {
-                Width = 285,
-                Height = Math.Max(460, _boardColumns.ClientSize.Height - 28),
-                BackColor = _palette.PanelBg,
-                Padding = new Padding(10),
-                Margin = new Padding(0, 0, 12, 0)
+                CornerRadius = 10,
+                Width = laneW,
+                Height = laneH,
+                Margin = new Padding(0, 0, S(12), 0)
+            };
+            laneCard.ApplyPalette(_palette, usePanelBg: true);
+
+            Color accent = lane.ToLowerInvariant() switch
+            {
+                "da fare" => _palette.StatusAmber,
+                "in corso" => _palette.BrandBlue,
+                "completato" => _palette.StatusGreen,
+                _ => _palette.TextMuted
             };
 
-            var colHeader = new Label
+            var colHeader = new Panel { Height = S(36), BackColor = _palette.PanelBg, Bounds = new Rectangle(S(10), S(8), laneW - S(20), S(32)) };
+            colHeader.Paint += (_, e) =>
             {
-                Text = $"{lane} ({cards.Count})",
-                Dock = DockStyle.Top,
-                Height = 30
+                NoreaFluentChrome.ConfigureGraphics(e.Graphics);
+                using var dot = new SolidBrush(accent);
+                e.Graphics.FillEllipse(dot, S(2), (colHeader.Height - S(8)) / 2f, S(8), S(8));
+                var textRect = new Rectangle(S(16), 0, colHeader.Width - S(52), colHeader.Height);
+                TextRenderer.DrawText(e.Graphics, lane, _sectionFont, textRect, _palette.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                var pillRect = new RectangleF(colHeader.Width - S(34), (colHeader.Height - S(20)) / 2f, S(32), S(20));
+                NoreaFluentChrome.DrawPill(e.Graphics, cards.Count.ToString(), pillRect, _palette.BadgeBg, _palette.BadgeFg, _badgeFont);
             };
-            NoreaStyles.StyleLabel(colHeader, _palette, heading: true);
 
             var cardsHost = new FlowLayoutPanel
             {
-                Dock = DockStyle.Fill,
                 AutoScroll = true,
                 FlowDirection = FlowDirection.TopDown,
-                WrapContents = false
+                WrapContents = false,
+                BackColor = _palette.PanelBg,
+                Bounds = new Rectangle(S(8), S(44), laneW - S(16), Math.Max(S(80), laneH - S(54)))
             };
+            cardsHost.HandleCreated += (_, _) => NoreaFluentChrome.ApplyDarkScrollbars(cardsHost, _palette.IsDark);
 
+            int cardW = laneW - S(34);
             foreach (var note in cards)
             {
-                var card = new Panel
+                var card = new NoreaCardPanel
                 {
-                    Width = 245,
-                    Height = 104,
-                    BackColor = _palette.CardBg,
-                    Padding = new Padding(10),
-                    Margin = new Padding(0, 0, 0, 8),
+                    CornerRadius = 8,
+                    Width = cardW,
+                    Height = S(108),
+                    Margin = new Padding(0, 0, 0, S(8)),
                     Cursor = Cursors.Hand
                 };
-                card.Paint += (_, e) =>
+                card.ApplyPalette(_palette);
+
+                var titleLbl = new Label
                 {
-                    using var p = new Pen(_palette.Border);
-                    e.Graphics.DrawRectangle(p, 0, 0, card.Width - 1, card.Height - 1);
+                    Text = note.Title,
+                    Bounds = new Rectangle(S(10), S(8), cardW - S(20), S(22)),
+                    AutoEllipsis = true,
+                    ForeColor = _palette.TextPrimary,
+                    BackColor = _palette.CardBg,
+                    Font = _uiFont,
+                    UseMnemonic = false,
+                    Cursor = Cursors.Hand
                 };
-
-                var titleLbl = new Label { Text = note.Title, Dock = DockStyle.Top, Height = 24, AutoEllipsis = true, Cursor = Cursors.Hand };
-                NoreaStyles.StyleLabel(titleLbl, _palette, heading: true);
-
                 string meta = string.Join(" · ", note.Properties
                     .Where(kv => !kv.Key.Equals("title", StringComparison.OrdinalIgnoreCase) && !kv.Key.Equals(groupBy, StringComparison.OrdinalIgnoreCase))
                     .Take(3)
                     .Select(kv => $"{kv.Key}: {kv.Value}"));
-                var metaLbl = new Label { Text = string.IsNullOrEmpty(meta) ? note.FileName : meta, Dock = DockStyle.Fill, AutoEllipsis = true, Cursor = Cursors.Hand };
-                NoreaStyles.StyleLabel(metaLbl, _palette, muted: true);
+                var metaLbl = new Label
+                {
+                    Text = string.IsNullOrEmpty(meta) ? note.FileName : meta,
+                    Bounds = new Rectangle(S(10), S(32), cardW - S(20), S(34)),
+                    AutoEllipsis = true,
+                    ForeColor = _palette.TextMuted,
+                    BackColor = _palette.CardBg,
+                    Font = _metaFont,
+                    UseMnemonic = false,
+                    Cursor = Cursors.Hand
+                };
 
-                var moveBar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 26, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
-                var btnMove = new Button { Text = "Sposta →", Width = 80, Height = 24 };
-                NoreaStyles.StyleButton(btnMove, _palette, NoreaButtonStyle.Secondary);
-                btnMove.MinimumSize = new Size(0, 24);
-                btnMove.Font = NoreaStyles.CreateUiFont(8f, FontStyle.Bold);
-                btnMove.Click += (_, _) =>
+                var btnMove = new NoreaFluentButton
+                {
+                    Kind = NoreaButtonKind.Secondary,
+                    IconGlyph = "arrow-right",
+                    Text = "Sposta",
+                    Font = _pillFont,
+                    Bounds = new Rectangle(cardW - S(90), S(74), S(80), S(24)),
+                    AccessibleName = $"Sposta {note.Title}"
+                };
+                btnMove.ApplyPalette(_palette);
+                btnMove.Clicked += (_, _) =>
                 {
                     var menu = new ContextMenuStrip();
                     foreach (string targetLane in laneNames.Where(l => !l.Equals(lane, StringComparison.OrdinalIgnoreCase)))
                     {
                         string dest = targetLane;
-                        menu.Items.Add($"Sposta in: {dest}", null, (_, _) =>
-                        {
-                            _workspace.SetNoteProperty(note.FileName, groupBy, dest);
-                            ReloadWorkspace(note.FileName);
-                        });
+                        menu.Items.Add($"Sposta in: {dest}", null, (_, _) => MoveNoteToLane(note.FileName, groupBy, dest));
                     }
                     menu.Items.Add(new ToolStripSeparator());
                     menu.Items.Add("Nuova colonna...", null, (_, _) =>
                     {
                         string? customLane = QuickPromptDialog.Show(this, "Nuova colonna Kanban", $"Nuovo valore per '{groupBy}':", _palette);
                         if (!string.IsNullOrWhiteSpace(customLane))
-                        {
-                            _workspace.SetNoteProperty(note.FileName, groupBy, customLane.Trim());
-                            ReloadWorkspace(note.FileName);
-                        }
+                            MoveNoteToLane(note.FileName, groupBy, customLane.Trim());
                     });
+                    NoreaFluentChrome.ApplyMenuTheme(menu, _palette);
                     menu.Show(btnMove, new Point(0, btnMove.Height));
                 };
-                moveBar.Controls.Add(btnMove);
 
                 void OpenCard(object? s, EventArgs ev)
                 {
@@ -559,18 +1312,56 @@ internal sealed class MainForm : Form
                 titleLbl.Click += OpenCard;
                 metaLbl.Click += OpenCard;
 
-                card.Controls.Add(metaLbl);
-                card.Controls.Add(titleLbl);
-                card.Controls.Add(moveBar);
+                card.Controls.AddRange([titleLbl, metaLbl, btnMove]);
                 cardsHost.Controls.Add(card);
             }
 
-            colPanel.Controls.Add(cardsHost);
-            colPanel.Controls.Add(colHeader);
-            _boardColumns.Controls.Add(colPanel);
+            laneCard.Controls.AddRange([colHeader, cardsHost]);
+            _boardColumns.Controls.Add(laneCard);
         }
 
         _boardColumns.ResumeLayout();
+    }
+
+    private void OnDrawNoteListItem(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= _notesList.Items.Count) return;
+        if (_notesList.Items[e.Index] is not NoteListItem item) return;
+        DrawCompactNoteRow(e.Graphics, e.Bounds, item.Note, (e.State & DrawItemState.Selected) == DrawItemState.Selected, _palette.PanelBg);
+    }
+
+    private void OnDrawRecentItem(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= _recentList.Items.Count) return;
+        if (_recentList.Items[e.Index] is not NoteListItem item) return;
+        DrawCompactNoteRow(e.Graphics, e.Bounds, item.Note, (e.State & DrawItemState.Selected) == DrawItemState.Selected, _palette.CardBg);
+    }
+
+    private void DrawCompactNoteRow(Graphics g, Rectangle bounds, MarkdownNote note, bool selected, Color baseBg)
+    {
+        using var bg = new SolidBrush(selected ? _palette.CardSelectedBg : baseBg);
+        g.FillRectangle(bg, bounds);
+
+        NoreaFluentChrome.ConfigureGraphics(g);
+        string status = note.GetProperty("status");
+        Color dotCol = status.ToLowerInvariant() switch
+        {
+            "da fare" => _palette.StatusAmber,
+            "in corso" => _palette.BrandBlue,
+            "completato" => _palette.StatusGreen,
+            _ => _palette.TextMuted
+        };
+        using var dot = new SolidBrush(dotCol);
+        g.FillEllipse(dot, bounds.Left + S(10), bounds.Top + S(12), S(6), S(6));
+
+        var titleRect = new Rectangle(bounds.Left + S(22), bounds.Top + S(5), bounds.Width - S(30), S(19));
+        var subRect = new Rectangle(bounds.Left + S(22), bounds.Top + S(23), bounds.Width - S(30), S(16));
+        TextRenderer.DrawText(g, note.Title, _uiFont, titleRect, _palette.TextPrimary, TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        string sub = string.IsNullOrEmpty(status) ? note.FileName : $"{status} · {note.ModifiedUtc.ToLocalTime():dd/MM HH:mm}";
+        TextRenderer.DrawText(g, sub, _metaFont, subRect, _palette.TextMuted, TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+        using var sep = new Pen(_palette.Border, 1f);
+        g.DrawLine(sep, bounds.Left + S(10), bounds.Bottom - 1, bounds.Right - S(10), bounds.Bottom - 1);
     }
 
     private void OpenGitCheckpoints()
@@ -583,6 +1374,12 @@ internal sealed class MainForm : Form
             ReloadWorkspace();
             if (_notes.Count > 0) SelectNote(_notes[0]);
         }
+    }
+
+    private void OpenWorkspaceFolder()
+    {
+        try { Process.Start(new ProcessStartInfo(_workspace.WorkspaceDir) { UseShellExecute = true }); }
+        catch { }
     }
 
     private void OpenCurrentInNotepad()
@@ -608,76 +1405,63 @@ internal sealed class MainForm : Form
         return candidates.FirstOrDefault(File.Exists);
     }
 
-    private void UpdateViewButtonStyles()
-    {
-        NoreaStyles.StyleButton(_btnViewEditor, _palette, _activeView == "editor" ? NoreaButtonStyle.Primary : NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnViewTable, _palette, _activeView == "table" ? NoreaButtonStyle.Primary : NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnViewBoard, _palette, _activeView == "board" ? NoreaButtonStyle.Primary : NoreaButtonStyle.Secondary);
-    }
-
-    private void ApplyTheme()
-    {
-        NoreaStyles.ApplyForm(this, _palette);
-
-        _topBar.BackColor = _palette.HeaderBg;
-        _sidebar.BackColor = _palette.PanelBg;
-        _split.BackColor = _palette.Border;
-        _viewHost.BackColor = _palette.Bg;
-        _editorView.BackColor = _palette.CardBg;
-        _editorHeader.BackColor = _palette.HeaderBg;
-        _propsPanel.BackColor = _palette.PanelBg;
-        _tableView.BackColor = _palette.Bg;
-        _boardView.BackColor = _palette.Bg;
-
-        NoreaStyles.StyleButton(_btnNewNote, _palette, NoreaButtonStyle.Primary);
-        UpdateViewButtonStyles();
-        NoreaStyles.StyleButton(_btnGit, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnOpenFolder, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnTheme, _palette, NoreaButtonStyle.Secondary);
-        _btnTheme.Text = _palette.IsDark ? "Chiaro" : "Scuro";
-        NoreaStyles.StyleButton(_btnDeleteNote, _palette, NoreaButtonStyle.Danger);
-        NoreaStyles.StyleButton(_btnNotepad, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnSave, _palette, NoreaButtonStyle.Primary);
-        NoreaStyles.StyleButton(_btnAddProp, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnDelProp, _palette, NoreaButtonStyle.Secondary);
-        _btnAddProp.MinimumSize = _btnDelProp.MinimumSize = new Size(0, 28);
-
-        NoreaStyles.StyleInput(_searchBox, _palette);
-        NoreaStyles.StyleInput(_titleBox, _palette);
-        _titleBox.Font = NoreaStyles.CreateUiFont(13f, FontStyle.Bold);
-        NoreaStyles.StyleInput(_propKeyBox, _palette, monospace: true);
-        NoreaStyles.StyleInput(_propValBox, _palette);
-        NoreaStyles.StyleInput(_groupByCombo, _palette);
-
-        NoreaStyles.StyleLabel(_lblNotesHeader, _palette, heading: true);
-        NoreaStyles.StyleLabel(_lblTableInfo, _palette, muted: true);
-        NoreaStyles.StyleLabel(_lblGroupBy, _palette, heading: true);
-
-        _notesList.BackColor = _palette.InputBg;
-        _notesList.ForeColor = _palette.TextPrimary;
-        _notesList.Font = NoreaStyles.CreateUiFont(9.5f);
-
-        _bodyEditor.BackColor = _palette.CardBg;
-        _bodyEditor.ForeColor = _palette.TextPrimary;
-        _bodyEditor.Font = NoreaStyles.CreateUiFont(10.5f);
-
-        NoreaStyles.StyleGrid(_propsGrid, _palette);
-        NoreaStyles.StyleGrid(_tableGrid, _palette);
-        NoreaStyles.StyleStatusStrip(_statusStrip, _palette);
-    }
-
     private void UpdateStatus(string? msg = null)
     {
-        _statusMain.Text = msg ?? (_currentNote != null ? $"{_currentNote.FileName} — {_workspace.WorkspaceDir}" : _workspace.WorkspaceDir);
-        _statusInfo.Text = $"Note .md: {_notes.Count}";
+        _statusLabel.Text = msg ?? (_currentNote != null ? $"{_currentNote.FileName} — {_activeView.ToUpperInvariant()}" : "Pronto");
+        _statusRightLabel.Text = $"Note .md: {_notes.Count} · {_workspace.WorkspaceDir}";
+    }
+
+    internal void RunExportPreview(string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+        ReloadWorkspace();
+        if (_notes.Count > 0) SelectNote(_notes[0]);
+
+        SwitchView("board");
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        RenderKanbanBoard();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_dark.png"));
+
+        ApplyTheme(NoreaStyles.Light);
+        LayoutChrome();
+        RenderKanbanBoard();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_light.png"));
+
+        SwitchView("editor");
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_editor_dark.png"));
+
+        SwitchView("dashboard");
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        RenderDashboard();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_dashboard_dark.png"));
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _autosaveTimer.Dispose();
+            _brandFont.Dispose();
+            _badgeFont.Dispose();
+            _btnFont.Dispose();
+            _pillFont.Dispose();
+            _sectionFont.Dispose();
+            _titleFont.Dispose();
+            _kpiValueFont.Dispose();
+            _editorFont.Dispose();
+            _monoFont.Dispose();
+            _metaFont.Dispose();
+            _uiFont.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private sealed record NoteListItem(MarkdownNote Note)
     {
-        public override string ToString()
-        {
-            string status = Note.GetProperty("status");
-            return string.IsNullOrEmpty(status) ? Note.Title : $"{Note.Title}  [{status}]";
-        }
+        public override string ToString() => Note.Title;
     }
 }

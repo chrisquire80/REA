@@ -18,12 +18,17 @@ internal static class Program
             };
 
             string? vaultPath = null;
+            string? exportDir = null;
             string? initialQuery = null;
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i].Equals("--vault", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
                     vaultPath = args[++i];
+                }
+                else if (args[i].Equals("--export-preview", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    exportDir = args[++i];
                 }
                 else if (!args[i].StartsWith("--", StringComparison.Ordinal) && initialQuery == null)
                 {
@@ -32,6 +37,16 @@ internal static class Program
             }
 
             ApplicationConfiguration.Initialize();
+
+            if (!string.IsNullOrWhiteSpace(exportDir))
+            {
+                using var previewForm = new MainForm(vaultPath, initialQuery);
+                previewForm.Show();
+                Application.DoEvents();
+                previewForm.ExportPreviews(exportDir);
+                return;
+            }
+
             Application.Run(new MainForm(vaultPath, initialQuery));
         }
         catch (Exception exception)

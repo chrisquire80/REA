@@ -6,114 +6,176 @@ namespace TriliumREA;
 
 internal sealed class MainForm : Form
 {
-    private readonly NoteVaultStore _store;
+    private NoteVaultStore _store;
     private readonly Dictionary<string, string> _sessionPassphrases = new(StringComparer.OrdinalIgnoreCase);
 
+    private NoreaPalette _basePalette;
     private NoreaPalette _palette;
     private NoteNode? _currentNote;
     private bool _loadingNote;
     private bool _dirty;
+    private bool _relayouting;
+    private bool _inspectorVisible = true;
     private string _sidebarMode = "all"; // all | pinned | trash
 
-    // Top bar
-    private readonly Panel _topBar = new() { Dock = DockStyle.Top, Height = 54, Padding = new Padding(12, 9, 12, 9) };
-    private readonly Button _btnNewNote = new() { Text = "+ Nuova nota", Width = 122, Height = 34 };
-    private readonly Button _btnDaily = new() { Text = "Diario oggi", Width = 104, Height = 34 };
-    private readonly Button _btnImport = new() { Text = "Importa", Width = 84, Height = 34 };
-    private readonly Button _btnExport = new() { Text = "Esporta", Width = 84, Height = 34 };
-    private readonly TextBox _searchBox = new() { PlaceholderText = "Cerca note, #tag, type:code, !escludi (Ctrl+K)...", Width = 310 };
-    private readonly Button _btnClearSearch = new() { Text = "×", Width = 34, Height = 34, Visible = false };
-    private readonly Button _btnInspector = new() { Text = "Ispettore", Width = 92, Height = 34 };
-    private readonly Button _btnTheme = new() { Text = "Tema", Width = 76, Height = 34 };
+    // Header
+    private readonly Panel _headerPanel = new() { Dock = DockStyle.Top };
+    private readonly Panel _appIconBox = new() { BackColor = Color.Transparent, AccessibleName = "Logo TriliumREA" };
+    private readonly Label _brandLabel = new() { Text = "TriliumREA", AutoSize = true, BackColor = Color.Transparent, UseMnemonic = false };
+    private readonly Label _versionBadge = new()
+    {
+        Text = "v" + (typeof(MainForm).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0"),
+        BackColor = Color.Transparent,
+        TextAlign = ContentAlignment.MiddleCenter
+    };
 
-    // Main splitters
-    private readonly SplitContainer _outerSplit = new() { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1, SplitterWidth = 4 };
-    private readonly SplitContainer _innerSplit = new() { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel2, SplitterWidth = 4 };
+    private readonly NoreaFluentButton _btnNewNote = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "plus", Text = "Nota", AccessibleName = "Crea nuova nota (Ctrl+N)" };
+    private readonly NoreaFluentButton _btnDaily = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "calendar", Text = "Diario", AccessibleName = "Apri nota giornaliera di oggi (Ctrl+D)" };
+    private readonly NoreaFluentButton _btnImport = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "upload", Text = "Importa", AccessibleName = "Importa file Markdown o testo" };
+    private readonly NoreaFluentButton _btnExport = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "download", Text = "Esporta", AccessibleName = "Esporta nota corrente" };
+    private readonly NoreaFluentButton _btnVault = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "vault", Text = "Vault", AccessibleName = "Gestione archivio vault" };
+    private readonly ContextMenuStrip _vaultMenu = new();
 
-    // Left sidebar
-    private readonly Panel _leftFilterBar = new() { Dock = DockStyle.Top, Height = 42, Padding = new Padding(8, 6, 8, 6) };
-    private readonly Button _btnFilterAll = new() { Text = "Tutte", Width = 72, Height = 30 };
-    private readonly Button _btnFilterPinned = new() { Text = "Fissate", Width = 76, Height = 30 };
-    private readonly Button _btnFilterTrash = new() { Text = "Cestino", Width = 80, Height = 30 };
+    private readonly NoreaSearchBox _searchBox = new()
+    {
+        PlaceholderText = "Cerca note, #tag, type:code (Ctrl+K)...",
+        AccessibleName = "Cerca nel vault"
+    };
+    private readonly NoreaFluentButton _btnInspector = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "sidebar", Text = "Ispettore", IsActive = true, AccessibleName = "Mostra o nascondi ispettore" };
+    private readonly NoreaFluentButton _btnTheme = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "sun", AccessibleName = "Cambia tema chiaro o scuro" };
+
+    // Body 3-card layout
+    private readonly Panel _bodyHost = new() { Dock = DockStyle.Fill };
+
+    // Left sidebar card
+    private readonly NoreaCardPanel _sidebarCard = new() { CornerRadius = 10 };
+    private readonly NoreaFluentButton _btnFilterAll = new() { Kind = NoreaButtonKind.Pill, Text = "Tutte", IsActive = true, AccessibleName = "Mostra tutte le note" };
+    private readonly NoreaFluentButton _btnFilterPinned = new() { Kind = NoreaButtonKind.Pill, Text = "Fissate", AccessibleName = "Filtra note fissate" };
+    private readonly NoreaFluentButton _btnFilterTrash = new() { Kind = NoreaButtonKind.Pill, Text = "Cestino", AccessibleName = "Mostra cestino" };
     private readonly TreeView _tree = new()
     {
-        Dock = DockStyle.Fill,
         BorderStyle = BorderStyle.None,
         HideSelection = false,
         FullRowSelect = true,
         ShowLines = true,
         ShowPlusMinus = true,
-        Indent = 18,
-        ItemHeight = 28
+        AccessibleName = "Albero gerarchico note"
     };
     private readonly ListBox _searchList = new()
     {
-        Dock = DockStyle.Fill,
         BorderStyle = BorderStyle.None,
         Visible = false,
         DrawMode = DrawMode.OwnerDrawFixed,
-        ItemHeight = 52
+        IntegralHeight = false,
+        AccessibleName = "Risultati ricerca note"
     };
     private readonly ContextMenuStrip _treeMenu = new();
 
-    // Center editor
-    private readonly Panel _noteHeader = new() { Dock = DockStyle.Top, Height = 54, Padding = new Padding(14, 9, 14, 9) };
-    private readonly TextBox _titleBox = new() { Dock = DockStyle.Fill };
-    private readonly ComboBox _typeCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 104 };
-    private readonly ComboBox _langCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 106, Visible = false };
-    private readonly Button _btnProtect = new() { Text = "Proteggi", Width = 92, Height = 34 };
-    private readonly Button _btnOpenNotepad = new() { Text = "NotepadREA", Width = 106, Height = 34 };
-    private readonly Button _btnSave = new() { Text = "Salva", Width = 78, Height = 34 };
+    // Center editor card
+    private readonly NoreaCardPanel _centerCard = new() { CornerRadius = 10 };
+    private readonly NoreaCardPanel _titleCard = new() { CornerRadius = 6 };
+    private readonly TextBox _titleBox = new() { BorderStyle = BorderStyle.None, AccessibleName = "Titolo della nota" };
+    private readonly ComboBox _typeCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, AccessibleName = "Tipo nota" };
+    private readonly ComboBox _langCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, Visible = false, AccessibleName = "Linguaggio codice" };
+    private readonly NoreaFluentButton _btnProtect = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "lock", Text = "Proteggi", AccessibleName = "Proteggi, blocca o sblocca nota" };
+    private readonly NoreaFluentButton _btnOpenNotepad = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "doc", Text = "Notepad", AccessibleName = "Apri nota in NotepadREA" };
+    private readonly NoreaFluentButton _btnSave = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "save", Text = "Salva", AccessibleName = "Salva nota (Ctrl+S)" };
 
-    private readonly Panel _attrBar = new() { Dock = DockStyle.Top, Height = 42, Padding = new Padding(14, 6, 14, 6) };
-    private readonly FlowLayoutPanel _attrChips = new() { Dock = DockStyle.Fill, WrapContents = false, AutoScroll = true };
-    private readonly TextBox _attrInput = new() { Width = 190, PlaceholderText = "+#tag o #chiave=val" };
-    private readonly Button _btnAddAttr = new() { Text = "Aggiungi", Width = 84, Height = 28 };
+    private readonly Panel _attrBar = new();
+    private readonly FlowLayoutPanel _attrChips = new() { WrapContents = false, AutoScroll = true };
+    private readonly NoreaCardPanel _attrInputCard = new() { CornerRadius = 6 };
+    private readonly TextBox _attrInput = new() { BorderStyle = BorderStyle.None, PlaceholderText = "+#tag o #k=v", AccessibleName = "Nuovo tag o attributo" };
+    private readonly NoreaFluentButton _btnAddAttr = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "plus", Text = "Tag", AccessibleName = "Aggiungi tag o attributo" };
 
     private readonly TextBox _editor = new()
     {
-        Dock = DockStyle.Fill,
         Multiline = true,
         AcceptsTab = true,
         AcceptsReturn = true,
         ScrollBars = ScrollBars.Vertical,
         BorderStyle = BorderStyle.None,
-        WordWrap = true
+        WordWrap = true,
+        AccessibleName = "Contenuto nota"
     };
-    private readonly Panel _lockedOverlay = new() { Dock = DockStyle.Fill, Visible = false };
-    private readonly Label _lockedLabel = new() { AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Top, Height = 80 };
-    private readonly Button _btnUnlockOverlay = new() { Text = "Sblocca nota protetta", Width = 200, Height = 38 };
 
-    // Right inspector
-    private readonly Panel _inspectorPanel = new() { Dock = DockStyle.Fill, Padding = new Padding(12) };
-    private readonly Label _lblLinksTitle = new() { Text = "Collegamenti & Backlink", Dock = DockStyle.Top, Height = 26 };
-    private readonly ListBox _linksList = new() { Dock = DockStyle.Top, Height = 150, BorderStyle = BorderStyle.FixedSingle };
-    private readonly Label _lblAttrsTitle = new() { Text = "Attributi effettivi", Dock = DockStyle.Top, Height = 28, Padding = new Padding(0, 8, 0, 0) };
-    private readonly ListBox _effectiveAttrsList = new() { Dock = DockStyle.Top, Height = 120, BorderStyle = BorderStyle.FixedSingle };
-    private readonly Label _lblRevTitle = new() { Text = "Cronologia revisioni", Dock = DockStyle.Top, Height = 28, Padding = new Padding(0, 8, 0, 0) };
-    private readonly ListBox _revisionsList = new() { Dock = DockStyle.Top, Height = 130, BorderStyle = BorderStyle.FixedSingle };
-    private readonly Button _btnRestoreRev = new() { Text = "Ripristina revisione", Dock = DockStyle.Top, Height = 34 };
-    private readonly Label _lblMetaTitle = new() { Text = "Metadati", Dock = DockStyle.Top, Height = 28, Padding = new Padding(0, 8, 0, 0) };
-    private readonly Label _lblMetaBody = new() { Dock = DockStyle.Fill, AutoEllipsis = true };
+    private readonly Panel _lockedOverlay = new() { Visible = false };
+    private readonly Panel _lockIconBox = new() { BackColor = Color.Transparent };
+    private readonly Label _lockedTitle = new() { Text = "Nota protetta (AES-256-GCM)", AutoSize = true, UseMnemonic = false };
+    private readonly Label _lockedSub = new() { Text = "Inserisci la password per visualizzare o modificare il contenuto cifrato.", AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, UseMnemonic = false };
+    private readonly NoreaFluentButton _btnUnlockOverlay = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "unlock", Text = "Sblocca nota protetta", AccessibleName = "Sblocca nota protetta con password" };
+
+    // Right inspector card
+    private readonly NoreaCardPanel _inspectorCard = new() { CornerRadius = 10 };
+    private readonly Label _lblLinksTitle = new() { Text = "COLLEGAMENTI & BACKLINK", AutoSize = true, UseMnemonic = false };
+    private readonly ListBox _linksList = MakeInspectorList("Collegamenti e backlink");
+    private readonly Label _lblAttrsTitle = new() { Text = "ATTRIBUTI EFFETTIVI", AutoSize = true, UseMnemonic = false };
+    private readonly ListBox _effectiveAttrsList = MakeInspectorList("Attributi effettivi ed ereditati");
+    private readonly Label _lblRevTitle = new() { Text = "CRONOLOGIA REVISIONI", AutoSize = true, UseMnemonic = false };
+    private readonly ListBox _revisionsList = MakeInspectorList("Cronologia revisioni");
+    private readonly NoreaFluentButton _btnRestoreRev = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "refresh", Text = "Ripristina revisione", AccessibleName = "Ripristina revisione selezionata" };
+    private readonly Label _lblMetaTitle = new() { Text = "METADATI", AutoSize = true, UseMnemonic = false };
+    private readonly Label _lblMetaBody = new() { AutoSize = false, UseMnemonic = false };
 
     // Status bar
-    private readonly StatusStrip _statusStrip = new() { SizingGrip = false };
-    private readonly ToolStripStatusLabel _statusMain = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
-    private readonly ToolStripStatusLabel _statusCounts = new();
-    private readonly ToolStripStatusLabel _statusVault = new();
+    private readonly Panel _statusBar = new() { Dock = DockStyle.Bottom };
+    private readonly Label _statusMain = new() { AutoSize = false, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
+    private readonly Label _statusRight = new() { AutoSize = false, TextAlign = ContentAlignment.MiddleRight, UseMnemonic = false };
 
     private readonly System.Windows.Forms.Timer _autosaveTimer = new() { Interval = 1500 };
 
+    // Fonts
+    private readonly Font _brandFont = NoreaStyles.CreateUiFont(11.8f, FontStyle.Bold);
+    private readonly Font _badgeFont = NoreaStyles.CreateDataFont(7.6f, FontStyle.Bold);
+    private readonly Font _btnFont = NoreaStyles.CreateUiFont(8.7f, FontStyle.Bold);
+    private readonly Font _pillFont = NoreaStyles.CreateUiFont(7.9f, FontStyle.Bold);
+    private readonly Font _sectionFont = NoreaStyles.CreateDataFont(7.7f, FontStyle.Bold);
+    private readonly Font _titleFont = NoreaStyles.CreateUiFont(11.8f, FontStyle.Bold);
+    private readonly Font _itemFont = NoreaStyles.CreateUiFont(8.8f, FontStyle.Regular);
+    private readonly Font _monoFont = NoreaStyles.CreateDataFont(8.6f, FontStyle.Regular);
+    private readonly Font _metaFont = NoreaStyles.CreateUiFont(8.3f, FontStyle.Regular);
+
+    // Internal test accessors
+    internal bool? HighContrastOverride { get; set; }
+    internal NoreaPalette CurrentPalette => _palette;
+    internal NoteNode? CurrentNote => _currentNote;
+    internal string VaultFilePath => _store.VaultFilePath;
+    internal bool IsLockedOverlayVisible => _lockedOverlay.Visible;
+    internal bool IsInspectorVisible => _inspectorVisible;
+    internal string EditorText { get => _editor.Text; set => _editor.Text = value; }
+    internal string TitleText { get => _titleBox.Text; set => _titleBox.Text = value; }
+    internal NoreaSearchBox SearchBoxControl => _searchBox;
+    internal NoreaCardPanel SidebarCard => _sidebarCard;
+    internal NoreaCardPanel CenterCard => _centerCard;
+    internal NoreaCardPanel InspectorCard => _inspectorCard;
+    internal NoreaFluentButton NewNoteButton => _btnNewNote;
+    internal NoreaFluentButton VaultButton => _btnVault;
+    internal NoreaFluentButton ProtectButton => _btnProtect;
+    internal NoreaFluentButton SaveButton => _btnSave;
+    internal NoreaFluentButton ThemeButton => _btnTheme;
+
     public MainForm(string? vaultPath = null, string? initialQuery = null)
+        : this(vaultPath, initialQuery, initialPalette: null)
+    {
+    }
+
+    internal MainForm(string? vaultPath, string? initialQuery, NoreaPalette? initialPalette = null)
     {
         _store = new NoteVaultStore(vaultPath);
-        _palette = NoreaStyles.CurrentPalette;
+        _basePalette = initialPalette ?? NoreaStyles.CurrentPalette;
+        _palette = NoreaFluentChrome.ResolvePalette(_basePalette, HighContrastOverride);
 
         Text = "TriliumREA — Knowledge Base Gerarchica";
-        Size = new Size(1340, 820);
-        MinimumSize = new Size(980, 620);
-        StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        DoubleBuffered = true;
         KeyPreview = true;
+        StartPosition = FormStartPosition.CenterScreen;
+
+        var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
+        Size = new Size(Math.Min(S(1340), wa.Width - 40), Math.Min(S(820), wa.Height - 40));
+        MinimumSize = new Size(Math.Min(S(980), wa.Width - 60), Math.Min(S(620), wa.Height - 60));
 
         try
         {
@@ -129,133 +191,156 @@ internal sealed class MainForm : Form
         RebuildTree();
 
         if (!string.IsNullOrWhiteSpace(initialQuery))
-        {
             _searchBox.Text = initialQuery;
-        }
         else
-        {
             SelectFirstVisibleNote();
-        }
+
+        LayoutChrome();
+        HandleCreated += (_, _) => NoreaFluentChrome.ApplyWindows11Frame(this, _palette);
+        Resize += (_, _) => LayoutChrome();
     }
+
+    private int S(int px) => (int)Math.Round(px * (DeviceDpi / 96f));
+
+    private static ListBox MakeInspectorList(string accessibleName) => new()
+    {
+        BorderStyle = BorderStyle.None,
+        DrawMode = DrawMode.OwnerDrawFixed,
+        IntegralHeight = false,
+        AccessibleName = accessibleName
+    };
 
     private void BuildLayout()
     {
-        // Top bar
-        var topLeft = new FlowLayoutPanel
+        // Header
+        _headerPanel.Paint += (_, e) =>
         {
-            Dock = DockStyle.Left,
-            Width = 430,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Padding = Padding.Empty
+            using var pen = new Pen(_palette.Border, 1f);
+            e.Graphics.DrawLine(pen, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
         };
-        topLeft.Controls.AddRange([_btnNewNote, _btnDaily, _btnImport, _btnExport]);
-
-        var topRight = new FlowLayoutPanel
+        _appIconBox.Paint += (_, e) =>
+            NoreaFluentChrome.DrawVectorAppIcon(e.Graphics, new RectangleF(0, 0, _appIconBox.Width, _appIconBox.Height), "knowledge", "#435BD2", _palette.IsDark);
+        _brandLabel.Font = _brandFont;
+        _versionBadge.Font = _badgeFont;
+        _versionBadge.Paint += (_, e) =>
         {
-            Dock = DockStyle.Right,
-            Width = 530,
-            FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false,
-            Padding = Padding.Empty
+            NoreaFluentChrome.ConfigureGraphics(e.Graphics);
+            NoreaFluentChrome.DrawPill(e.Graphics, _versionBadge.Text, new RectangleF(0.5f, 0.5f, _versionBadge.Width - 1.5f, _versionBadge.Height - 1.5f), _palette.BadgeBg, _palette.BadgeFg, _badgeFont);
         };
-        topRight.Controls.AddRange([_btnTheme, _btnInspector, _btnClearSearch, _searchBox]);
 
-        _topBar.Controls.Add(topRight);
-        _topBar.Controls.Add(topLeft);
+        foreach (var b in new[] { _btnNewNote, _btnDaily, _btnImport, _btnExport, _btnVault, _btnInspector, _btnTheme, _btnProtect, _btnOpenNotepad, _btnSave, _btnAddAttr, _btnUnlockOverlay, _btnRestoreRev })
+            b.Font = _btnFont;
 
-        // Left sidebar
-        var filterFlow = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false
-        };
-        filterFlow.Controls.AddRange([_btnFilterAll, _btnFilterPinned, _btnFilterTrash]);
-        _leftFilterBar.Controls.Add(filterFlow);
+        foreach (var b in new[] { _btnFilterAll, _btnFilterPinned, _btnFilterTrash })
+            b.Font = _pillFont;
 
-        _outerSplit.Panel1.Controls.Add(_searchList);
-        _outerSplit.Panel1.Controls.Add(_tree);
-        _outerSplit.Panel1.Controls.Add(_leftFilterBar);
+        _searchBox.Font = NoreaStyles.CreateUiFont(9f);
 
-        // Center note header
+        _headerPanel.Controls.AddRange([
+            _appIconBox, _brandLabel, _versionBadge,
+            _btnNewNote, _btnDaily, _btnImport, _btnExport, _btnVault,
+            _searchBox, _btnInspector, _btnTheme
+        ]);
+
+        // Sidebar Card
+        _tree.Indent = S(18);
+        _tree.ItemHeight = S(27);
+        _searchList.ItemHeight = S(52);
+        _tree.ContextMenuStrip = _treeMenu;
+        _sidebarCard.Controls.AddRange([_btnFilterAll, _btnFilterPinned, _btnFilterTrash, _tree, _searchList]);
+
+        // Center Editor Card
         _typeCombo.Items.AddRange(["Testo", "Codice", "Cartella", "Diario"]);
         _langCombo.Items.AddRange(["plaintext", "csharp", "powershell", "python", "json", "sql", "xml", "html", "javascript", "markdown"]);
+        _typeCombo.Font = NoreaStyles.CreateUiFont(8.8f);
+        _langCombo.Font = NoreaStyles.CreateUiFont(8.8f);
+        _titleBox.Font = _titleFont;
+        _titleCard.Controls.Add(_titleBox);
 
-        var headerRight = new FlowLayoutPanel
+        _attrInput.Font = _monoFont;
+        _attrInputCard.Controls.Add(_attrInput);
+        _attrBar.Controls.AddRange([_attrChips, _attrInputCard, _btnAddAttr]);
+        _attrBar.Paint += (_, e) =>
         {
-            Dock = DockStyle.Right,
-            AutoSize = true,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Padding = new Padding(8, 0, 0, 0)
+            using var pen = new Pen(_palette.Border, 1f);
+            e.Graphics.DrawLine(pen, 0, 0, _attrBar.Width, 0);
+            e.Graphics.DrawLine(pen, 0, _attrBar.Height - 1, _attrBar.Width, _attrBar.Height - 1);
         };
-        headerRight.Controls.AddRange([_typeCombo, _langCombo, _btnProtect, _btnOpenNotepad, _btnSave]);
-        _noteHeader.Controls.Add(_titleBox);
-        _noteHeader.Controls.Add(headerRight);
-
-        // Attribute bar
-        var attrRight = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Right,
-            Width = 290,
-            FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false
-        };
-        attrRight.Controls.AddRange([_btnAddAttr, _attrInput]);
-        _attrBar.Controls.Add(_attrChips);
-        _attrBar.Controls.Add(attrRight);
 
         // Locked overlay
-        var lockCenter = new Panel { Dock = DockStyle.Fill };
-        _lockedLabel.Text = "Questa nota è protetta con cifratura AES-256-GCM.\nInserisci la password per visualizzarla o modificarla.";
-        _btnUnlockOverlay.Anchor = AnchorStyles.None;
-        lockCenter.Controls.Add(_btnUnlockOverlay);
-        lockCenter.Resize += (_, _) =>
+        _lockIconBox.Paint += (_, e) =>
+            NoreaFluentChrome.DrawGlyphIcon(e.Graphics, new RectangleF(0, 0, _lockIconBox.Width, _lockIconBox.Height), "lock", _palette.BrandBlue, 2.2f * (DeviceDpi / 96f));
+        _lockedTitle.Font = NoreaStyles.CreateUiFont(13f, FontStyle.Bold);
+        _lockedSub.Font = NoreaStyles.CreateUiFont(9.4f);
+        _lockedOverlay.Controls.AddRange([_lockIconBox, _lockedTitle, _lockedSub, _btnUnlockOverlay]);
+        _lockedOverlay.Resize += (_, _) => LayoutLockedOverlay();
+
+        _centerCard.Controls.AddRange([_titleCard, _typeCombo, _langCombo, _btnProtect, _btnOpenNotepad, _btnSave, _attrBar, _editor, _lockedOverlay]);
+
+        // Right Inspector Card
+        foreach (var lbl in new[] { _lblLinksTitle, _lblAttrsTitle, _lblRevTitle, _lblMetaTitle })
+            lbl.Font = _sectionFont;
+        _lblMetaBody.Font = _metaFont;
+
+        foreach (var list in new[] { _linksList, _effectiveAttrsList, _revisionsList })
         {
-            _btnUnlockOverlay.Location = new Point(
-                Math.Max(12, (lockCenter.Width - _btnUnlockOverlay.Width) / 2),
-                Math.Max(12, (lockCenter.Height - _btnUnlockOverlay.Height) / 3));
+            list.ItemHeight = S(24);
+            list.DrawItem += (s, e) => DrawInspectorItem(e, (ListBox)s!);
+        }
+
+        _inspectorCard.Controls.AddRange([
+            _lblLinksTitle, _linksList,
+            _lblAttrsTitle, _effectiveAttrsList,
+            _lblRevTitle, _revisionsList, _btnRestoreRev,
+            _lblMetaTitle, _lblMetaBody
+        ]);
+
+        _bodyHost.Controls.AddRange([_sidebarCard, _centerCard, _inspectorCard]);
+
+        // Status Bar
+        _statusMain.Font = _metaFont;
+        _statusRight.Font = _metaFont;
+        _statusBar.Paint += (_, e) =>
+        {
+            NoreaFluentChrome.ConfigureGraphics(e.Graphics);
+            using var pen = new Pen(_palette.Border, 1f);
+            e.Graphics.DrawLine(pen, 0, 0, _statusBar.Width, 0);
+            Color dotCol = _dirty ? _palette.StatusAmber : _palette.StatusGreen;
+            using var dot = new SolidBrush(dotCol);
+            float d = 7f * (DeviceDpi / 96f);
+            e.Graphics.FillEllipse(dot, S(16), (_statusBar.Height - d) / 2f, d, d);
         };
-        _lockedOverlay.Controls.Add(lockCenter);
-        _lockedOverlay.Controls.Add(_lockedLabel);
+        _statusBar.Controls.AddRange([_statusMain, _statusRight]);
 
-        var editorHost = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16, 12, 16, 12) };
-        editorHost.Controls.Add(_lockedOverlay);
-        editorHost.Controls.Add(_editor);
-
-        _innerSplit.Panel1.Controls.Add(editorHost);
-        _innerSplit.Panel1.Controls.Add(_attrBar);
-        _innerSplit.Panel1.Controls.Add(_noteHeader);
-
-        // Right inspector (add in reverse order for DockStyle.Top stacking)
-        _inspectorPanel.Controls.Add(_lblMetaBody);
-        _inspectorPanel.Controls.Add(_lblMetaTitle);
-        _inspectorPanel.Controls.Add(_btnRestoreRev);
-        _inspectorPanel.Controls.Add(_revisionsList);
-        _inspectorPanel.Controls.Add(_lblRevTitle);
-        _inspectorPanel.Controls.Add(_effectiveAttrsList);
-        _inspectorPanel.Controls.Add(_lblAttrsTitle);
-        _inspectorPanel.Controls.Add(_linksList);
-        _inspectorPanel.Controls.Add(_lblLinksTitle);
-        _innerSplit.Panel2.Controls.Add(_inspectorPanel);
-
-        _outerSplit.Panel2.Controls.Add(_innerSplit);
-
-        // Status strip
-        _statusStrip.Items.AddRange([_statusMain, _statusCounts, _statusVault]);
-
-        Controls.Add(_outerSplit);
-        Controls.Add(_topBar);
-        Controls.Add(_statusStrip);
+        Controls.Add(_bodyHost);
+        Controls.Add(_headerPanel);
+        Controls.Add(_statusBar);
 
         BuildTreeContextMenu();
+    }
 
-        Shown += (_, _) =>
+    private void DrawInspectorItem(DrawItemEventArgs e, ListBox list)
+    {
+        if (e.Index < 0 || e.Index >= list.Items.Count) return;
+        bool selected = (e.State & DrawItemState.Selected) != 0;
+        float s = DeviceDpi / 96f;
+        var g = e.Graphics;
+        NoreaFluentChrome.ConfigureGraphics(g);
+
+        using (var bg = new SolidBrush(_palette.PanelBg))
+            g.FillRectangle(bg, e.Bounds);
+
+        if (selected)
         {
-            _outerSplit.SplitterDistance = 285;
-            _innerSplit.SplitterDistance = Math.Max(420, _innerSplit.Width - 280);
-        };
+            var r = new RectangleF(e.Bounds.X + 1, e.Bounds.Y + 1, e.Bounds.Width - 2, e.Bounds.Height - 2);
+            using var path = GraphicsHelper.RoundRect(r, 5f * s);
+            using var sb = new SolidBrush(_palette.CardSelectedBg);
+            g.FillPath(sb, path);
+        }
+
+        string text = list.Items[e.Index]?.ToString() ?? "";
+        var tr = new Rectangle(e.Bounds.X + (int)(8 * s), e.Bounds.Y, Math.Max(20, e.Bounds.Width - (int)(12 * s)), e.Bounds.Height);
+        TextRenderer.DrawText(g, text, _itemFont, tr, selected ? _palette.TextPrimary : _palette.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
     private void BuildTreeContextMenu()
@@ -275,28 +360,45 @@ internal sealed class MainForm : Form
         _treeMenu.Items.Add("Elimina / Sposta nel cestino", null, (_, _) => DeleteSelectedNote());
         _treeMenu.Items.Add("Ripristina dal cestino", null, (_, _) => RestoreSelectedNote());
         _treeMenu.Items.Add("Svuota cestino", null, (_, _) => EmptyTrash());
-        _tree.ContextMenuStrip = _treeMenu;
+        _treeMenu.Opening += (_, _) => NoreaFluentChrome.ApplyMenuTheme(_treeMenu, _palette);
+    }
+
+    private void ShowVaultMenu()
+    {
+        _vaultMenu.Items.Clear();
+        _vaultMenu.Items.Add("Apri vault esistente...", null, (_, _) => OpenExistingVaultDialog());
+        _vaultMenu.Items.Add("Crea nuovo vault...", null, (_, _) => CreateNewVaultDialog());
+        _vaultMenu.Items.Add("Mostra cartella del vault", null, (_, _) =>
+        {
+            string? dir = Path.GetDirectoryName(_store.VaultFilePath);
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{_store.VaultFilePath}\"") { UseShellExecute = true });
+        });
+        _vaultMenu.Items.Add(new ToolStripSeparator());
+        _vaultMenu.Items.Add("Blocca tutte le note protette", null, (_, _) => LockAllProtectedNotes());
+        NoreaFluentChrome.ApplyMenuTheme(_vaultMenu, _palette);
+        _vaultMenu.Show(_btnVault, new Point(0, _btnVault.Height));
     }
 
     private void WireEvents()
     {
-        _btnNewNote.Click += (_, _) => CreateNewNote(asChild: true);
-        _btnDaily.Click += (_, _) => OpenTodayNote();
-        _btnImport.Click += (_, _) => ImportFile();
-        _btnExport.Click += (_, _) => ExportCurrentNote(includeSubtree: false);
-        _btnInspector.Click += (_, _) => _innerSplit.Panel2Collapsed = !_innerSplit.Panel2Collapsed;
-        _btnTheme.Click += (_, _) =>
+        _btnNewNote.Clicked += (_, _) => CreateNewNote(asChild: true);
+        _btnDaily.Clicked += (_, _) => OpenTodayNote();
+        _btnImport.Clicked += (_, _) => ImportFile();
+        _btnExport.Clicked += (_, _) => ExportCurrentNote(includeSubtree: false);
+        _btnVault.Clicked += (_, _) => ShowVaultMenu();
+        _btnInspector.Clicked += (_, _) => ToggleInspector();
+        _btnTheme.Clicked += (_, _) =>
         {
-            _palette = _palette.IsDark ? NoreaStyles.Light : NoreaStyles.Dark;
+            _basePalette = _palette.IsDark ? NoreaStyles.Light : NoreaStyles.Dark;
             ApplyTheme();
         };
 
-        _btnFilterAll.Click += (_, _) => SetSidebarMode("all");
-        _btnFilterPinned.Click += (_, _) => SetSidebarMode("pinned");
-        _btnFilterTrash.Click += (_, _) => SetSidebarMode("trash");
+        _btnFilterAll.Clicked += (_, _) => SetSidebarMode("all");
+        _btnFilterPinned.Clicked += (_, _) => SetSidebarMode("pinned");
+        _btnFilterTrash.Clicked += (_, _) => SetSidebarMode("trash");
 
-        _searchBox.TextChanged += (_, _) => UpdateSearchView();
-        _btnClearSearch.Click += (_, _) => { _searchBox.Clear(); _searchBox.Focus(); };
+        _searchBox.QueryChanged += (_, _) => UpdateSearchView();
         _searchList.SelectedIndexChanged += (_, _) =>
         {
             if (_searchList.SelectedItem is NoteSearchHit hit)
@@ -322,6 +424,7 @@ internal sealed class MainForm : Form
             if (_loadingNote || _currentNote == null) return;
             _langCombo.Visible = _typeCombo.SelectedIndex == 1;
             ApplyEditorFont();
+            LayoutCenterCard();
             MarkDirty();
             SaveCurrentNote(recordRevision: false);
         };
@@ -332,12 +435,12 @@ internal sealed class MainForm : Form
             SaveCurrentNote(recordRevision: false);
         };
 
-        _btnSave.Click += (_, _) => SaveCurrentNote(recordRevision: true);
-        _btnProtect.Click += (_, _) => ToggleProtection();
-        _btnUnlockOverlay.Click += (_, _) => UnlockCurrentNote();
-        _btnOpenNotepad.Click += (_, _) => OpenCurrentInNotepad();
+        _btnSave.Clicked += (_, _) => SaveCurrentNote(recordRevision: true);
+        _btnProtect.Clicked += (_, _) => ShowProtectAction();
+        _btnUnlockOverlay.Clicked += (_, _) => UnlockCurrentNote();
+        _btnOpenNotepad.Clicked += (_, _) => OpenCurrentInNotepad();
 
-        _btnAddAttr.Click += (_, _) => AddAttributeFromInput();
+        _btnAddAttr.Clicked += (_, _) => AddAttributeFromInput();
         _attrInput.KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Enter)
@@ -352,7 +455,7 @@ internal sealed class MainForm : Form
             if (_linksList.SelectedItem is LinkItem item)
                 SelectNoteById(item.NoteId);
         };
-        _btnRestoreRev.Click += (_, _) => RestoreSelectedRevision();
+        _btnRestoreRev.Clicked += (_, _) => RestoreSelectedRevision();
 
         _autosaveTimer.Tick += (_, _) =>
         {
@@ -382,119 +485,284 @@ internal sealed class MainForm : Form
         else if (e.Control && (e.KeyCode == Keys.K || e.KeyCode == Keys.P))
         {
             e.SuppressKeyPress = true;
-            _searchBox.Focus();
-            _searchBox.SelectAll();
+            _searchBox.FocusInput();
         }
         else if (e.Control && e.KeyCode == Keys.S)
         {
             e.SuppressKeyPress = true;
             SaveCurrentNote(recordRevision: true);
         }
-        else if (e.KeyCode == Keys.F2 && !_titleBox.Focused && !_editor.Focused && !_searchBox.Focused)
+        else if (e.KeyCode == Keys.F2 && !_titleBox.Focused && !_editor.Focused && !_searchBox.InnerTextBox.Focused)
         {
             e.SuppressKeyPress = true;
             RenameSelectedNote();
         }
     }
 
-    private void ApplyTheme()
+    internal void ToggleInspector()
     {
-        NoreaStyles.ApplyForm(this, _palette);
+        _inspectorVisible = !_inspectorVisible;
+        _btnInspector.IsActive = _inspectorVisible;
+        _inspectorCard.Visible = _inspectorVisible;
+        LayoutChrome();
+    }
 
-        _topBar.BackColor = _palette.HeaderBg;
-        _leftFilterBar.BackColor = _palette.PanelBg;
-        _outerSplit.BackColor = _palette.Border;
-        _innerSplit.BackColor = _palette.Border;
-        _outerSplit.Panel1.BackColor = _palette.PanelBg;
-        _innerSplit.Panel1.BackColor = _palette.CardBg;
-        _innerSplit.Panel2.BackColor = _palette.PanelBg;
-        _inspectorPanel.BackColor = _palette.PanelBg;
-        _noteHeader.BackColor = _palette.HeaderBg;
-        _attrBar.BackColor = _palette.PanelBg;
-        _lockedOverlay.BackColor = _palette.CardBg;
+    internal void ApplyTheme(NoreaPalette? explicitPalette = null)
+    {
+        if (explicitPalette is not null) _basePalette = explicitPalette;
+        _palette = NoreaFluentChrome.ResolvePalette(_basePalette, HighContrastOverride);
+        NoreaFluentChrome.ApplyWindows11Frame(this, _palette);
 
-        NoreaStyles.StyleButton(_btnNewNote, _palette, NoreaButtonStyle.Primary);
-        NoreaStyles.StyleButton(_btnDaily, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnImport, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnExport, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnClearSearch, _palette, NoreaButtonStyle.Quiet);
-        NoreaStyles.StyleButton(_btnInspector, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnTheme, _palette, NoreaButtonStyle.Secondary);
+        SuspendLayout();
+        BackColor = _palette.Bg;
+        ForeColor = _palette.TextPrimary;
+
+        _headerPanel.BackColor = _palette.HeaderBg;
+        _brandLabel.ForeColor = _palette.TextPrimary;
+        _searchBox.ApplyPalette(_palette);
+
+        foreach (var b in new[] { _btnNewNote, _btnDaily, _btnImport, _btnExport, _btnVault, _btnInspector, _btnTheme, _btnFilterAll, _btnFilterPinned, _btnFilterTrash, _btnProtect, _btnOpenNotepad, _btnSave, _btnAddAttr, _btnUnlockOverlay, _btnRestoreRev })
+            b.ApplyPalette(_palette);
+
+        _btnTheme.IconGlyph = _palette.IsDark ? "sun" : "moon";
         _btnTheme.Text = _palette.IsDark ? "Chiaro" : "Scuro";
+        _btnTheme.AccessibleName = _palette.IsDark ? "Passa al tema chiaro" : "Passa al tema scuro";
 
-        UpdateFilterButtonStyles();
-
-        NoreaStyles.StyleInput(_searchBox, _palette);
-        NoreaStyles.StyleInput(_titleBox, _palette);
-        _titleBox.Font = NoreaStyles.CreateUiFont(13f, FontStyle.Bold);
-        NoreaStyles.StyleInput(_typeCombo, _palette);
-        NoreaStyles.StyleInput(_langCombo, _palette);
-        NoreaStyles.StyleInput(_attrInput, _palette, monospace: true);
-
-        NoreaStyles.StyleButton(_btnProtect, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnOpenNotepad, _palette, NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnSave, _palette, NoreaButtonStyle.Primary);
-        NoreaStyles.StyleButton(_btnAddAttr, _palette, NoreaButtonStyle.Secondary);
-        _btnAddAttr.MinimumSize = new Size(0, 28);
-        NoreaStyles.StyleButton(_btnUnlockOverlay, _palette, NoreaButtonStyle.Primary);
-        NoreaStyles.StyleButton(_btnRestoreRev, _palette, NoreaButtonStyle.Secondary);
-
+        _bodyHost.BackColor = _palette.Bg;
+        _sidebarCard.ApplyPalette(_palette, usePanelBg: true);
         _tree.BackColor = _palette.PanelBg;
         _tree.ForeColor = _palette.TextPrimary;
         _tree.LineColor = _palette.BorderStrong;
-        _tree.Font = NoreaStyles.CreateUiFont(9.5f);
+        _tree.Font = NoreaStyles.CreateUiFont(9.2f);
+        NoreaFluentChrome.ApplyDarkScrollbars(_tree, _palette.IsDark);
 
         _searchList.BackColor = _palette.PanelBg;
         _searchList.ForeColor = _palette.TextPrimary;
+        NoreaFluentChrome.ApplyDarkScrollbars(_searchList, _palette.IsDark);
+
+        _centerCard.ApplyPalette(_palette);
+        _titleCard.FillColor = _palette.InputBg;
+        _titleCard.BorderColor = _palette.BorderStrong;
+        _titleBox.BackColor = _palette.InputBg;
+        _titleBox.ForeColor = _palette.TextPrimary;
+
+        foreach (var cb in new[] { _typeCombo, _langCombo })
+        {
+            cb.BackColor = _palette.InputBg;
+            cb.ForeColor = _palette.TextPrimary;
+        }
+
+        _attrBar.BackColor = _palette.CardBg;
+        _attrChips.BackColor = _palette.CardBg;
+        _attrInputCard.FillColor = _palette.InputBg;
+        _attrInputCard.BorderColor = _palette.BorderStrong;
+        _attrInput.BackColor = _palette.InputBg;
+        _attrInput.ForeColor = _palette.TextPrimary;
 
         _editor.BackColor = _palette.CardBg;
         _editor.ForeColor = _palette.TextPrimary;
+        NoreaFluentChrome.ApplyDarkScrollbars(_editor, _palette.IsDark);
         ApplyEditorFont();
 
-        NoreaStyles.StyleLabel(_lockedLabel, _palette, heading: true);
-        NoreaStyles.StyleLabel(_lblLinksTitle, _palette, heading: true);
-        NoreaStyles.StyleLabel(_lblAttrsTitle, _palette, heading: true);
-        NoreaStyles.StyleLabel(_lblRevTitle, _palette, heading: true);
-        NoreaStyles.StyleLabel(_lblMetaTitle, _palette, heading: true);
-        NoreaStyles.StyleLabel(_lblMetaBody, _palette, muted: true);
+        _lockedOverlay.BackColor = _palette.CardBg;
+        _lockedTitle.BackColor = _palette.CardBg;
+        _lockedTitle.ForeColor = _palette.TextPrimary;
+        _lockedSub.BackColor = _palette.CardBg;
+        _lockedSub.ForeColor = _palette.TextSecondary;
 
-        StyleListBox(_linksList);
-        StyleListBox(_effectiveAttrsList);
-        StyleListBox(_revisionsList);
+        _inspectorCard.ApplyPalette(_palette, usePanelBg: true);
+        foreach (var lbl in new[] { _lblLinksTitle, _lblAttrsTitle, _lblRevTitle, _lblMetaTitle })
+        {
+            lbl.BackColor = _palette.PanelBg;
+            lbl.ForeColor = _palette.TextMuted;
+        }
+        _lblMetaBody.BackColor = _palette.PanelBg;
+        _lblMetaBody.ForeColor = _palette.TextSecondary;
+        foreach (var list in new[] { _linksList, _effectiveAttrsList, _revisionsList })
+        {
+            list.BackColor = _palette.PanelBg;
+            list.ForeColor = _palette.TextPrimary;
+            NoreaFluentChrome.ApplyDarkScrollbars(list, _palette.IsDark);
+            list.Invalidate();
+        }
 
-        NoreaStyles.StyleStatusStrip(_statusStrip, _palette);
+        _statusBar.BackColor = _palette.HeaderBg;
+        _statusMain.BackColor = _palette.HeaderBg;
+        _statusMain.ForeColor = _palette.TextSecondary;
+        _statusRight.BackColor = _palette.HeaderBg;
+        _statusRight.ForeColor = _palette.TextMuted;
+
         RebuildAttributeChips();
+        ResumeLayout(true);
+        Invalidate(true);
     }
 
-    private void StyleListBox(ListBox box)
+    private void LayoutChrome()
     {
-        box.BackColor = _palette.InputBg;
-        box.ForeColor = _palette.TextPrimary;
-        box.Font = NoreaStyles.CreateUiFont(9f);
+        if (_relayouting) return;
+        _relayouting = true;
+        try
+        {
+            int padX = S(16);
+            int headerH = S(56);
+            _headerPanel.Height = headerH;
+            int btnH = S(32);
+            int by = (headerH - btnH) / 2;
+            int gap = S(6);
+
+            _appIconBox.Bounds = new Rectangle(padX, (headerH - S(26)) / 2, S(26), S(26));
+            _brandLabel.Location = new Point(_appIconBox.Right + S(10), (headerH - _brandLabel.Height) / 2);
+
+            var badgeSz = TextRenderer.MeasureText(_versionBadge.Text, _badgeFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            _versionBadge.Bounds = new Rectangle(_brandLabel.Right + S(8), (headerH - S(20)) / 2, badgeSz.Width + S(14), S(20));
+
+            int lx = _versionBadge.Right + S(16);
+            _btnNewNote.Bounds = new Rectangle(lx, by, S(78), btnH); lx = _btnNewNote.Right + gap;
+            _btnDaily.Bounds = new Rectangle(lx, by, S(82), btnH); lx = _btnDaily.Right + gap;
+            _btnImport.Bounds = new Rectangle(lx, by, S(86), btnH); lx = _btnImport.Right + gap;
+            _btnExport.Bounds = new Rectangle(lx, by, S(86), btnH); lx = _btnExport.Right + gap;
+            _btnVault.Bounds = new Rectangle(lx, by, S(76), btnH);
+
+            int rx = _headerPanel.ClientSize.Width - padX;
+            _btnTheme.Bounds = new Rectangle(rx - S(86), by, S(86), btnH); rx = _btnTheme.Left - gap;
+            _btnInspector.Bounds = new Rectangle(rx - S(98), by, S(98), btnH); rx = _btnInspector.Left - S(10);
+
+            int searchLeft = _btnVault.Right + S(14);
+            int searchAvail = Math.Max(S(110), rx - searchLeft);
+            int searchW = Math.Min(S(310), searchAvail);
+            _searchBox.Bounds = new Rectangle(rx - searchW, by, searchW, btnH);
+
+            // Status bar
+            _statusBar.Height = S(30);
+            _statusRight.Bounds = new Rectangle(_statusBar.ClientSize.Width - padX - S(300), 0, S(300), _statusBar.Height);
+            _statusMain.Bounds = new Rectangle(S(30), 0, Math.Max(80, _statusRight.Left - S(42)), _statusBar.Height);
+
+            // Body 3-card layout
+            int outerPad = S(14);
+            int colGap = S(12);
+            int innerH = Math.Max(S(220), _bodyHost.ClientSize.Height - outerPad * 2);
+            int sideW = Math.Min(S(276), Math.Max(S(220), _bodyHost.ClientSize.Width / 5));
+            int inspW = _inspectorVisible ? Math.Min(S(278), Math.Max(S(220), _bodyHost.ClientSize.Width / 5)) : 0;
+
+            _sidebarCard.Bounds = new Rectangle(outerPad, outerPad, sideW, innerH);
+            LayoutSidebarCard();
+
+            int centerX = _sidebarCard.Right + colGap;
+            int centerW = Math.Max(S(320), _bodyHost.ClientSize.Width - centerX - outerPad - (_inspectorVisible ? inspW + colGap : 0));
+            _centerCard.Bounds = new Rectangle(centerX, outerPad, centerW, innerH);
+            LayoutCenterCard();
+
+            if (_inspectorVisible)
+            {
+                _inspectorCard.Bounds = new Rectangle(_centerCard.Right + colGap, outerPad, inspW, innerH);
+                LayoutInspectorCard();
+            }
+        }
+        finally
+        {
+            _relayouting = false;
+        }
+    }
+
+    private void LayoutSidebarCard()
+    {
+        int pad = S(10);
+        int ph = S(28);
+        int gap = S(5);
+        int x = pad;
+        foreach (var btn in new[] { _btnFilterAll, _btnFilterPinned, _btnFilterTrash })
+        {
+            var sz = TextRenderer.MeasureText(btn.Text, _pillFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            int w = Math.Max(S(58), sz.Width + S(18));
+            btn.Bounds = new Rectangle(x, pad, w, ph);
+            x += w + gap;
+        }
+
+        int listTop = pad + ph + S(10);
+        var listBounds = new Rectangle(S(8), listTop, Math.Max(40, _sidebarCard.Width - S(16)), Math.Max(40, _sidebarCard.Height - listTop - S(10)));
+        _tree.Bounds = listBounds;
+        _searchList.Bounds = listBounds;
+    }
+
+    private void LayoutCenterCard()
+    {
+        int pad = S(14);
+        int w = _centerCard.Width;
+        int btnH = S(32);
+        int topY = S(12);
+
+        int rx = w - pad;
+        _btnSave.Bounds = new Rectangle(rx - S(78), topY, S(78), btnH); rx = _btnSave.Left - S(6);
+        _btnOpenNotepad.Bounds = new Rectangle(rx - S(94), topY, S(94), btnH); rx = _btnOpenNotepad.Left - S(6);
+        _btnProtect.Bounds = new Rectangle(rx - S(94), topY, S(94), btnH); rx = _btnProtect.Left - S(6);
+        if (_langCombo.Visible)
+        {
+            _langCombo.Bounds = new Rectangle(rx - S(94), topY + S(3), S(94), S(26));
+            rx = _langCombo.Left - S(6);
+        }
+        _typeCombo.Bounds = new Rectangle(rx - S(82), topY + S(3), S(82), S(26)); rx = _typeCombo.Left - S(10);
+
+        _titleCard.Bounds = new Rectangle(pad, topY, Math.Max(80, rx - pad), btnH);
+        _titleBox.Bounds = new Rectangle(S(10), (_titleCard.Height - _titleBox.PreferredHeight) / 2, Math.Max(40, _titleCard.Width - S(20)), _titleBox.PreferredHeight);
+
+        int attrY = topY + btnH + S(10);
+        int attrH = S(40);
+        _attrBar.Bounds = new Rectangle(2, attrY, Math.Max(40, w - 4), attrH);
+        _btnAddAttr.Bounds = new Rectangle(_attrBar.Width - S(14) - S(68), (attrH - S(28)) / 2, S(68), S(28));
+        _attrInputCard.Bounds = new Rectangle(_btnAddAttr.Left - S(6) - S(148), (attrH - S(28)) / 2, S(148), S(28));
+        _attrInput.Bounds = new Rectangle(S(8), (_attrInputCard.Height - _attrInput.PreferredHeight) / 2, Math.Max(30, _attrInputCard.Width - S(16)), _attrInput.PreferredHeight);
+        _attrChips.Bounds = new Rectangle(S(12), S(5), Math.Max(40, _attrInputCard.Left - S(20)), attrH - S(10));
+
+        int edTop = _attrBar.Bottom + S(8);
+        var edBounds = new Rectangle(S(16), edTop, Math.Max(40, w - S(32)), Math.Max(60, _centerCard.Height - edTop - S(14)));
+        _editor.Bounds = edBounds;
+        _lockedOverlay.Bounds = edBounds;
+        LayoutLockedOverlay();
+    }
+
+    private void LayoutLockedOverlay()
+    {
+        int cx = _lockedOverlay.Width / 2;
+        int cy = _lockedOverlay.Height / 2;
+        int iconSz = S(44);
+        _lockIconBox.Bounds = new Rectangle(cx - iconSz / 2, cy - S(82), iconSz, iconSz);
+        _lockedTitle.Location = new Point(cx - _lockedTitle.Width / 2, _lockIconBox.Bottom + S(12));
+        _lockedSub.Bounds = new Rectangle(Math.Max(S(20), cx - S(220)), _lockedTitle.Bottom + S(8), Math.Min(S(440), Math.Max(100, _lockedOverlay.Width - S(40))), S(38));
+        _btnUnlockOverlay.Bounds = new Rectangle(cx - S(102), _lockedSub.Bottom + S(14), S(204), S(36));
+    }
+
+    private void LayoutInspectorCard()
+    {
+        int pad = S(14);
+        int w = Math.Max(40, _inspectorCard.Width - pad * 2);
+        int y = S(14);
+
+        _lblLinksTitle.Location = new Point(pad, y); y += S(20);
+        _linksList.Bounds = new Rectangle(pad, y, w, S(118)); y = _linksList.Bottom + S(12);
+
+        _lblAttrsTitle.Location = new Point(pad, y); y += S(20);
+        _effectiveAttrsList.Bounds = new Rectangle(pad, y, w, S(96)); y = _effectiveAttrsList.Bottom + S(12);
+
+        _lblRevTitle.Location = new Point(pad, y); y += S(20);
+        _revisionsList.Bounds = new Rectangle(pad, y, w, S(106)); y = _revisionsList.Bottom + S(8);
+        _btnRestoreRev.Bounds = new Rectangle(pad, y, w, S(30)); y = _btnRestoreRev.Bottom + S(14);
+
+        _lblMetaTitle.Location = new Point(pad, y); y += S(20);
+        _lblMetaBody.Bounds = new Rectangle(pad, y, w, Math.Max(S(60), _inspectorCard.Height - y - pad));
     }
 
     private void ApplyEditorFont()
     {
         bool isCode = _typeCombo.SelectedIndex == 1;
-        _editor.Font = isCode
-            ? NoreaStyles.CreateDataFont(10f)
-            : NoreaStyles.CreateUiFont(10.5f);
-    }
-
-    private void UpdateFilterButtonStyles()
-    {
-        NoreaStyles.StyleButton(_btnFilterAll, _palette, _sidebarMode == "all" ? NoreaButtonStyle.Primary : NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnFilterPinned, _palette, _sidebarMode == "pinned" ? NoreaButtonStyle.Primary : NoreaButtonStyle.Secondary);
-        NoreaStyles.StyleButton(_btnFilterTrash, _palette, _sidebarMode == "trash" ? NoreaButtonStyle.Danger : NoreaButtonStyle.Secondary);
-        _btnFilterAll.MinimumSize = new Size(0, 30);
-        _btnFilterPinned.MinimumSize = new Size(0, 30);
-        _btnFilterTrash.MinimumSize = new Size(0, 30);
+        _editor.Font = isCode ? NoreaStyles.CreateDataFont(9.8f) : NoreaStyles.CreateUiFont(10.2f);
     }
 
     private void SetSidebarMode(string mode)
     {
         _sidebarMode = mode;
-        UpdateFilterButtonStyles();
+        _btnFilterAll.IsActive = mode == "all";
+        _btnFilterPinned.IsActive = mode == "pinned";
+        _btnFilterTrash.IsActive = mode == "trash";
         RebuildTree();
     }
 
@@ -516,8 +784,7 @@ internal sealed class MainForm : Form
         }
         else
         {
-            var roots = _store.GetChildren(null);
-            foreach (var root in roots)
+            foreach (var root in _store.GetChildren(null))
             {
                 var node = CreateTreeNode(root);
                 PopulateChildren(node, root.Id);
@@ -550,15 +817,15 @@ internal sealed class MainForm : Form
 
     private static TreeNode CreateTreeNode(NoteNode note)
     {
-        string prefix = note.IsProtected ? "[Protetta] "
+        string prefix = note.IsProtected ? "🔒 "
             : note.Type switch
             {
-                NoteType.Book => "[Cartella] ",
-                NoteType.Code => "[Codice] ",
-                NoteType.Day => "[Diario] ",
+                NoteType.Book => "📁 ",
+                NoteType.Code => "</> ",
+                NoteType.Day => "📅 ",
                 _ => ""
             };
-        string pin = note.IsPinned ? "* " : "";
+        string pin = note.IsPinned ? "★ " : "";
         return new TreeNode(pin + prefix + note.Title) { Tag = note.Id };
     }
 
@@ -580,10 +847,10 @@ internal sealed class MainForm : Form
             _tree.SelectedNode = _tree.Nodes[0];
     }
 
-    private void SelectNoteById(string noteId)
+    internal void SelectNoteById(string noteId)
     {
         if (!string.IsNullOrWhiteSpace(_searchBox.Text))
-            _searchBox.Clear();
+            _searchBox.ClearInput();
         if (_sidebarMode != "all")
             SetSidebarMode("all");
 
@@ -593,10 +860,7 @@ internal sealed class MainForm : Form
             _tree.SelectedNode = node;
             node.EnsureVisible();
         }
-        else
-        {
-            LoadNote(noteId);
-        }
+        LoadNote(noteId);
     }
 
     private void LoadNote(string noteId)
@@ -632,6 +896,7 @@ internal sealed class MainForm : Form
             int langIdx = _langCombo.Items.IndexOf(note.CodeLanguage);
             _langCombo.SelectedIndex = langIdx >= 0 ? langIdx : 0;
             ApplyEditorFont();
+            LayoutCenterCard();
 
             if (note.IsProtected)
             {
@@ -641,13 +906,15 @@ internal sealed class MainForm : Form
                     _editor.Text = decrypted;
                     _lockedOverlay.Visible = false;
                     _editor.Visible = true;
-                    _btnProtect.Text = "Sprot.";
+                    _btnProtect.IconGlyph = "lock";
+                    _btnProtect.Text = "Blocca";
                 }
                 else
                 {
                     _editor.Text = "";
                     _editor.Visible = false;
                     _lockedOverlay.Visible = true;
+                    _btnProtect.IconGlyph = "unlock";
                     _btnProtect.Text = "Sblocca";
                 }
             }
@@ -656,6 +923,7 @@ internal sealed class MainForm : Form
                 _editor.Text = note.Content;
                 _lockedOverlay.Visible = false;
                 _editor.Visible = true;
+                _btnProtect.IconGlyph = "lock";
                 _btnProtect.Text = "Proteggi";
             }
 
@@ -678,7 +946,7 @@ internal sealed class MainForm : Form
         UpdateStatusBar();
     }
 
-    private void SaveCurrentNote(bool recordRevision)
+    internal void SaveCurrentNote(bool recordRevision)
     {
         if (_currentNote == null) return;
 
@@ -715,6 +983,46 @@ internal sealed class MainForm : Form
         UpdateStatusBar("Salvato");
     }
 
+    internal void SwitchVault(string vaultPath)
+    {
+        if (_dirty) SaveCurrentNote(recordRevision: true);
+        _sessionPassphrases.Clear();
+        _currentNote = null;
+        _dirty = false;
+        _store = new NoteVaultStore(vaultPath);
+        _sidebarMode = "all";
+        _btnFilterAll.IsActive = true;
+        _btnFilterPinned.IsActive = false;
+        _btnFilterTrash.IsActive = false;
+        _searchBox.ClearInput();
+        RebuildTree();
+        SelectFirstVisibleNote();
+        UpdateStatusBar($"Vault aperto: {Path.GetFileName(_store.VaultFilePath)}");
+    }
+
+    private void OpenExistingVaultDialog()
+    {
+        using var dlg = new OpenFileDialog
+        {
+            Title = "Apri archivio vault TriliumREA",
+            Filter = "Vault JSON (*.json)|*.json|Tutti i file|*.*"
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+            SwitchVault(dlg.FileName);
+    }
+
+    private void CreateNewVaultDialog()
+    {
+        using var dlg = new SaveFileDialog
+        {
+            Title = "Crea nuovo archivio vault TriliumREA",
+            FileName = "nuovo_vault.json",
+            Filter = "Vault JSON (*.json)|*.json"
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+            SwitchVault(dlg.FileName);
+    }
+
     private void CreateNewNote(bool asChild)
     {
         string? parentId = null;
@@ -724,9 +1032,11 @@ internal sealed class MainForm : Form
         string? title = PromptDialog.ShowPrompt(this, "Nuova nota", "Inserisci il titolo della nuova nota:", _palette, "Nuova nota");
         if (string.IsNullOrWhiteSpace(title)) return;
 
-        var created = _store.CreateNote(title, parentId, NoteType.Text, $"# {title.Trim()}\n\n");
+        var created = _store.CreateNote(title, parentId, NoteType.Text, $"# {title.Trim()}\r\n\r\n");
         _sidebarMode = "all";
-        UpdateFilterButtonStyles();
+        _btnFilterAll.IsActive = true;
+        _btnFilterPinned.IsActive = false;
+        _btnFilterTrash.IsActive = false;
         RebuildTree(created.Id);
         LoadNote(created.Id);
         _editor.Focus();
@@ -735,8 +1045,7 @@ internal sealed class MainForm : Form
     private void OpenTodayNote()
     {
         var dayNote = _store.GetOrCreateDayNote(DateOnly.FromDateTime(DateTime.Now));
-        _sidebarMode = "all";
-        UpdateFilterButtonStyles();
+        SetSidebarMode("all");
         RebuildTree(dayNote.Id);
         LoadNote(dayNote.Id);
         _editor.Focus();
@@ -816,7 +1125,7 @@ internal sealed class MainForm : Form
         RebuildTree();
     }
 
-    private void ToggleProtection()
+    private void ShowProtectAction()
     {
         if (_currentNote == null) return;
 
@@ -824,33 +1133,88 @@ internal sealed class MainForm : Form
         {
             SaveCurrentNote(recordRevision: true);
             string? pass = PromptDialog.ShowPrompt(this, "Proteggi nota (AES-256-GCM)", "Imposta una password per cifrare questa nota. Non viene salvata su disco:", _palette, isPassword: true);
-            if (string.IsNullOrEmpty(pass)) return;
-
-            if (_store.ProtectNote(_currentNote.Id, pass))
-            {
-                _sessionPassphrases[_currentNote.Id] = pass;
-                RebuildTree(_currentNote.Id);
-                LoadNote(_currentNote.Id);
-                UpdateStatusBar("Nota cifrata con AES-256-GCM");
-            }
+            if (!string.IsNullOrEmpty(pass))
+                ProtectCurrentNoteWithPassphrase(pass);
+            return;
         }
-        else if (_sessionPassphrases.TryGetValue(_currentNote.Id, out string? activePass))
+
+        if (_sessionPassphrases.TryGetValue(_currentNote.Id, out string? activePass))
         {
-            if (MessageBox.Show(this, "Rimuovere la protezione crittografica da questa nota?", "Rimuovi protezione", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("Blocca nota ora", null, (_, _) => LockCurrentNote());
+            menu.Items.Add("Rimuovi protezione crittografica", null, (_, _) =>
             {
-                if (_store.UnprotectNote(_currentNote.Id, activePass))
-                {
-                    _sessionPassphrases.Remove(_currentNote.Id);
-                    RebuildTree(_currentNote.Id);
-                    LoadNote(_currentNote.Id);
-                    UpdateStatusBar("Protezione rimossa");
-                }
-            }
+                if (MessageBox.Show(this, "Rimuovere la protezione crittografica da questa nota?", "Rimuovi protezione", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                    UnprotectCurrentNoteWithPassphrase(activePass);
+            });
+            NoreaFluentChrome.ApplyMenuTheme(menu, _palette);
+            menu.Show(_btnProtect, new Point(0, _btnProtect.Height));
         }
         else
         {
             UnlockCurrentNote();
         }
+    }
+
+    internal bool ProtectCurrentNoteWithPassphrase(string passphrase)
+    {
+        if (_currentNote == null || string.IsNullOrEmpty(passphrase)) return false;
+        if (_dirty) SaveCurrentNote(recordRevision: true);
+        if (_store.ProtectNote(_currentNote.Id, passphrase))
+        {
+            _sessionPassphrases[_currentNote.Id] = passphrase;
+            RebuildTree(_currentNote.Id);
+            LoadNote(_currentNote.Id);
+            UpdateStatusBar("Nota cifrata con AES-256-GCM");
+            return true;
+        }
+        return false;
+    }
+
+    internal bool UnlockCurrentNoteWithPassphrase(string passphrase)
+    {
+        if (_currentNote == null || !_currentNote.IsProtected || string.IsNullOrEmpty(passphrase)) return false;
+        if (_store.TryUnlockNote(_currentNote.Id, passphrase, out _))
+        {
+            _sessionPassphrases[_currentNote.Id] = passphrase;
+            LoadNote(_currentNote.Id);
+            UpdateStatusBar("Nota sbloccata in sessione");
+            return true;
+        }
+        return false;
+    }
+
+    internal bool UnprotectCurrentNoteWithPassphrase(string passphrase)
+    {
+        if (_currentNote == null || !_currentNote.IsProtected || string.IsNullOrEmpty(passphrase)) return false;
+        if (_store.UnprotectNote(_currentNote.Id, passphrase))
+        {
+            _sessionPassphrases.Remove(_currentNote.Id);
+            RebuildTree(_currentNote.Id);
+            LoadNote(_currentNote.Id);
+            UpdateStatusBar("Protezione rimossa");
+            return true;
+        }
+        return false;
+    }
+
+    internal void LockCurrentNote()
+    {
+        if (_currentNote == null || !_currentNote.IsProtected) return;
+        if (_dirty) SaveCurrentNote(recordRevision: false);
+        _sessionPassphrases.Remove(_currentNote.Id);
+        LoadNote(_currentNote.Id);
+        UpdateStatusBar("Nota bloccata");
+    }
+
+    internal void LockAllProtectedNotes()
+    {
+        if (_dirty && _currentNote is { IsProtected: true })
+            SaveCurrentNote(recordRevision: false);
+        _sessionPassphrases.Clear();
+        if (_currentNote is { IsProtected: true })
+            LoadNote(_currentNote.Id);
+        UpdateStatusBar("Tutte le note protette sono state bloccate");
     }
 
     private void UnlockCurrentNote()
@@ -859,38 +1223,38 @@ internal sealed class MainForm : Form
         string? pass = PromptDialog.ShowPrompt(this, "Sblocca nota protetta", $"Inserisci la password per \"{_currentNote.Title}\":", _palette, isPassword: true);
         if (string.IsNullOrEmpty(pass)) return;
 
-        if (_store.TryUnlockNote(_currentNote.Id, pass, out _))
-        {
-            _sessionPassphrases[_currentNote.Id] = pass;
-            LoadNote(_currentNote.Id);
-            UpdateStatusBar("Nota sbloccata in sessione");
-        }
-        else
-        {
+        if (!UnlockCurrentNoteWithPassphrase(pass))
             MessageBox.Show(this, "Password non valida.", "Sblocco fallito", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
     }
 
-    private void AddAttributeFromInput()
+    internal bool AddAttributeBySyntax(string syntax)
     {
-        if (_currentNote == null) return;
-        if (!NoteAttribute.TryParse(_attrInput.Text, out var attr))
+        if (_currentNote == null) return false;
+        if (!NoteAttribute.TryParse(syntax, out var attr))
         {
             UpdateStatusBar("Sintassi attributo non valida (es. #tag, #stato=attivo, +#ereditato)");
-            return;
+            return false;
         }
 
         if (_store.AddAttribute(_currentNote.Id, attr))
         {
-            _attrInput.Clear();
             RebuildAttributeChips();
             RefreshInspector();
             UpdateStatusBar($"Attributo aggiunto: {attr.ToShortSyntax()}");
+            return true;
         }
+        return false;
+    }
+
+    private void AddAttributeFromInput()
+    {
+        if (AddAttributeBySyntax(_attrInput.Text))
+            _attrInput.Clear();
     }
 
     private void RebuildAttributeChips()
     {
+        foreach (Control old in _attrChips.Controls) old.Dispose();
         _attrChips.Controls.Clear();
         if (_currentNote == null) return;
 
@@ -898,17 +1262,19 @@ internal sealed class MainForm : Form
         {
             int idx = i;
             var attr = _currentNote.Attributes[i];
-            var chip = new Button
+            var text = attr.ToShortSyntax() + (attr.IsInheritable ? " +" : "");
+            var sz = TextRenderer.MeasureText(text, _monoFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            var chip = new NoreaFluentButton
             {
-                Text = attr.ToShortSyntax() + (attr.IsInheritable ? " +" : "") + " ×",
-                AutoSize = true,
-                Height = 26,
-                Margin = new Padding(0, 1, 6, 1)
+                Kind = NoreaButtonKind.Pill,
+                Text = text + " ×",
+                Font = _monoFont,
+                Size = new Size(sz.Width + S(26), S(24)),
+                Margin = new Padding(0, S(2), S(6), S(2)),
+                AccessibleName = $"Rimuovi attributo {text}"
             };
-            NoreaStyles.StyleButton(chip, _palette, NoreaButtonStyle.Secondary);
-            chip.MinimumSize = new Size(0, 26);
-            chip.Font = NoreaStyles.CreateDataFont(8.5f);
-            chip.Click += (_, _) =>
+            chip.ApplyPalette(_palette);
+            chip.Clicked += (_, _) =>
             {
                 if (_currentNote != null && _store.RemoveAttribute(_currentNote.Id, idx))
                 {
@@ -980,7 +1346,6 @@ internal sealed class MainForm : Form
     {
         string query = _searchBox.Text.Trim();
         bool searching = !string.IsNullOrEmpty(query);
-        _btnClearSearch.Visible = searching;
         _searchList.Visible = searching;
         _tree.Visible = !searching;
 
@@ -1001,20 +1366,31 @@ internal sealed class MainForm : Form
         if (_searchList.Items[e.Index] is not NoteSearchHit hit) return;
 
         bool selected = (e.State & DrawItemState.Selected) != 0;
-        Color bg = selected ? _palette.CardSelectedBg : _palette.PanelBg;
-        using var bgBrush = new SolidBrush(bg);
-        e.Graphics.FillRectangle(bgBrush, e.Bounds);
+        float s = DeviceDpi / 96f;
+        var g = e.Graphics;
+        NoreaFluentChrome.ConfigureGraphics(g);
 
-        using var borderPen = new Pen(_palette.Border);
-        e.Graphics.DrawLine(borderPen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+        using (var bg = new SolidBrush(_palette.PanelBg))
+            g.FillRectangle(bg, e.Bounds);
 
-        using var titleFont = NoreaStyles.CreateUiFont(9.5f, FontStyle.Bold);
-        using var snipFont = NoreaStyles.CreateUiFont(8.5f);
-        TextRenderer.DrawText(e.Graphics, hit.Note.Title, titleFont,
-            new Rectangle(e.Bounds.Left + 8, e.Bounds.Top + 6, e.Bounds.Width - 16, 20),
+        if (selected)
+        {
+            var r = new RectangleF(e.Bounds.X + 2, e.Bounds.Y + 2, e.Bounds.Width - 4, e.Bounds.Height - 4);
+            using var path = GraphicsHelper.RoundRect(r, 7f * s);
+            using var sb = new SolidBrush(_palette.CardSelectedBg);
+            g.FillPath(sb, path);
+            using var bar = GraphicsHelper.RoundRect(new RectangleF(e.Bounds.X + 4 * s, e.Bounds.Y + 10 * s, 3.5f * s, e.Bounds.Height - 20 * s), 2f * s);
+            using var bb = new SolidBrush(_palette.BrandBlue);
+            g.FillPath(bb, bar);
+        }
+
+        using var tFont = NoreaStyles.CreateUiFont(9.2f, FontStyle.Bold);
+        using var sFont = NoreaStyles.CreateUiFont(8.2f);
+        TextRenderer.DrawText(g, hit.Note.Title, tFont,
+            new Rectangle(e.Bounds.Left + (int)(12 * s), e.Bounds.Top + (int)(6 * s), e.Bounds.Width - (int)(20 * s), (int)(20 * s)),
             _palette.TextPrimary, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        TextRenderer.DrawText(e.Graphics, hit.Snippet, snipFont,
-            new Rectangle(e.Bounds.Left + 8, e.Bounds.Top + 28, e.Bounds.Width - 16, 18),
+        TextRenderer.DrawText(g, hit.Snippet, sFont,
+            new Rectangle(e.Bounds.Left + (int)(12 * s), e.Bounds.Top + (int)(28 * s), e.Bounds.Width - (int)(20 * s), (int)(18 * s)),
             _palette.TextMuted, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
@@ -1076,6 +1452,23 @@ internal sealed class MainForm : Form
             Process.Start(new ProcessStartInfo(tempFile) { UseShellExecute = true });
     }
 
+    internal void ExportPreviews(string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+        var target = _store.FindByTitle("Architettura NOREA") ?? _store.FindByTitle("Home");
+        if (target != null) SelectNoteById(target.Id);
+
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "triliumrea_dark.png"));
+
+        var locked = _store.Notes.FirstOrDefault(n => !n.IsDeleted && n.IsProtected);
+        if (locked != null) SelectNoteById(locked.Id);
+        ApplyTheme(NoreaStyles.Light);
+        LayoutChrome();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "triliumrea_light.png"));
+    }
+
     private static string? FindNotepadRea()
     {
         string localPrograms = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
@@ -1101,8 +1494,28 @@ internal sealed class MainForm : Form
         int trashCount = _store.Notes.Count(n => n.IsDeleted);
         string state = _dirty ? "Modifiche non salvate" : (message ?? "Pronto");
         _statusMain.Text = _currentNote != null ? $"{_currentNote.Title} — {state}" : state;
-        _statusCounts.Text = $"Note: {activeCount} · Cestino: {trashCount}";
-        _statusVault.Text = Path.GetFileName(_store.VaultFilePath);
+        _statusRight.Text = $"Note: {activeCount} · Cestino: {trashCount} · {Path.GetFileName(_store.VaultFilePath)}";
+        _statusBar.Invalidate();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _autosaveTimer.Dispose();
+            _vaultMenu.Dispose();
+            _treeMenu.Dispose();
+            _brandFont.Dispose();
+            _badgeFont.Dispose();
+            _btnFont.Dispose();
+            _pillFont.Dispose();
+            _sectionFont.Dispose();
+            _titleFont.Dispose();
+            _itemFont.Dispose();
+            _monoFont.Dispose();
+            _metaFont.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private sealed record LinkItem(string NoteId, string Label)

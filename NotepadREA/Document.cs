@@ -31,8 +31,20 @@ public sealed class Document : UserControl
 
     bool _forcedDirty;
     Theme _theme = Theme.Light;
+    readonly CancellationTokenSource _disposeCts = new();
+    int _disposedFlag;
 
     public event EventHandler? StateChanged;
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && Interlocked.Exchange(ref _disposedFlag, 1) == 0)
+        {
+            try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
+            try { _disposeCts.Dispose(); } catch (ObjectDisposedException) { }
+        }
+        base.Dispose(disposing);
+    }
 
     public Document()
     {
@@ -174,6 +186,7 @@ public sealed class Document : UserControl
         e.Margins[SeparatorMargin].BackColor = theme.UiBorder;
         e.Indicators[SmartIndicator].ForeColor = theme.SmartHighlight;
         e.Indicators[FindPanel.MarkIndicator].ForeColor = theme.IsDark ? Color.FromArgb(255, 170, 0) : Color.FromArgb(255, 200, 0);
+        NoreaDesign.NoreaFluentChrome.ApplyDarkScrollbars(e, theme.IsDark);
     }
 
     void UpdateLineNumberWidth()
@@ -327,12 +340,34 @@ public sealed class Document : UserControl
 
     public async Task LoadAsync(string path, Theme theme, string font, int size)
     {
+        if (Volatile.Read(ref _disposedFlag) != 0 || IsDisposed || Disposing || Editor.IsDisposed || Editor.Disposing)
+            return;
+        var ct = _disposeCts.Token;
+        if (ct.IsCancellationRequested) return;
         var before = ReadFileMetadata(path);
-        var bytes = await File.ReadAllBytesAsync(path);
-        var decoded = await Task.Run(() => DecodeFile(bytes));
-        if (IsDisposed) return;
+        var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
+        if (ct.IsCancellationRequested || Volatile.Read(ref _disposedFlag) != 0 || IsDisposed || Disposing || Editor.IsDisposed || Editor.Disposing)
+            return;
+        var decoded = await Task.Run(() => DecodeFile(bytes), ct).ConfigureAwait(false);
+        if (ct.IsCancellationRequested || Volatile.Read(ref _disposedFlag) != 0 || IsDisposed || Disposing || Editor.IsDisposed || Editor.Disposing)
+            return;
         var after = DiskFileSnapshot.FromBytes(path, bytes);
         if (before != (after.LastWriteUtc, after.Length)) throw new ExternalFileChangedException(path);
+        if (InvokeRequired)
+        {
+            try
+            {
+                if (ct.IsCancellationRequested || !IsHandleCreated || IsDisposed || Disposing) return;
+                Invoke(() =>
+                {
+                    if (!ct.IsCancellationRequested && Volatile.Read(ref _disposedFlag) == 0 && !IsDisposed && !Disposing && !Editor.IsDisposed && !Editor.Disposing)
+                        LoadBytes(path, decoded, after, theme, font, size);
+                });
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         LoadBytes(path, decoded, after, theme, font, size);
     }
 
@@ -353,6 +388,8 @@ public sealed class Document : UserControl
     void LoadBytes(string path, (int ByteLength, bool Binary, string Text, FileEncoding Encoding, bool MixedEol, Eol Eol) decoded,
         DiskFileSnapshot snapshot, Theme theme, string font, int size)
     {
+        if (Volatile.Read(ref _disposedFlag) != 0 || IsDisposed || Disposing || Editor.IsDisposed || Editor.Disposing)
+            return;
         WasDetectedAsBinary = decoded.Binary;
         Encoding = decoded.Encoding;
         HasMixedEol = decoded.MixedEol;
@@ -362,7 +399,7 @@ public sealed class Document : UserControl
         LastWriteUtc = _diskSnapshot.Value.LastWriteUtc;
         _forcedDirty = false;
         MissingAcknowledged = false;
-        _ = GitGutter.UpdateGutterAsync(Editor, FilePath);
+        _ = GitGutter.UpdateGutterAsync(Editor, FilePath, _disposeCts.Token);
 
         bool isLarge = decoded.ByteLength > 2_000_000;
         Editor.ScrollWidthTracking = !isLarge;
@@ -471,7 +508,8 @@ public sealed class Document : UserControl
         LastWriteUtc = _diskSnapshot.Value.LastWriteUtc;
         _forcedDirty = false;
         MissingAcknowledged = false;
-        _ = GitGutter.UpdateGutterAsync(Editor, FilePath);
+        if (Volatile.Read(ref _disposedFlag) == 0 && !Editor.IsDisposed && !Editor.Disposing)
+            _ = GitGutter.UpdateGutterAsync(Editor, FilePath, _disposeCts.Token);
         HasMixedEol = TextCodec.HasMixedEol(Editor.Text);
         Editor.SetSavePoint();
         if (langChange) SetLanguage(Languages.FromPath(fullPath), theme, font, size);

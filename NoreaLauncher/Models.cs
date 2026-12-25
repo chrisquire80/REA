@@ -41,7 +41,7 @@ public sealed class AppEntry
     public string Prefix { get; set; } = "";
     public string Suffix { get; set; } = "REA";
     public string AuthorBadge { get; set; } = "BY NOREA";
-    public string Version { get; set; } = "v2.6.4";
+    public string Version { get; set; } = "v3.0.0";
     public string Runtime { get; set; } = "Scintilla/Lexilla · .NET 10";
     public string Tagline { get; set; } = "";
     public string Description { get; set; } = "";
@@ -92,12 +92,25 @@ public sealed class AppEntry
 
 public sealed class LauncherSettings
 {
+    public const int CurrentSettingsSchemaVersion = 2;
+
+    /// <summary>
+    /// Default 0 during deserialization so legacy 2.6.x settings without this field are reliably detected and migrated.
+    /// </summary>
+    public int SettingsSchemaVersion { get; set; }
     public string Language { get; set; } = "Auto";
     public string CheckUpdatesMode { get; set; } = "Automatically";
     public bool AutoInstallUpdates { get; set; }
     public bool AskPermissionOnce { get; set; }
     public bool NotifyUpdates { get; set; } = true;
-    public bool IncludePreReleases { get; set; } = true;
+    public bool IncludePreReleases { get; set; } = false;
+    public bool IncludePreReleasesExplicitOptIn { get; set; } = false;
+
+    [JsonIgnore]
+    public bool EffectiveIncludePreReleases => IncludePreReleases && IncludePreReleasesExplicitOptIn;
+
+    [JsonIgnore]
+    internal string? LoadedFromPath { get; set; }
     public const string DefaultGitHubRepo = "chrisquire80/REA";
 
     /// <summary>
@@ -138,17 +151,33 @@ public sealed class LauncherSettings
     public static LauncherSettings Load(string? settingsFilePath = null)
     {
         string path = settingsFilePath ?? Path.Combine(AppDataDir, "launcher_settings.json");
+        bool fileExists = File.Exists(path);
+        bool needsSave = false;
         LauncherSettings s = new();
         try
         {
-            if (File.Exists(path))
+            if (fileExists)
                 s = JsonSerializer.Deserialize<LauncherSettings>(File.ReadAllText(path))
                     ?? throw new JsonException("Il file delle impostazioni è vuoto o non contiene un oggetto valido.");
+            else
+                s.SettingsSchemaVersion = CurrentSettingsSchemaVersion;
         }
         catch (Exception ex)
         {
             Log.Warn($"Impossibile caricare le impostazioni da {path}; verranno usati i valori predefiniti.", ex);
             PreserveCorruptFile(path);
+            s.SettingsSchemaVersion = CurrentSettingsSchemaVersion;
+        }
+
+        if (fileExists && s.SettingsSchemaVersion < CurrentSettingsSchemaVersion)
+        {
+            if (s.IncludePreReleases && !s.IncludePreReleasesExplicitOptIn)
+            {
+                s.IncludePreReleases = false;
+                Log.Info($"Migrazione impostazioni v{s.SettingsSchemaVersion}->v{CurrentSettingsSchemaVersion}: IncludePreReleases azzerato a false (richiede consenso esplicito).");
+            }
+            s.SettingsSchemaVersion = CurrentSettingsSchemaVersion;
+            needsSave = true;
         }
 
         if (string.IsNullOrWhiteSpace(s.InstallFolder))
@@ -161,9 +190,14 @@ public sealed class LauncherSettings
         if (!string.Equals(repo, s.GitHubRepo, StringComparison.Ordinal))
         {
             s.GitHubRepo = repo;
-            if (File.Exists(path))
-                s.Save(path);
+            needsSave = true;
         }
+
+        if (needsSave && fileExists)
+            s.Save(path);
+
+        if (settingsFilePath is not null)
+            s.LoadedFromPath = settingsFilePath;
 
         return s;
     }
@@ -180,7 +214,9 @@ public sealed class LauncherSettings
 
     public void Save(string? settingsFilePath = null)
     {
-        string path = settingsFilePath ?? Path.Combine(AppDataDir, "launcher_settings.json");
+        if (SettingsSchemaVersion < CurrentSettingsSchemaVersion)
+            SettingsSchemaVersion = CurrentSettingsSchemaVersion;
+        string path = settingsFilePath ?? LoadedFromPath ?? Path.Combine(AppDataDir, "launcher_settings.json");
         string? temp = null;
         try
         {

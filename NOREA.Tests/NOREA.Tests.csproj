@@ -20,10 +20,15 @@
     <ProjectReference Include="..\NoreaLauncher\NoreaLauncher.csproj" />
     <ProjectReference Include="..\NoreaCli\NoreaCli.csproj" />
     <ProjectReference Include="..\WinSCPREA.Core\WinSCPREA.Core.csproj" />
+    <ProjectReference Include="..\WinSCPREA\WinSCPREA.csproj" />
     <ProjectReference Include="..\EverythingREA.Core\EverythingREA.Core.csproj" />
+    <ProjectReference Include="..\EverythingREA\EverythingREA.csproj" />
     <ProjectReference Include="..\TriliumREA.Core\TriliumREA.Core.csproj" />
+    <ProjectReference Include="..\TriliumREA\TriliumREA.csproj" />
     <ProjectReference Include="..\FilesREA.Core\FilesREA.Core.csproj" />
+    <ProjectReference Include="..\FilesREA\FilesREA.csproj" />
     <ProjectReference Include="..\SettleREA.Core\SettleREA.Core.csproj" />
+    <ProjectReference Include="..\SettleREA\SettleREA.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
+using NoreaDesign;
 
 namespace NotepadREA;
 
@@ -29,11 +30,13 @@ public sealed class FindInFilesForm : Form
     readonly Label _lblStatus = new() { Dock = DockStyle.Bottom, Height = 22, TextAlign = ContentAlignment.MiddleLeft };
     readonly ListView _lvResults = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true };
 
+    readonly Theme _theme;
     CancellationTokenSource? _cts;
     public event Action<FindInFilesResult>? ResultSelected;
 
-    public FindInFilesForm(string initialDir, string? initialSearch = null)
+    public FindInFilesForm(string initialDir, string? initialSearch = null, Theme? theme = null)
     {
+        _theme = theme ?? Theme.Dark;
         Text = "Trova nei file";
         Size = new Size(780, 520);
         MinimumSize = new Size(600, 400);
@@ -44,6 +47,25 @@ public sealed class FindInFilesForm : Form
         if (!string.IsNullOrEmpty(initialSearch)) _cbFind.Text = initialSearch;
 
         SetupLayout();
+        ApplyTheme();
+        HandleCreated += (_, _) =>
+        {
+            NoreaFluentChrome.ApplyWindows11Frame(this, _theme.ToNoreaPalette());
+            NoreaFluentChrome.ApplyDarkScrollbars(_lvResults, _theme.IsDark);
+        };
+    }
+
+    void ApplyTheme()
+    {
+        var pal = _theme.ToNoreaPalette();
+        BackColor = _theme.UiBack;
+        ForeColor = _theme.UiFore;
+        _theme.Paint(this);
+        _lvResults.BackColor = _theme.Back;
+        _lvResults.ForeColor = _theme.Fore;
+        _lvResults.BorderStyle = BorderStyle.None;
+        _lblStatus.BackColor = pal.HeaderBg;
+        _lblStatus.ForeColor = _theme.MarginFore;
     }
 
     void SetupLayout()

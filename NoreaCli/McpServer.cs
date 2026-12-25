@@ -96,7 +96,10 @@ public static class McpServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "norea-mcp",
-                ["version"] = "2.2.0"
+                ["version"] = typeof(McpServer).Assembly
+                    .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+                    .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+                    .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0"
             }
         };
         return MakeSuccessResponse(id, result);

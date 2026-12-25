@@ -2,6 +2,7 @@ using EverythingREA;
 
 namespace NOREA.Tests;
 
+[Collection("EverythingEnv")]
 public class EverythingReaTests
 {
     [Fact]

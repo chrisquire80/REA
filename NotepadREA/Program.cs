@@ -43,20 +43,66 @@ static class Program
         Application.ThreadException += (_, e) => Log.Error("Errore thread non gestito", e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Error("Errore applicativo non gestito", e.ExceptionObject as Exception);
 
-        // Istanza singola (come Notepad++): se l'editor è già aperto gli passa i file e termina.
-        using var mutex = new Mutex(true, Id, out bool first);
-        if (!first)
+        string? exportDir = null;
+        bool bypassSingleInstance = false;
+        var filteredArgs = new List<string>();
+        for (int i = 0; i < args.Length; i++)
         {
-            if (SendToRunningInstance(args)) return;
+            if (args[i].Equals("--export-preview", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                exportDir = args[++i];
+                bypassSingleInstance = true;
+            }
+            else if (args[i].Equals("--no-single-instance", StringComparison.OrdinalIgnoreCase))
+            {
+                bypassSingleInstance = true;
+            }
+            else
+            {
+                filteredArgs.Add(args[i]);
+            }
         }
 
         // Assicura che le DLL native (Scintilla/Lexilla) siano sempre presenti prima dell'istanza UI
         EnsureNativeDependencies();
 
-        ApplicationConfiguration.Initialize();
-        var form = new MainForm(args);
-        if (first) StartPipeServer(form);
-        Application.Run(form);
+        if (!string.IsNullOrWhiteSpace(exportDir))
+        {
+            ApplicationConfiguration.Initialize();
+            using var previewForm = new MainForm([.. filteredArgs], previewMode: true);
+            previewForm.Show();
+            Application.DoEvents();
+            previewForm.RunExportPreview(exportDir);
+            return;
+        }
+
+        // Istanza singola (come Notepad++): se l'editor è già aperto gli passa i file e termina.
+        Mutex? mutex = null;
+        bool first = true;
+        if (!bypassSingleInstance)
+        {
+            mutex = new Mutex(true, Id, out first);
+            if (!first)
+            {
+                if (SendToRunningInstance([.. filteredArgs]))
+                {
+                    mutex.Dispose();
+                    return;
+                }
+            }
+        }
+
+        try
+        {
+            ApplicationConfiguration.Initialize();
+            var form = new MainForm([.. filteredArgs]);
+            if (first && !bypassSingleInstance) StartPipeServer(form);
+            Application.Run(form);
+        }
+        finally
+        {
+            mutex?.Dispose();
+        }
     }
 
     static bool SendToRunningInstance(string[] args)

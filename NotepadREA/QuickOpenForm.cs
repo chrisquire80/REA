@@ -1,3 +1,5 @@
+using NoreaDesign;
+
 namespace NotepadREA;
 
 /// <summary>
@@ -8,8 +10,8 @@ public sealed class QuickOpenForm : Form
 {
     public sealed record Entry(string Path, string Source);
 
-    readonly TextBox _box = new() { Dock = DockStyle.Top, Font = new Font("Segoe UI", 11f), BorderStyle = BorderStyle.FixedSingle };
-    readonly ListBox _list = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 38, IntegralHeight = false };
+    readonly TextBox _box = new() { Dock = DockStyle.Top, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Cerca file o riga" };
+    readonly ListBox _list = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, DrawMode = DrawMode.OwnerDrawFixed, IntegralHeight = false, AccessibleName = "Risultati apertura rapida" };
     readonly List<Entry> _all;
     readonly Theme _theme;
 
@@ -21,21 +23,34 @@ public sealed class QuickOpenForm : Form
         _theme = theme;
         _all = entries.DistinctBy(e => e.Path, StringComparer.OrdinalIgnoreCase).ToList();
         Text = "Apertura rapida";
+        AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
         KeyPreview = true;
-        Size = new Size(620, 420);
+        Size = new Size(S(620), S(420));
         Padding = new Padding(1);
         BackColor = theme.UiBorder;
+        _list.ItemHeight = S(38);
+        _box.Font = NoreaStyles.CreateUiFont(10.5f);
 
-        var inner = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8), BackColor = theme.UiBack };
-        var hint = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Color.FromArgb(150, theme.UiFore), BackColor = theme.UiBack,
-            Text = "Invio apre · ↑↓ naviga · Esc chiude · \":numero\" va alla riga", TextAlign = ContentAlignment.MiddleLeft };
-        _box.BackColor = theme.Back; _box.ForeColor = theme.Fore;
-        _list.BackColor = theme.UiBack; _list.ForeColor = theme.UiFore;
+        var inner = new Panel { Dock = DockStyle.Fill, Padding = new Padding(S(8)), BackColor = theme.UiBack };
+        var hint = new Label
+        {
+            Dock = DockStyle.Bottom,
+            Height = S(22),
+            ForeColor = theme.MarginFore,
+            BackColor = theme.UiBack,
+            Font = NoreaStyles.CreateUiFont(8f),
+            Text = "Invio apre · ↑↓ naviga · Esc chiude · \":numero\" va alla riga",
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        _box.BackColor = theme.Back;
+        _box.ForeColor = theme.Fore;
+        _list.BackColor = theme.UiBack;
+        _list.ForeColor = theme.UiFore;
         inner.Controls.Add(_list);
-        inner.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 6, BackColor = theme.UiBack });
+        inner.Controls.Add(new Panel { Dock = DockStyle.Top, Height = S(6), BackColor = theme.UiBack });
         inner.Controls.Add(_box);
         inner.Controls.Add(hint);
         Controls.Add(inner);
@@ -45,11 +60,18 @@ public sealed class QuickOpenForm : Form
         _list.DoubleClick += (_, _) => Accept();
         KeyDown += OnKey;
         Deactivate += (_, _) => { if (DialogResult == DialogResult.None) Close(); };
+        HandleCreated += (_, _) =>
+        {
+            NoreaFluentChrome.ApplyWindows11Frame(this, _theme.ToNoreaPalette());
+            NoreaFluentChrome.ApplyDarkScrollbars(_list, _theme.IsDark);
+        };
         _list.TabStop = false;
         ActiveControl = _box;
         Shown += (_, _) => _box.Focus();
         Filter();
     }
+
+    int S(int px) => (int)Math.Round(px * (DeviceDpi / 96f));
 
     void OnKey(object? s, KeyEventArgs e)
     {
@@ -91,11 +113,11 @@ public sealed class QuickOpenForm : Form
         var entry = (Entry)_list.Items[e.Index];
         bool sel = (e.State & DrawItemState.Selected) != 0;
         using (var bg = new SolidBrush(sel ? Color.FromArgb(90, _theme.Accent) : _theme.UiBack)) e.Graphics.FillRectangle(bg, e.Bounds);
-        var r = e.Bounds; r.Inflate(-8, 0);
-        using var bold = new Font("Segoe UI", 10f, FontStyle.Bold);
-        using var small = new Font("Segoe UI", 8.5f);
-        TextRenderer.DrawText(e.Graphics, Path.GetFileName(entry.Path) + "   " + entry.Source, bold, new Rectangle(r.X, r.Y + 2, r.Width, 18), _theme.UiFore, TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        TextRenderer.DrawText(e.Graphics, Path.GetDirectoryName(entry.Path), small, new Rectangle(r.X, r.Y + 20, r.Width, 16), Color.FromArgb(150, _theme.UiFore), TextFormatFlags.Left | TextFormatFlags.PathEllipsis | TextFormatFlags.NoPrefix);
+        var r = e.Bounds; r.Inflate(-S(8), 0);
+        using var bold = NoreaStyles.CreateUiFont(9.5f, FontStyle.Bold);
+        using var small = NoreaStyles.CreateUiFont(8f);
+        TextRenderer.DrawText(e.Graphics, Path.GetFileName(entry.Path) + "   " + entry.Source, bold, new Rectangle(r.X, r.Y + S(2), r.Width, S(18)), _theme.UiFore, TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        TextRenderer.DrawText(e.Graphics, Path.GetDirectoryName(entry.Path), small, new Rectangle(r.X, r.Y + S(20), r.Width, S(16)), _theme.MarginFore, TextFormatFlags.Left | TextFormatFlags.PathEllipsis | TextFormatFlags.NoPrefix);
     }
 
     void Accept()

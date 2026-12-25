@@ -7,23 +7,38 @@ public sealed partial class MainForm
 {
     void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
+        _snapshotTimer.Stop();
         if (SnapshotActive)
         {
+            _closing = true;
             // Nessuna domanda: i buffer non salvati restano nei backup e tornano al prossimo avvio.
-            SnapshotNow();
+            SnapshotNow(synchronous: true);
         }
         else
         {
             foreach (var d in Docs.Where(d => d.IsModified).ToList())
-                if (!ConfirmClose(d)) { e.Cancel = true; return; }
+                if (!ConfirmClose(d)) { e.Cancel = true; _closing = false; UpdateSnapshotTimer(); return; }
+            _closing = true;
             foreach (var d in Docs) DeleteBackup(d);
             StoreSession(includeBackups: false);
         }
-        _closing = true;
-        _snapshotTimer.Stop();
-        _settings.Maximized = WindowState == FormWindowState.Maximized;
-        _settings.Bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-        _settings.Save();
+        if (!_previewMode)
+        {
+            _settings.Maximized = WindowState == FormWindowState.Maximized;
+            _settings.Bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            _settings.Save();
+        }
+    }
+
+    void OpenSettingsDialog()
+    {
+        using var dlg = new SettingsDialog(_settings, CurrentTheme);
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+        {
+            ApplyTheme();
+            ApplyViewSettings();
+            UpdateSnapshotTimer();
+        }
     }
 
     // =====================================================================
@@ -37,8 +52,16 @@ public sealed partial class MainForm
         _miEol.Checked = _settings.ShowEol;
         _miGuides.Checked = _settings.ShowIndentGuides;
         _miLineNo.Checked = _settings.ShowLineNumbers;
+        _miExplorer.Checked = _settings.ShowExplorer;
         _miMini.Checked = _settings.ShowMinimap;
         _miSmart.Checked = _settings.SmartHighlight;
+        _explorer.Visible = _settings.ShowExplorer;
+        _explorerSplitter.Visible = _settings.ShowExplorer;
+        if (_settings.ShowExplorer && string.IsNullOrEmpty(_explorer.RootPath))
+        {
+            string? root = _settings.ExplorerRoot ?? (Current?.FilePath is { } fp ? Path.GetDirectoryName(fp) : null);
+            if (!string.IsNullOrEmpty(root)) _explorer.SetRoot(root);
+        }
         _mini.Visible = _settings.ShowMinimap;
         if (_mini.Visible) AttachMinimap();
         RefreshToolbarIcons();
@@ -64,12 +87,14 @@ public sealed partial class MainForm
         _host.BackColor = t.Back;
         foreach (var ts in new ToolStrip[] { _menu, _toolbar, _status }) { ts.BackColor = t.UiBack; ts.ForeColor = t.UiFore; }
         _strip.SetTheme(t);
+        _explorer.ApplyTheme(t);
+        _explorerSplitter.BackColor = t.UiBorder;
         _findPanel.SetTheme(t);
         t.ApplyTitleBar(this);
         foreach (var d in Docs) { d.SetLanguage(d.Language, t, _settings.FontName, _settings.FontSize); ApplyViewSettings(d); }
         AttachMinimap();
         RefreshToolbarIcons();
-        _terminal.ApplyTheme(t);
+        _terminal?.ApplyTheme(t);
         _mainSplit.BackColor = t.UiBorder;
         _menu.Invalidate(true);
         _status.Invalidate(true);
@@ -135,7 +160,11 @@ public sealed partial class MainForm
 
         if (!_mainSplit.Panel2Collapsed && cur?.FilePath != null)
         {
-            _terminal.SetWorkingDirectory(Path.GetDirectoryName(cur.FilePath)!);
+            _terminal?.SetWorkingDirectory(Path.GetDirectoryName(cur.FilePath)!);
+        }
+        if (_settings.ShowExplorer && string.IsNullOrEmpty(_explorer.RootPath) && cur?.FilePath != null)
+        {
+            _explorer.SetRoot(Path.GetDirectoryName(cur.FilePath));
         }
         if (cur?.FilePath != null)
         {
@@ -169,7 +198,7 @@ public sealed partial class MainForm
     {
         string dir = Current?.FilePath != null ? Path.GetDirectoryName(Current.FilePath)! : Directory.GetCurrentDirectory();
         string? text = Current?.Editor.SelectedText;
-        var form = new FindInFilesForm(dir, string.IsNullOrWhiteSpace(text) ? null : text);
+        var form = new FindInFilesForm(dir, string.IsNullOrWhiteSpace(text) ? null : text, CurrentTheme);
         form.ResultSelected += async (res) =>
         {
             var doc = await OpenFileAsync(res.FilePath);
@@ -333,6 +362,16 @@ public sealed partial class MainForm
         diff.ShowDialog(this);
     }
 
+    TerminalPanel EnsureTerminal()
+    {
+        if (_terminal is not null) return _terminal;
+        _terminal = new TerminalPanel();
+        _terminal.CloseRequested += (_, _) => ToggleTerminal();
+        _terminal.ApplyTheme(CurrentTheme);
+        _mainSplit.Panel2.Controls.Add(_terminal);
+        return _terminal;
+    }
+
     void ToggleTerminal()
     {
         _mainSplit.Panel2Collapsed = !_mainSplit.Panel2Collapsed;
@@ -343,9 +382,10 @@ public sealed partial class MainForm
                 _mainSplit.SplitterDistance = Math.Max(150, (int)(_mainSplit.Height * 0.68));
             }
             string dir = Current?.FilePath != null ? Path.GetDirectoryName(Current.FilePath)! : Directory.GetCurrentDirectory();
-            _terminal.StartShell(dir);
-            _terminal.SetWorkingDirectory(dir);
-            _terminal.FocusInput();
+            var term = EnsureTerminal();
+            term.StartShell(dir);
+            term.SetWorkingDirectory(dir);
+            term.FocusInput();
         }
         else
         {
@@ -576,6 +616,42 @@ public sealed partial class MainForm
         f.HandleCreated += (_, _) => t.ApplyTitleBar(f);
         tb.SelectAll();
         return f.ShowDialog(this) == DialogResult.OK ? tb.Text : null;
+    }
+
+    internal void RunExportPreview(string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+        string? previewRoot = _startupArgs.FirstOrDefault(Directory.Exists)
+            ?? _startupArgs.Where(File.Exists).Select(Path.GetDirectoryName).FirstOrDefault(d => !string.IsNullOrEmpty(d));
+        if (!string.IsNullOrEmpty(previewRoot))
+        {
+            _settings.ShowExplorer = true;
+            _explorer.SetRoot(previewRoot);
+        }
+
+        foreach (var path in _startupArgs.Where(File.Exists))
+        {
+            var t = OpenFileAsync(path);
+            while (!t.IsCompleted) { Application.DoEvents(); Thread.Sleep(10); }
+        }
+        if (_strip.Documents.Count == 0) AddDocument();
+        _strip.SelectedIndex = 0;
+
+        _settings.ShowMinimap = true;
+        ApplyViewSettings();
+
+        _findPanel.Open(false);
+        _findPanel.SetSearchText("return");
+
+        _settings.ThemeName = Theme.Dark.Name;
+        ApplyTheme();
+        Application.DoEvents();
+        NoreaDesign.NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "notepadrea_dark.png"));
+
+        _settings.ThemeName = Theme.Light.Name;
+        ApplyTheme();
+        Application.DoEvents();
+        NoreaDesign.NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "notepadrea_light.png"));
     }
 
     protected override void Dispose(bool disposing)

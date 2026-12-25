@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using NoreaDesign;
 using ScintillaNET;
 
 namespace NotepadREA;
@@ -11,9 +12,11 @@ public sealed partial class MainForm : Form
 {
     readonly Settings _settings = Settings.Load();
     readonly TabStrip _strip = new();
+    readonly FileExplorerPanel _explorer = new();
+    readonly Splitter _explorerSplitter = new() { Dock = DockStyle.Left, Width = 3 };
     readonly Panel _host = new() { Dock = DockStyle.Fill };
     readonly SplitContainer _mainSplit = new() { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterWidth = 6, Panel2Collapsed = true };
-    readonly TerminalPanel _terminal = new();
+    TerminalPanel? _terminal;
     readonly MiniMap _mini = new();
     readonly FindPanel _findPanel;
     readonly MenuStrip _menu = new() { RenderMode = ToolStripRenderMode.ManagerRenderMode, Padding = new Padding(4, 2, 0, 2) };
@@ -35,27 +38,54 @@ public sealed partial class MainForm : Form
     readonly string[] _startupArgs;
 
     ToolStripMenuItem _miWrap = null!, _miWs = null!, _miEol = null!, _miGuides = null!, _miLineNo = null!, _miTop = null!,
-        _miReadOnly = null!, _miMini = null!, _miSmart = null!, _miRestore = null!, _miSnapshot = null!;
+        _miReadOnly = null!, _miMini = null!, _miExplorer = null!, _miSmart = null!, _miRestore = null!, _miSnapshot = null!;
     bool _checkingDisk, _closing;
+    readonly bool _previewMode;
     FormWindowState _preFullScreenState;
+    Theme? _lastToolbarTheme;
+    int _lastToolbarDpi;
 
-    Theme CurrentTheme => Theme.ByName(_settings.ThemeName);
+    // Internal test/diagnostics hooks
+    internal bool? HighContrastOverride { get; set; }
+    internal bool SuppressMessageBoxes { get; set; }
+    internal Theme EffectiveTheme => (HighContrastOverride ?? SystemInformation.HighContrast) ? Theme.HighContrast : Theme.ByName(_settings.ThemeName);
+    internal Document? CurrentDocument => Current;
+    internal IReadOnlyList<Document> OpenDocuments => _strip.Documents;
+    internal FileExplorerPanel ExplorerPanel => _explorer;
+    internal FindPanel FindPanelControl => _findPanel;
+    internal TabStrip TabStripControl => _strip;
+    internal bool SaveDocument(Document doc) => Save(doc);
+    internal bool CloseDocumentForTest(Document doc) => CloseDocument(doc, ask: false);
+    internal void TriggerSnapshotSync() => SnapshotNow(synchronous: true);
+    internal void SetThemeByName(string name) { _settings.ThemeName = name; ApplyTheme(); }
+    internal void ToggleExplorer() { _settings.ShowExplorer = !_settings.ShowExplorer; ApplyViewSettings(); }
+
+    Theme CurrentTheme => EffectiveTheme;
     Document? Current => _strip.Selected;
     IEnumerable<Document> Docs => _strip.Documents;
     bool SnapshotActive => _settings.Snapshot && _settings.RestoreSession;
 
     public MainForm(string[] args)
+        : this(args, previewMode: false)
     {
+    }
+
+    internal MainForm(string[] args, bool previewMode)
+    {
+        _previewMode = previewMode;
         _startupArgs = args;
         Text = "NotepadREA";
-        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         AllowDrop = true;
         KeyPreview = true;
-        Size = new Size(1150, 760);
+        var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
+        Size = new Size(Math.Min(1260, wa.Width - 40), Math.Min(800, wa.Height - 40));
         StartPosition = FormStartPosition.CenterScreen;
-        if (_settings.Bounds is { } b && SystemInformation.VirtualScreen.IntersectsWith(b)) { StartPosition = FormStartPosition.Manual; Bounds = b; }
-        if (_settings.Maximized) WindowState = FormWindowState.Maximized;
+        if (!previewMode && _settings.Bounds is { } b && SystemInformation.VirtualScreen.IntersectsWith(b)) { StartPosition = FormStartPosition.Manual; Bounds = b; }
+        if (!previewMode && _settings.Maximized) WindowState = FormWindowState.Maximized;
 
+        SuspendLayout();
         _findPanel = new FindPanel(() => Current?.Editor);
 
         BuildMenu();
@@ -64,18 +94,22 @@ public sealed partial class MainForm : Form
         foreach (ToolStripStatusLabel l in _status.Items) l.Padding = new Padding(8, 0, 8, 0);
 
         _mainSplit.Panel1.Controls.Add(_host);
-        _mainSplit.Panel2.Controls.Add(_terminal);
-        _terminal.CloseRequested += (_, _) => ToggleTerminal();
+
+        _explorer.FileActivated += async (_, filePath) => await OpenFileAsync(filePath);
+        _explorer.CloseRequested += (_, _) => { _settings.ShowExplorer = false; ApplyViewSettings(); };
 
         // Ordine di aggiunta = ordine inverso di aggancio (l'ultimo aggiunto è il più esterno)
         Controls.Add(_mainSplit);
         Controls.Add(_mini);
         Controls.Add(_findPanel);
         Controls.Add(_strip);
+        Controls.Add(_explorerSplitter);
+        Controls.Add(_explorer);
         Controls.Add(_toolbar);
         Controls.Add(_menu);
         Controls.Add(_status);
         MainMenuStrip = _menu;
+        ResumeLayout(true);
 
         _strip.SelectedChanged += (_, _) => OnActiveDocChanged();
         _strip.CloseRequested += (_, d) => CloseDocument(d);
@@ -91,15 +125,33 @@ public sealed partial class MainForm : Form
         _snapshotTimer.Tick += (_, _) => { SnapshotNow(); if (ActiveForm == this) CheckDiskChanges(); };
         Activated += (_, _) => CheckDiskChanges();
         FormClosing += OnFormClosing;
-        Load += (_, _) => RestoreAndOpenArgs();
+        Load += (_, _) => { if (!_previewMode) RestoreAndOpenArgs(); else { ApplyTheme(); ApplyViewSettings(); } };
         HandleCreated += (_, _) => CurrentTheme.ApplyTitleBar(this);
-        DpiChanged += (_, _) => RefreshToolbarIcons();
+        DpiChanged += (_, _) =>
+        {
+            _strip.UpdateDpiLayout();
+            _explorer.UpdateDpiLayout();
+            _findPanel.UpdateDpiLayout();
+            RefreshToolbarIcons();
+        };
 
         KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.F12 || (e.Control && (e.KeyCode == Keys.Oemtilde || e.KeyCode == Keys.Oem5 || (int)e.KeyCode == 192)))
             {
                 ToggleTerminal();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+            else if (e.Control && e.Shift && e.KeyCode == Keys.E)
+            {
+                ToggleExplorer();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+            else if (e.Control && e.KeyCode == Keys.Oemcomma)
+            {
+                OpenSettingsDialog();
                 e.Handled = true;
                 e.SuppressKeyPress = true;
             }
@@ -269,6 +321,7 @@ public sealed partial class MainForm : Form
                 _miEol = Item("Mostra fine riga", () => Toggle(() => _settings.ShowEol = !_settings.ShowEol)),
                 _miGuides = Item("Mostra guide di rientro", () => Toggle(() => _settings.ShowIndentGuides = !_settings.ShowIndentGuides))),
             _miLineNo = Item("Numeri di riga", () => Toggle(() => _settings.ShowLineNumbers = !_settings.ShowLineNumbers)),
+            _miExplorer = Item("Esplora file", ToggleExplorer, Keys.Control | Keys.Shift | Keys.E),
             _miMini = Item("Minimappa", () => Toggle(() => _settings.ShowMinimap = !_settings.ShowMinimap), Keys.Control | Keys.Shift | Keys.M),
             _miSmart = Item("Evidenzia occorrenze della parola selezionata", () => Toggle(() => _settings.SmartHighlight = !_settings.SmartHighlight)),
             Sub("Zoom",
@@ -290,6 +343,8 @@ public sealed partial class MainForm : Form
         _miRestore = Item("Ripristina sessione all'avvio", () => { _settings.RestoreSession = !_settings.RestoreSession; UpdateSnapshotTimer(); });
         _miSnapshot = Item("Salvataggio automatico dei file non salvati (recupero sessione)", () => { _settings.Snapshot = !_settings.Snapshot; UpdateSnapshotTimer(); });
         var settings = Sub("Impos&tazioni",
+            Item("&Preferenze...", OpenSettingsDialog, Keys.Control | Keys.Oemcomma, "Ctrl+,"),
+            Sep(),
             _miRestore, _miSnapshot,
             Sep(),
             Item("Apri cartella impostazioni e backup", () => { Directory.CreateDirectory(Settings.Dir); Process.Start("explorer.exe", Settings.Dir); }));
@@ -344,10 +399,17 @@ public sealed partial class MainForm : Form
         };
 
         var help = Sub("&?",
-            Item("Informazioni su NotepadREA...", () => MessageBox.Show(this,
-                "NotepadREA 2.0\n\nEditor di testo ricostruito da zero partendo dall'analisi statica (REA) di Notepad++ 8.9.8.1 portable.\n" +
-                "Motore di editing: Scintilla + Lexilla (gli stessi componenti identificati nel binario originale).\n\n" +
-                "Non contiene codice di Notepad++.", "Informazioni", MessageBoxButtons.OK, MessageBoxIcon.Information), Keys.F1));
+            Item("Informazioni su NotepadREA...", () =>
+            {
+                var infoVer = typeof(MainForm).Assembly
+                    .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+                    .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+                    .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0";
+                MessageBox.Show(this,
+                    $"NotepadREA v{infoVer}\n\nEditor di testo ricostruito da zero partendo dall'analisi statica (REA) di Notepad++ 8.9.8.1 portable.\n" +
+                    "Motore di editing: Scintilla + Lexilla (gli stessi componenti identificati nel binario originale).\n\n" +
+                    "Non contiene codice di Notepad++.", "Informazioni", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }, Keys.F1));
 
         _menu.Items.AddRange([file, edit, search, view, _encMenu, _langMenu, settings, macro, tools, window, help]);
         edit.DropDownOpening += (_, _) => _miReadOnly.Checked = Current?.IsReadOnly == true;
@@ -384,21 +446,29 @@ public sealed partial class MainForm : Form
             new ToolStripSeparator(),
             B(Icons.Wrap, "A capo automatico (Alt+Z)", () => Toggle(() => _settings.WordWrap = !_settings.WordWrap)),
             B(Icons.Symbols, "Mostra tutti i caratteri", () => Toggle(() => { bool v = !(_settings.ShowWhitespace && _settings.ShowEol); _settings.ShowWhitespace = _settings.ShowEol = v; })),
+            B(Icons.Explorer, "Esplora file (Ctrl+Maiusc+E)", ToggleExplorer),
             B(Icons.Minimap, "Minimappa (Ctrl+Maiusc+M)", () => Toggle(() => _settings.ShowMinimap = !_settings.ShowMinimap)),
+            B(Icons.Settings, "Preferenze (Ctrl+,)", OpenSettingsDialog),
             B(Icons.Theme, "Tema successivo (Ctrl+Maiusc+K)", CycleTheme),
         ]);
     }
 
     void RefreshToolbarIcons()
     {
-        int px = (int)Math.Round(18 * DeviceDpi / 96.0);
-        _toolbar.ImageScalingSize = new Size(px, px);
-        var color = CurrentTheme.UiFore;
-        foreach (var b in _toolbar.Items.OfType<ToolStripButton>())
+        var t = CurrentTheme;
+        if (_lastToolbarTheme != t || _lastToolbarDpi != DeviceDpi)
         {
-            var old = b.Image;
-            b.Image = Icons.Render((char)b.Tag!, color, px);
-            old?.Dispose();
+            _lastToolbarTheme = t;
+            _lastToolbarDpi = DeviceDpi;
+            int px = (int)Math.Round(18 * DeviceDpi / 96.0);
+            _toolbar.ImageScalingSize = new Size(px, px);
+            var color = t.UiFore;
+            foreach (var b in _toolbar.Items.OfType<ToolStripButton>())
+            {
+                var old = b.Image;
+                b.Image = Icons.Render((char)b.Tag!, color, px);
+                old?.Dispose();
+            }
         }
         // stato "attivo" dei pulsanti interruttore
         foreach (var b in _toolbar.Items.OfType<ToolStripButton>())
@@ -406,6 +476,7 @@ public sealed partial class MainForm : Form
             {
                 Icons.Wrap => _settings.WordWrap,
                 Icons.Symbols => _settings.ShowWhitespace && _settings.ShowEol,
+                Icons.Explorer => _settings.ShowExplorer,
                 Icons.Minimap => _settings.ShowMinimap,
                 _ => false,
             };

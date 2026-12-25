@@ -83,8 +83,9 @@ public static class GitGutter
         return hunks;
     }
 
-    public static async Task UpdateGutterAsync(Scintilla sci, string? filePath)
+    public static async Task UpdateGutterAsync(Scintilla sci, string? filePath, CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested || sci.IsDisposed || sci.Disposing) return;
         if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
         {
             ClearGutter(sci);
@@ -105,6 +106,7 @@ public static class GitGutter
         {
             var hunks = await Task.Run(() =>
             {
+                if (ct.IsCancellationRequested) return [];
                 try
                 {
                     var psi = new ProcessStartInfo("git", $"diff --no-ext-diff -U0 --no-color -- \"{fileName}\"")
@@ -117,38 +119,61 @@ public static class GitGutter
                     };
                     using var proc = Process.Start(psi);
                     if (proc == null) return [];
+                    using var reg = ct.Register(() =>
+                    {
+                        try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    });
                     string output = proc.StandardOutput.ReadToEnd();
                     proc.WaitForExit(1500);
-                    return ParseDiffOutput(output);
+                    return ct.IsCancellationRequested ? [] : ParseDiffOutput(output);
                 }
                 catch { return []; }
-            });
+            }, ct).ConfigureAwait(false);
 
-            if (sci.IsDisposed) return;
-
-            sci.MarkerDeleteAll(MarkerAdded);
-            sci.MarkerDeleteAll(MarkerModified);
-            sci.MarkerDeleteAll(MarkerDeleted);
-
-            foreach (var h in hunks)
+            if (ct.IsCancellationRequested || sci.IsDisposed || sci.Disposing) return;
+            void ApplyMarkers()
             {
-                int marker = h.Status switch
-                {
-                    GitLineStatus.Added => MarkerAdded,
-                    GitLineStatus.Modified => MarkerModified,
-                    _ => MarkerDeleted
-                };
+                if (ct.IsCancellationRequested || sci.IsDisposed || sci.Disposing) return;
+                sci.MarkerDeleteAll(MarkerAdded);
+                sci.MarkerDeleteAll(MarkerModified);
+                sci.MarkerDeleteAll(MarkerDeleted);
 
-                for (int i = 0; i < h.Count; i++)
+                foreach (var h in hunks)
                 {
-                    int lineIdx = h.Line + i;
-                    if (lineIdx < sci.Lines.Count)
+                    int marker = h.Status switch
                     {
-                        sci.Lines[lineIdx].MarkerAdd(marker);
+                        GitLineStatus.Added => MarkerAdded,
+                        GitLineStatus.Modified => MarkerModified,
+                        _ => MarkerDeleted
+                    };
+
+                    for (int i = 0; i < h.Count; i++)
+                    {
+                        int lineIdx = h.Line + i;
+                        if (lineIdx < sci.Lines.Count)
+                        {
+                            sci.Lines[lineIdx].MarkerAdd(marker);
+                        }
                     }
                 }
             }
+
+            if (sci.InvokeRequired)
+            {
+                try
+                {
+                    if (!ct.IsCancellationRequested && !sci.IsDisposed && !sci.Disposing && sci.IsHandleCreated)
+                        sci.BeginInvoke(ApplyMarkers);
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }
+            else
+            {
+                ApplyMarkers();
+            }
         }
+        catch (OperationCanceledException) { }
         catch { }
     }
 
@@ -164,9 +189,28 @@ public static class GitGutter
 
     public static void ClearGutter(Scintilla sci)
     {
-        if (sci.IsDisposed) return;
-        sci.MarkerDeleteAll(MarkerAdded);
-        sci.MarkerDeleteAll(MarkerModified);
-        sci.MarkerDeleteAll(MarkerDeleted);
+        if (sci.IsDisposed || sci.Disposing) return;
+        void Clear()
+        {
+            if (sci.IsDisposed || sci.Disposing) return;
+            sci.MarkerDeleteAll(MarkerAdded);
+            sci.MarkerDeleteAll(MarkerModified);
+            sci.MarkerDeleteAll(MarkerDeleted);
+        }
+
+        if (sci.InvokeRequired)
+        {
+            try
+            {
+                if (!sci.IsDisposed && !sci.Disposing && sci.IsHandleCreated)
+                    sci.BeginInvoke(Clear);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+        else
+        {
+            Clear();
+        }
     }
 }

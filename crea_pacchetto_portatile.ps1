@@ -13,26 +13,28 @@ Write-Host "=== Generazione Pacchetto Portatile NOREA Suite ===" -ForegroundColo
 if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
 New-Item -ItemType Directory -Path $outDir | Out-Null
 
+$projects = @(
+    "NotepadREA\NotepadREA.csproj",
+    "NoreaLauncher\NoreaLauncher.csproj",
+    "NoreaCli\NoreaCli.csproj",
+    "WinSCPREA\WinSCPREA.csproj",
+    "EverythingREA\EverythingREA.csproj",
+    "TriliumREA\TriliumREA.csproj",
+    "FilesREA\FilesREA.csproj",
+    "SettleREA\SettleREA.csproj"
+)
 if ($SelfContained) {
     Write-Host "[1/3] Compilazione Self-Contained (Zero Dipendenze)..." -ForegroundColor Yellow
-    dotnet publish "$root\NotepadREA\NotepadREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\NoreaLauncher\NoreaLauncher.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\NoreaCli\NoreaCli.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\WinSCPREA\WinSCPREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\EverythingREA\EverythingREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\TriliumREA\TriliumREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\FilesREA\FilesREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\SettleREA\SettleREA.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
+    foreach ($proj in $projects) {
+        dotnet publish (Join-Path $root $proj) -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o "$outDir"
+        if ($LASTEXITCODE -ne 0) { throw "dotnet publish fallito per $proj (exit $LASTEXITCODE)" }
+    }
 } else {
     Write-Host "[1/3] Compilazione Portatile ad alte prestazioni..." -ForegroundColor Yellow
-    dotnet publish "$root\NotepadREA\NotepadREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\NoreaLauncher\NoreaLauncher.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\NoreaCli\NoreaCli.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\WinSCPREA\WinSCPREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\EverythingREA\EverythingREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\TriliumREA\TriliumREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\FilesREA\FilesREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
-    dotnet publish "$root\SettleREA\SettleREA.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
+    foreach ($proj in $projects) {
+        dotnet publish (Join-Path $root $proj) -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "$outDir"
+        if ($LASTEXITCODE -ne 0) { throw "dotnet publish fallito per $proj (exit $LASTEXITCODE)" }
+    }
 }
 if (Test-Path "$outDir\NoreaCli.exe") { Copy-Item "$outDir\NoreaCli.exe" "$outDir\norea.exe" -Force }
 Set-Content -Path "$outDir\norea.cmd" -Value "@echo off`r`n`"%~dp0norea.exe`" %*" -Encoding ASCII
@@ -48,6 +50,7 @@ Copy-Item "$root\ANALISI_EVERYTHING_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_TRILIUM_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_FILES_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_SETTLE_REA.md" -Destination "$outDir\" -Force
+Copy-Item "$root\norea_catalog.json" -Destination "$outDir\" -Force
 Copy-Item "$root\CHANGELOG.md" -Destination "$outDir\" -Force -ErrorAction SilentlyContinue
 Copy-Item "$root\docs\TELEMETRIA.md" -Destination "$outDir\" -Force -ErrorAction SilentlyContinue
 

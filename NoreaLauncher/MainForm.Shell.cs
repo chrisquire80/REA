@@ -1,7 +1,3 @@
-using System.Diagnostics;
-using System.Drawing.Drawing2D;
-using System.Drawing.Text;
-using System.Runtime.InteropServices;
 using NoreaDesign;
 
 namespace NoreaLauncher;
@@ -21,48 +17,92 @@ public sealed partial class MainForm
         _trayMenu.Items.Add(new ToolStripSeparator());
         _trayMenu.Items.Add("Impostazioni...", null, (_, _) => { RestoreFromTray(); ToggleSettings(true); });
         _trayMenu.Items.Add("Esci da NOREA Launcher", null, (_, _) => QuitApplication());
+        NoreaFluentChrome.ApplyMenuTheme(_trayMenu, _theme.Palette);
     }
 
-    void ApplyTheme()
+    void OnUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
     {
-        _theme = LauncherTheme.FromAppearance(_settings.Appearance);
-        ApplyDwmDarkFrame();
+        if (IsDisposed || !IsHandleCreated) return;
+        try { BeginInvoke(() => ApplyTheme()); } catch { }
+    }
 
+    LauncherTheme ResolveActiveTheme(LauncherTheme? explicitTheme)
+    {
+        var baseTheme = explicitTheme ?? LauncherTheme.FromAppearance(_settings.Appearance);
+        var resolved = NoreaFluentChrome.ResolvePalette(baseTheme.Palette, HighContrastOverride);
+        return ReferenceEquals(resolved, baseTheme.Palette) ? baseTheme : LauncherTheme.FromPalette(resolved);
+    }
+
+    internal void ApplyTheme(LauncherTheme? explicitTheme = null, bool skipDetailRebind = false)
+    {
+        _theme = ResolveActiveTheme(explicitTheme);
+        NoreaFluentChrome.ApplyWindows11Frame(this, _theme.Palette);
+
+        SuspendLayout();
         BackColor = _theme.Bg;
-        _toolbar.BackColor = _theme.Bg;
-        _sidebar.BackColor = _theme.PanelBg;
+        ForeColor = _theme.TextPrimary;
+
+        _headerPanel.BackColor = _theme.HeaderBg;
+        _brandLabel.ForeColor = _theme.TextPrimary;
+        _searchBox.ApplyPalette(_theme.Palette);
+        _btnRefresh.ApplyPalette(_theme.Palette);
+        _btnTheme.IconGlyph = _theme.IsDark ? "sun" : "moon";
+        _btnTheme.Text = _theme.IsDark ? "Chiaro" : "Scuro";
+        _btnTheme.AccessibleName = _theme.IsDark ? "Passa al tema chiaro" : "Passa al tema scuro";
+        _btnTheme.ApplyPalette(_theme.Palette);
+        _btnSettings.ApplyPalette(_theme.Palette);
+
+        _infoBar.ApplyTheme(_theme);
+
+        _mainHost.BackColor = _theme.Bg;
+        _leftCard.ApplyPalette(_theme.Palette, usePanelBg: true);
+        _filterBar.BackColor = _theme.PanelBg;
+        _filterAllBtn.ApplyPalette(_theme.Palette);
+        _filterInstalledBtn.ApplyPalette(_theme.Palette);
+        _filterReadyBtn.ApplyPalette(_theme.Palette);
+        _filterRunningBtn.ApplyPalette(_theme.Palette);
         _sidebarList.BackColor = _theme.PanelBg;
-        _detailView.SetTheme(_theme);
+        if (!skipDetailRebind)
+        {
+            foreach (var item in _rowControls)
+                item.SetTheme(_theme);
+        }
 
-        _btnRefresh.BackColor = _theme.SecondaryBtnBg;
-        _btnRefresh.ForeColor = _theme.SecondaryBtnFg;
-        _btnRefresh.FlatAppearance.BorderColor = _theme.Border;
+        _emptyStatePanel.ApplyPalette(_theme.Palette);
+        _emptyTitle.BackColor = _theme.CardBg;
+        _emptyTitle.ForeColor = _theme.TextPrimary;
+        _emptySub.BackColor = _theme.CardBg;
+        _emptySub.ForeColor = _theme.TextSecondary;
+        _btnResetFilters.ApplyPalette(_theme.Palette);
 
-        _searchBox.BackColor = _theme.InputBg;
-        _tbSearch.BackColor = _theme.InputBg;
-        _tbSearch.ForeColor = _theme.TextPrimary;
+        if (!skipDetailRebind)
+            _detailView.SetTheme(_theme);
+        _settingsView?.SetTheme(_theme);
 
-        _chipCtrlK.BackColor = _theme.SecondaryBtnBg;
-        _chipCtrlK.ForeColor = _theme.TextSecondary;
-        _chipCtrlK.FlatAppearance.BorderColor = _theme.BorderStrong;
+        _statusBar.BackColor = _theme.HeaderBg;
+        _statusLeftLabel.BackColor = _theme.HeaderBg;
+        _statusLeftLabel.ForeColor = _theme.TextMuted;
+        _statusRightLabel.BackColor = _theme.HeaderBg;
+        _statusRightLabel.ForeColor = _theme.TextMuted;
 
-        _settingsView.SetTheme(_theme);
-        foreach (var item in _sidebarList.Controls.OfType<AppListSideItem>())
-            item.SetTheme(_theme);
+        if (_trayMenu.Visible)
+            NoreaFluentChrome.ApplyMenuTheme(_trayMenu, _theme.Palette);
 
+        ResumeLayout(true);
         Invalidate(true);
     }
 
-    public void ExportPreviews(string outDir)
-    {
+    public void ExportPreviews(string outDir) =>
         PreviewExporter.ExportPreviews(this, outDir);
-    }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        _settings.Maximized = WindowState == FormWindowState.Maximized;
-        _settings.Bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-        _settings.Save();
+        if (_persistOnClose)
+        {
+            _settings.Maximized = WindowState == FormWindowState.Maximized;
+            _settings.Bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            _settings.Save();
+        }
 
         if (!_forceQuit && _settings.KeepInTray && e.CloseReason == CloseReason.UserClosing)
         {
@@ -70,38 +110,26 @@ public sealed partial class MainForm
             Hide();
             return;
         }
-        _trayIcon.Visible = false;
+        if (_trayIcon is not null) _trayIcon.Visible = false;
         base.OnFormClosing(e);
-    }
-
-    protected override void WndProc(ref Message m)
-    {
-        const int WM_NCHITTEST = 0x84;
-        const int HTLEFT = 10, HTRIGHT = 11, HTTOP = 12, HTTOPLEFT = 13, HTTOPRIGHT = 14, HTBOTTOM = 15, HTBOTTOMLEFT = 16, HTBOTTOMRIGHT = 17;
-
-        base.WndProc(ref m);
-        if (m.Msg == WM_NCHITTEST && WindowState == FormWindowState.Normal)
-        {
-            var pt = PointToClient(Cursor.Position);
-            int g = 6;
-            if (pt.X < g && pt.Y < g) m.Result = (IntPtr)HTTOPLEFT;
-            else if (pt.X > Width - g && pt.Y < g) m.Result = (IntPtr)HTTOPRIGHT;
-            else if (pt.X < g && pt.Y > Height - g) m.Result = (IntPtr)HTBOTTOMLEFT;
-            else if (pt.X > Width - g && pt.Y > Height - g) m.Result = (IntPtr)HTBOTTOMRIGHT;
-            else if (pt.X < g) m.Result = (IntPtr)HTLEFT;
-            else if (pt.X > Width - g) m.Result = (IntPtr)HTRIGHT;
-            else if (pt.Y < g) m.Result = (IntPtr)HTTOP;
-            else if (pt.Y > Height - g) m.Result = (IntPtr)HTBOTTOM;
-        }
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            if (_enableBackgroundServices)
+                Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             _procTimer.Dispose();
-            _trayIcon.Dispose();
+            _trayIcon?.Dispose();
             _trayMenu.Dispose();
+            _brandFont.Dispose();
+            _badgeFont.Dispose();
+            _bodyFont.Dispose();
+            _bodyBoldFont.Dispose();
+            _pillFont.Dispose();
+            _emptyTitleFont.Dispose();
+            _footerFont.Dispose();
         }
         base.Dispose(disposing);
     }

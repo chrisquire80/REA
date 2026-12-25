@@ -65,10 +65,52 @@ public static class LauncherUtil
 
     public static int CompareVersions(string v1, string v2)
     {
-        string c1 = v1.TrimStart('v', 'V');
-        string c2 = v2.TrimStart('v', 'V');
-        if (Version.TryParse(c1, out var parsed1) && Version.TryParse(c2, out var parsed2))
-            return parsed1.CompareTo(parsed2);
+        static (Version? Core, string Pre) SplitSemVer(string raw)
+        {
+            string s = raw.Trim().TrimStart('v', 'V');
+            int plusIdx = s.IndexOf('+');
+            if (plusIdx >= 0) s = s[..plusIdx];
+            int dashIdx = s.IndexOf('-');
+            string coreStr = dashIdx >= 0 ? s[..dashIdx] : s;
+            string pre = dashIdx >= 0 ? s[(dashIdx + 1)..] : "";
+            return (Version.TryParse(coreStr, out var v) ? v : null, pre);
+        }
+
+        static Version NormalizeCore(Version v) =>
+            new(v.Major, v.Minor, v.Build < 0 ? 0 : v.Build, v.Revision < 0 ? 0 : v.Revision);
+
+        var (core1, pre1) = SplitSemVer(v1);
+        var (core2, pre2) = SplitSemVer(v2);
+
+        if (core1 is not null && core2 is not null)
+        {
+            int cmp = NormalizeCore(core1).CompareTo(NormalizeCore(core2));
+            if (cmp != 0) return cmp;
+
+            bool empty1 = string.IsNullOrEmpty(pre1);
+            bool empty2 = string.IsNullOrEmpty(pre2);
+            if (empty1 && empty2) return 0;
+            if (empty1) return 1;
+            if (empty2) return -1;
+
+            string[] seg1 = pre1.Split('.');
+            string[] seg2 = pre2.Split('.');
+            int count = Math.Min(seg1.Length, seg2.Length);
+            for (int i = 0; i < count; i++)
+            {
+                bool num1 = int.TryParse(seg1[i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int n1);
+                bool num2 = int.TryParse(seg2[i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int n2);
+                int segCmp = (num1 && num2) ? n1.CompareTo(n2)
+                    : num1 ? -1
+                    : num2 ? 1
+                    : string.Compare(seg1[i], seg2[i], StringComparison.OrdinalIgnoreCase);
+                if (segCmp != 0) return segCmp;
+            }
+            return seg1.Length.CompareTo(seg2.Length);
+        }
+
+        string c1 = v1.Trim().TrimStart('v', 'V');
+        string c2 = v2.Trim().TrimStart('v', 'V');
         return string.Compare(c1, c2, StringComparison.OrdinalIgnoreCase);
     }
 

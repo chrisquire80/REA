@@ -17,14 +17,39 @@ internal static class Program
                     ReportUnhandledException(exception);
             };
 
-            string? initialPath = args.FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal) && Directory.Exists(a));
+            string? exportDir = GetArgValue(args, "--export-preview");
+            string? initialPath = args.FirstOrDefault(a =>
+                !a.StartsWith("--", StringComparison.Ordinal) &&
+                !string.Equals(a, exportDir, StringComparison.OrdinalIgnoreCase) &&
+                Directory.Exists(a));
+
             ApplicationConfiguration.Initialize();
+
+            if (!string.IsNullOrWhiteSpace(exportDir))
+            {
+                using var previewForm = new MainForm(initialPath);
+                previewForm.Show();
+                Application.DoEvents();
+                previewForm.ExportPreviews(exportDir);
+                return;
+            }
+
             Application.Run(new MainForm(initialPath));
         }
         catch (Exception exception)
         {
             ReportUnhandledException(exception);
         }
+    }
+
+    private static string? GetArgValue(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase))
+                return args[i + 1];
+        }
+        return null;
     }
 
     private static void ReportUnhandledException(Exception exception)

@@ -27,6 +27,8 @@ public sealed class Settings
     public bool ShowIndentGuides { get; set; } = true;
     public bool ShowLineNumbers { get; set; } = true;
     public bool ShowMinimap { get; set; } = true;
+    public bool ShowExplorer { get; set; } = true;
+    public string? ExplorerRoot { get; set; }
     public bool SmartHighlight { get; set; } = true;
     public string? ThemeName { get; set; }
     public bool DarkMode { get; set; }  // formato v1
@@ -40,7 +42,16 @@ public sealed class Settings
     public Rectangle? Bounds { get; set; }
     public bool Maximized { get; set; }
 
-    public static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NotepadREA");
+    public static string Dir
+    {
+        get
+        {
+            string? ov = Environment.GetEnvironmentVariable("NOTEPADREA_SETTINGS_DIR");
+            return string.IsNullOrWhiteSpace(ov)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NotepadREA")
+                : Path.GetFullPath(ov);
+        }
+    }
     public static string BackupDir => Path.Combine(Dir, "backup");
     static string FilePath => Path.Combine(Dir, "settings.json");
     static readonly JsonSerializerOptions Opts = new() { WriteIndented = true };

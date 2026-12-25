@@ -1,16 +1,15 @@
 using System.Diagnostics;
-using System.Drawing.Drawing2D;
-using System.Drawing.Text;
-using System.Runtime.InteropServices;
 using NoreaDesign;
 
 namespace NoreaLauncher;
 
 public sealed partial class MainForm
 {
-    void ShowPendingDeferredUpdateStatus()
+    void ShowPendingDeferredUpdateStatus() =>
+        DisplayDeferredUpdateStatus(CloudUpdateService.ConsumeDeferredUpdateStatus());
+
+    internal void DisplayDeferredUpdateStatus(DeferredUpdateStatus? deferred)
     {
-        var deferred = CloudUpdateService.ConsumeDeferredUpdateStatus();
         if (deferred is null) return;
 
         if (deferred.Success)
@@ -43,8 +42,8 @@ public sealed partial class MainForm
             _infoBar.ShowMessage("Verifica disponibilità aggiornamenti su GitHub...", InfoBarControl.BarType.Info, _theme);
         }
 
-        string currentVer = "v" + (typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "2.6.1");
-        var check = await CloudUpdateService.CheckForUpdatesAsync(_settings.GitHubRepo, currentVer, _settings.IncludePreReleases);
+        string currentVer = LauncherVersion;
+        var check = await CloudUpdateService.CheckForUpdatesAsync(_settings.GitHubRepo, currentVer, _settings.EffectiveIncludePreReleases);
         if (check.NotFound)
         {
             _infoBar.ShowMessage(
@@ -60,7 +59,6 @@ public sealed partial class MainForm
             _settings.LastCloudCheckUtc = DateTime.UtcNow;
             _settings.Save();
 
-            // Mostra flyout toast in stile ArtCraft / Modern Dark
             var flyout = new UpdateNotificationFlyout(
                 appName: "NotepadREA",
                 oldVersion: currentVer,
@@ -155,8 +153,8 @@ public sealed partial class MainForm
 
     void LaunchAppCustomArgs(AppEntry app)
     {
-        var input = Microsoft.VisualBasic.Interaction.InputBox("Inserisci argomenti CLI da passare all'applicazione:", $"Avvia {app.DisplayName}", "");
-        if (input == null) return;
+        string? input = PromptCustomArgs(app.DisplayName);
+        if (input is null) return;
 
         var exe = app.InstalledExePath ?? app.DistExePath;
         if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return;
@@ -197,6 +195,85 @@ public sealed partial class MainForm
         }
     }
 
+    string? PromptCustomArgs(string appName)
+    {
+        float s = DeviceDpi / 96f;
+        using var dlg = new Form
+        {
+            Text = $"Avvia {appName}",
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            StartPosition = FormStartPosition.CenterParent,
+            ClientSize = new Size((int)(430 * s), (int)(148 * s)),
+            BackColor = _theme.Bg,
+            ForeColor = _theme.TextPrimary,
+            Font = NoreaStyles.CreateUiFont(9.2f)
+        };
+        dlg.HandleCreated += (_, _) => NoreaFluentChrome.ApplyWindows11Frame(dlg, _theme.Palette);
+
+        var lbl = new Label
+        {
+            Text = "Inserisci argomenti CLI da passare all'applicazione:",
+            Location = new Point((int)(18 * s), (int)(18 * s)),
+            AutoSize = true,
+            ForeColor = _theme.TextSecondary,
+            BackColor = _theme.Bg
+        };
+        var inputBox = new NoreaCardPanel
+        {
+            CornerRadius = 6,
+            FillColor = _theme.InputBg,
+            BorderColor = _theme.BorderStrong,
+            Bounds = new Rectangle((int)(18 * s), (int)(46 * s), (int)(394 * s), (int)(32 * s))
+        };
+        var tb = new TextBox
+        {
+            BorderStyle = BorderStyle.None,
+            BackColor = _theme.InputBg,
+            ForeColor = _theme.TextPrimary,
+            Font = NoreaStyles.CreateDataFont(9f),
+            AccessibleName = $"Argomenti CLI per {appName}"
+        };
+        tb.Bounds = new Rectangle((int)(10 * s), (inputBox.Height - tb.PreferredHeight) / 2, inputBox.Width - (int)(20 * s), tb.PreferredHeight);
+        inputBox.Controls.Add(tb);
+
+        var btnOk = new NoreaFluentButton
+        {
+            Kind = NoreaButtonKind.Primary,
+            IconGlyph = "play",
+            Text = "Avvia",
+            Font = NoreaStyles.CreateUiFont(8.8f, FontStyle.Bold),
+            Bounds = new Rectangle((int)(310 * s), (int)(96 * s), (int)(102 * s), (int)(34 * s)),
+            AccessibleName = "Avvia con argomenti"
+        };
+        btnOk.ApplyPalette(_theme.Palette);
+
+        var btnCancel = new NoreaFluentButton
+        {
+            Kind = NoreaButtonKind.Secondary,
+            Text = "Annulla",
+            Font = NoreaStyles.CreateUiFont(8.8f, FontStyle.Bold),
+            Bounds = new Rectangle((int)(200 * s), (int)(96 * s), (int)(100 * s), (int)(34 * s)),
+            AccessibleName = "Annulla avvio"
+        };
+        btnCancel.ApplyPalette(_theme.Palette);
+
+        btnOk.Clicked += (_, _) => { dlg.DialogResult = DialogResult.OK; dlg.Close(); };
+        btnCancel.Clicked += (_, _) => { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); };
+        dlg.KeyPreview = true;
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter) { dlg.DialogResult = DialogResult.OK; dlg.Close(); }
+            else if (e.KeyCode == Keys.Escape) { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); }
+        };
+
+        dlg.Controls.AddRange([lbl, inputBox, btnCancel, btnOk]);
+        dlg.Shown += (_, _) => tb.Focus();
+
+        return dlg.ShowDialog(this) == DialogResult.OK ? tb.Text : null;
+    }
+
     void StopAppProcess(AppEntry app)
     {
         try
@@ -221,7 +298,6 @@ public sealed partial class MainForm
                 return;
             }
 
-            // Tentativo 1: Chiusura ordinata
             foreach (var p in procs)
             {
                 try { p.CloseMainWindow(); } catch { }
@@ -284,8 +360,8 @@ public sealed partial class MainForm
             appName: app.DisplayName,
             oldVersion: oldVer,
             newVersion: newVer,
-            author: app.AuthorBadge.StartsWith("BY ", StringComparison.OrdinalIgnoreCase) 
-                ? "by " + app.AuthorBadge[3..] 
+            author: app.AuthorBadge.StartsWith("BY ", StringComparison.OrdinalIgnoreCase)
+                ? "by " + app.AuthorBadge[3..]
                 : app.AuthorBadge,
             changelogUrl: "https://github.com/chrisquire80/REA/releases",
             changelogText: changelog,

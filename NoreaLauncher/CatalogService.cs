@@ -68,15 +68,32 @@ public static partial class CatalogService
     public static bool RefreshRunningProcesses(IEnumerable<AppEntry> apps)
     {
         bool changed = false;
-        foreach (var app in apps)
+        var appList = apps as IList<AppEntry> ?? apps.ToList();
+        if (appList.Count == 0) return false;
+
+        var byId = new Dictionary<string, List<AppEntry>>(StringComparer.OrdinalIgnoreCase);
+        var matched = new Dictionary<AppEntry, (bool Running, int? Pid)>();
+        foreach (var app in appList)
         {
-            bool running = false;
-            int? pid = null;
-            try
+            if (!byId.TryGetValue(app.Id, out var bucket))
             {
-                var procs = Process.GetProcessesByName(app.Id);
-                foreach (var p in procs)
+                bucket = [];
+                byId[app.Id] = bucket;
+            }
+            bucket.Add(app);
+            matched[app] = (false, null);
+        }
+
+        Process[]? allProcs = null;
+        try
+        {
+            allProcs = Process.GetProcesses();
+            foreach (var p in allProcs)
+            {
+                if (!byId.TryGetValue(p.ProcessName, out var bucket)) continue;
+                foreach (var app in bucket)
                 {
+                    if (matched[app].Running) continue;
                     try
                     {
                         string? fn = p.MainModule?.FileName;
@@ -84,26 +101,32 @@ public static partial class CatalogService
                             (string.Equals(fn, app.InstalledExePath, StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(fn, app.DistExePath, StringComparison.OrdinalIgnoreCase)))
                         {
-                            running = true;
-                            pid = p.Id;
-                            break;
+                            matched[app] = (true, p.Id);
                         }
                     }
                     catch
                     {
                         // Se non possiamo accedere a MainModule (permessi), consideriamo comunque il processo
-                        running = true;
-                        pid = p.Id;
-                        break;
+                        matched[app] = (true, p.Id);
                     }
                 }
-                foreach (var p in procs) p.Dispose();
             }
-            catch (Exception ex)
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Errore verifica stato processi", ex);
+        }
+        finally
+        {
+            if (allProcs is not null)
             {
-                Log.Warn($"Errore verifica stato processi per {app.Id}", ex);
+                foreach (var p in allProcs) p.Dispose();
             }
+        }
 
+        foreach (var app in appList)
+        {
+            var (running, pid) = matched[app];
             if (app.IsRunning != running || app.RunningPid != pid)
             {
                 app.IsRunning = running;
