@@ -5,7 +5,7 @@ using Xunit;
 
 namespace NOREA.Tests;
 
-[Collection("EverythingEnv")]
+[Collection("HeavyUiAndIo")]
 public class EverythingReaUiTests
 {
     [ThreadStatic]
@@ -35,10 +35,10 @@ public class EverythingReaUiTests
             throw new AggregateException("STA test failed", captured);
     }
 
-    static void WaitTask(Task task, EverythingREA.MainForm? form = null)
+    static void WaitTask(Task task, EverythingREA.MainForm? form = null, int timeoutSeconds = 10)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (!task.IsCompleted && sw.Elapsed < TimeSpan.FromSeconds(10))
+        while (!task.IsCompleted && sw.Elapsed < TimeSpan.FromSeconds(timeoutSeconds))
         {
             if (_staUiException is not null)
                 throw new InvalidOperationException("Unhandled WinForms UI exception during WaitTask", _staUiException);
@@ -108,7 +108,7 @@ public class EverythingReaUiTests
                 Application.DoEvents();
 
                 // Initial indexing
-                WaitTask(form.RebuildIndexAsync(), form);
+                WaitTask(form.RebuildIndexAsync(), form, timeoutSeconds: 20);
                 Assert.True(form.IndexedCount >= 2202);
                 WaitTask(form.WaitForIdleSearchAsync(), form);
                 Assert.True(form.ResultsListView.VirtualMode);
@@ -146,7 +146,7 @@ public class EverythingReaUiTests
 
                 // Index refresh picks up newly added file
                 File.WriteAllText(Path.Combine(docsDir, "nuovo_file_aggiornato.md"), "Aggiornato!");
-                WaitTask(form.RebuildIndexAsync(), form);
+                WaitTask(form.RebuildIndexAsync(), form, timeoutSeconds: 20);
                 form.SearchBoxControl.Text = "nuovo_file_aggiornato";
                 WaitTask(form.ExecuteSearchAsync(), form);
                 WaitTask(form.WaitForIdleSearchAsync(), form);

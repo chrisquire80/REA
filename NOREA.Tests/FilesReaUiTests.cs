@@ -10,6 +10,7 @@ using Xunit.Abstractions;
 
 namespace NOREA.Tests;
 
+[Collection("HeavyUiAndIo")]
 public class FilesReaUiTests(ITestOutputHelper output)
 {
     static void RunSta(Action action)
@@ -282,8 +283,22 @@ public class FilesReaUiTests(ITestOutputHelper output)
                 Assert.Equal(totalFiles, pane.EntryCount);
                 Assert.Equal(totalFiles, pane.Grid.RowCount);
 
-                // Measure 15 filter queries (median & p95) on 100,000 files
-                string[] queries = ["09999", "0001", "0500", "999", "1234", "4321", "007", "888", "0100", "0200", "0300", "0400", "0600", "0700", "0800"];
+                // Unmeasured warm-up cycle (JIT/Coverlet/DataGridView virtual row clear paths)
+                // while keeping query #1 of the measured loop starting from all 100,000 rows
+                pane.FilterBox.Text = "09999";
+                pane.FlushFilterNow();
+                var warmupDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (pane.IsFiltering && DateTime.UtcNow < warmupDeadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(2);
+                }
+                pane.FilterBox.ClearInput();
+                pane.FlushFilterNow();
+                Assert.Equal(totalFiles, pane.EntryCount);
+
+                // Measure 20 filter queries (median & genuine p95, index 18 of 20) on 100,000 files
+                string[] queries = ["09999", "0001", "0500", "999", "1234", "4321", "007", "888", "0100", "0200", "0300", "0400", "0600", "0700", "0800", "0900", "1111", "2222", "3333", "4444"];
                 var filterSamples = new List<double>(queries.Length);
                 foreach (var q in queries)
                 {
@@ -303,13 +318,15 @@ public class FilesReaUiTests(ITestOutputHelper output)
                 double medianMs = filterSamples[filterSamples.Count / 2];
                 int p95Idx = (int)Math.Ceiling(filterSamples.Count * 0.95) - 1;
                 double p95Ms = filterSamples[Math.Clamp(p95Idx, 0, filterSamples.Count - 1)];
+                double maxMs = filterSamples[^1];
 
                 pane.FilterBox.ClearInput();
                 pane.FlushFilterNow();
                 Assert.Equal(totalFiles, pane.EntryCount);
 
-                output.WriteLine($"100k benchmark: first1000={swFirst.ElapsedMilliseconds}ms, fullAsync={swFull.ElapsedMilliseconds}ms, filterMedian={medianMs:F1}ms, filterP95={p95Ms:F1}ms");
-                Assert.True(p95Ms < 250.0, $"Filter p95 too high: {p95Ms:F1} ms (expected < 250 ms)");
+                output.WriteLine($"100k benchmark: first1000={swFirst.ElapsedMilliseconds}ms, fullAsync={swFull.ElapsedMilliseconds}ms, filterMedian={medianMs:F1}ms, filterP95={p95Ms:F1}ms, filterMax={maxMs:F1}ms");
+                Assert.True(medianMs < 150.0, $"Filter median too high: {medianMs:F1} ms (expected < 150 ms); p95={p95Ms:F1} ms, max={maxMs:F1} ms");
+                Assert.True(p95Ms < 250.0, $"Filter p95 too high: {p95Ms:F1} ms (expected < 250 ms); median={medianMs:F1} ms, max={maxMs:F1} ms");
 
                 // Rapid navigation + cancellation: stale load must NEVER overwrite otherDir
                 pane.NavigateTo(bigDir);

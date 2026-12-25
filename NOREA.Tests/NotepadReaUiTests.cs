@@ -8,6 +8,7 @@ using Xunit;
 
 namespace NOREA.Tests;
 
+[Collection("HeavyUiAndIo")]
 public sealed class NotepadReaUiTests
 {
     [ThreadStatic]
