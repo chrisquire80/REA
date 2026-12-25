@@ -85,7 +85,13 @@ public static class GitGutter
 
     public static async Task UpdateGutterAsync(Scintilla sci, string? filePath, CancellationToken ct = default)
     {
-        if (ct.IsCancellationRequested || sci.IsDisposed || sci.Disposing) return;
+        if (sci is null || ct.IsCancellationRequested || sci.IsDisposed || sci.Disposing || !sci.IsHandleCreated)
+            return;
+
+        int callerThreadId = Environment.CurrentManagedThreadId;
+        if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+            return;
+
         if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
         {
             ClearGutter(sci);
@@ -119,46 +125,62 @@ public static class GitGutter
                     };
                     using var proc = Process.Start(psi);
                     if (proc == null) return [];
-                    using var reg = ct.Register(() =>
+                    CancellationTokenRegistration reg = default;
+                    try
                     {
-                        try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-                    });
-                    string output = proc.StandardOutput.ReadToEnd();
-                    proc.WaitForExit(1500);
-                    return ct.IsCancellationRequested ? [] : ParseDiffOutput(output);
+                        reg = ct.Register(() =>
+                        {
+                            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                        });
+                    }
+                    catch (ObjectDisposedException) { return []; }
+
+                    using (reg)
+                    {
+                        string output = proc.StandardOutput.ReadToEnd();
+                        proc.WaitForExit(1500);
+                        return ct.IsCancellationRequested ? [] : ParseDiffOutput(output);
+                    }
                 }
                 catch { return []; }
             }, ct).ConfigureAwait(false);
 
-            if (ct.IsCancellationRequested || sci.IsDisposed || sci.Disposing) return;
+            if (ct.IsCancellationRequested || sci.IsDisposed || sci.Disposing || !sci.IsHandleCreated) return;
+
             void ApplyMarkers()
             {
-                if (ct.IsCancellationRequested || sci.IsDisposed || sci.Disposing) return;
-                sci.MarkerDeleteAll(MarkerAdded);
-                sci.MarkerDeleteAll(MarkerModified);
-                sci.MarkerDeleteAll(MarkerDeleted);
-
-                foreach (var h in hunks)
+                if (ct.IsCancellationRequested || sci.IsDisposed || sci.Disposing || !sci.IsHandleCreated) return;
+                if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA) return;
+                try
                 {
-                    int marker = h.Status switch
-                    {
-                        GitLineStatus.Added => MarkerAdded,
-                        GitLineStatus.Modified => MarkerModified,
-                        _ => MarkerDeleted
-                    };
+                    sci.MarkerDeleteAll(MarkerAdded);
+                    sci.MarkerDeleteAll(MarkerModified);
+                    sci.MarkerDeleteAll(MarkerDeleted);
 
-                    for (int i = 0; i < h.Count; i++)
+                    int lineCount = sci.Lines.Count;
+                    foreach (var h in hunks)
                     {
-                        int lineIdx = h.Line + i;
-                        if (lineIdx < sci.Lines.Count)
+                        int marker = h.Status switch
                         {
-                            sci.Lines[lineIdx].MarkerAdd(marker);
+                            GitLineStatus.Added => MarkerAdded,
+                            GitLineStatus.Modified => MarkerModified,
+                            _ => MarkerDeleted
+                        };
+
+                        for (int i = 0; i < h.Count; i++)
+                        {
+                            int lineIdx = h.Line + i;
+                            if (lineIdx >= 0 && lineIdx < lineCount)
+                                sci.Lines[lineIdx].MarkerAdd(marker);
                         }
                     }
                 }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
             }
 
-            if (sci.InvokeRequired)
+            // NEVER call Scintilla direct messages from a ThreadPool worker even if InvokeRequired flips to false after handle teardown!
+            if (Environment.CurrentManagedThreadId != callerThreadId || sci.InvokeRequired)
             {
                 try
                 {
@@ -174,6 +196,7 @@ public static class GitGutter
             }
         }
         catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
         catch { }
     }
 
@@ -189,16 +212,22 @@ public static class GitGutter
 
     public static void ClearGutter(Scintilla sci)
     {
-        if (sci.IsDisposed || sci.Disposing) return;
+        if (sci is null || sci.IsDisposed || sci.Disposing || !sci.IsHandleCreated) return;
         void Clear()
         {
-            if (sci.IsDisposed || sci.Disposing) return;
-            sci.MarkerDeleteAll(MarkerAdded);
-            sci.MarkerDeleteAll(MarkerModified);
-            sci.MarkerDeleteAll(MarkerDeleted);
+            if (sci.IsDisposed || sci.Disposing || !sci.IsHandleCreated) return;
+            if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA) return;
+            try
+            {
+                sci.MarkerDeleteAll(MarkerAdded);
+                sci.MarkerDeleteAll(MarkerModified);
+                sci.MarkerDeleteAll(MarkerDeleted);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
         }
 
-        if (sci.InvokeRequired)
+        if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA || sci.InvokeRequired)
         {
             try
             {

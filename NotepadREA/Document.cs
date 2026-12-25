@@ -38,12 +38,23 @@ public sealed class Document : UserControl
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && Interlocked.Exchange(ref _disposedFlag, 1) == 0)
+        bool ownsDispose = disposing && Interlocked.Exchange(ref _disposedFlag, 1) == 0;
+        if (ownsDispose)
         {
+            // Cancel BEFORE base.Dispose destroys the Scintilla HWND so async continuations abort safely
             try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
-            try { _disposeCts.Dispose(); } catch (ObjectDisposedException) { }
         }
-        base.Dispose(disposing);
+        try
+        {
+            base.Dispose(disposing);
+        }
+        finally
+        {
+            if (ownsDispose)
+            {
+                try { _disposeCts.Dispose(); } catch (ObjectDisposedException) { }
+            }
+        }
     }
 
     public Document()
@@ -342,6 +353,7 @@ public sealed class Document : UserControl
     {
         if (Volatile.Read(ref _disposedFlag) != 0 || IsDisposed || Disposing || Editor.IsDisposed || Editor.Disposing)
             return;
+        int callerThreadId = Environment.CurrentManagedThreadId;
         var ct = _disposeCts.Token;
         if (ct.IsCancellationRequested) return;
         var before = ReadFileMetadata(path);
@@ -353,7 +365,8 @@ public sealed class Document : UserControl
             return;
         var after = DiskFileSnapshot.FromBytes(path, bytes);
         if (before != (after.LastWriteUtc, after.Length)) throw new ExternalFileChangedException(path);
-        if (InvokeRequired)
+        // Never touch Scintilla from a ThreadPool worker even if InvokeRequired returns false during handle teardown
+        if (Environment.CurrentManagedThreadId != callerThreadId || InvokeRequired)
         {
             try
             {
@@ -368,7 +381,8 @@ public sealed class Document : UserControl
             catch (InvalidOperationException) { }
             return;
         }
-        LoadBytes(path, decoded, after, theme, font, size);
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+            LoadBytes(path, decoded, after, theme, font, size);
     }
 
     static (DateTime LastWriteUtc, long Length) ReadFileMetadata(string path)

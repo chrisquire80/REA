@@ -8,6 +8,16 @@ public enum FileSortColumn
     Size
 }
 
+public enum DirectoryLoadState
+{
+    Idle,
+    Partial,
+    Loading,
+    Completed,
+    Cancelled,
+    Error
+}
+
 public sealed class FileTagDefinition
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
@@ -31,6 +41,9 @@ public sealed class FileSystemEntry
     public required long SizeBytes { get; init; }
     public required DateTime ModifiedUtc { get; init; }
     public required bool IsHidden { get; init; }
+    public bool IsVirtualArchiveEntry { get; init; }
+    public string? ArchiveSourcePath { get; init; }
+    public string? ArchiveInternalPath { get; init; }
     public List<FileTagDefinition> Tags { get; set; } = [];
     public string GitStatus { get; set; } = "";
 
@@ -59,6 +72,9 @@ public sealed class FilePreviewInfo
     public required bool IsDirectory { get; init; }
     public required bool IsImage { get; init; }
     public required bool IsText { get; init; }
+    public bool IsVirtualArchive { get; init; }
+    public string? ArchiveSourcePath { get; init; }
+    public string? ArchiveInternalPath { get; init; }
     public string TextSnippet { get; init; } = "";
     public string MetadataSummary { get; init; } = "";
 }

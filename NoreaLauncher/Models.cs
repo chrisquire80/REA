@@ -134,6 +134,9 @@ public sealed class LauncherSettings
     public string InstallFormat { get; set; } = "Portable (.exe) + Associazioni";
     public bool KeepInTray { get; set; } = true;
     public bool StartOnLogin { get; set; }
+    public bool ShowFloatingDock { get; set; } = false;
+    public bool DockAutoHide { get; set; } = false;
+    public string DockPosition { get; set; } = "Bottom";
     public string? WorkspaceDir { get; set; }
     public string SortMode { get; set; } = "Name (A-Z)";
     public bool MasterDetailView { get; set; } = true;

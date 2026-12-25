@@ -34,7 +34,8 @@ public sealed class CommandPaletteForm : Form
         Action onOpenWorkspace,
         Action? onCheckCloudUpdates = null,
         Action? onShowUpdateDemo = null,
-        Action? onToggleTheme = null)
+        Action? onToggleTheme = null,
+        Action? onToggleDock = null)
     {
         _apps = apps;
         _theme = theme;
@@ -80,6 +81,8 @@ public sealed class CommandPaletteForm : Form
         _items.Add(new ActionItem("Impostazioni Launcher", "Configura lingua, tema e cartella di installazione", onOpenSettings));
         if (onToggleTheme != null)
             _items.Add(new ActionItem($"Passa al tema {(_theme.IsDark ? "chiaro" : "scuro")}", "Aggiorna immediatamente aspetto e cornice Windows 11", onToggleTheme));
+        if (onToggleDock != null)
+            _items.Add(new ActionItem("Mostra / Nascondi NOREA Dock", "Attiva o disattiva la barra flottante opzionale", onToggleDock));
         if (onCheckCloudUpdates != null)
             _items.Add(new ActionItem("Controlla Aggiornamenti Cloud (GitHub)", "Verifica la presenza di nuove release online di NOREA", onCheckCloudUpdates));
         if (onShowUpdateDemo != null)

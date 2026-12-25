@@ -1,9 +1,19 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.IO.Enumeration;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace FilesREA;
+
+public sealed record ZipExtractionLimits(
+    int MaxEntries = 10_000,
+    long MaxTotalUncompressedBytes = 512L * 1024 * 1024,
+    long MaxSingleEntryBytes = 256L * 1024 * 1024,
+    double MaxCompressionRatio = 100.0)
+{
+    public static ZipExtractionLimits Default { get; } = new();
+}
 
 /// <summary>
 /// Motore di navigazione e gestione filesystem per FilesREA.
@@ -22,6 +32,24 @@ public static class FileExplorerService
         ".csproj", ".slnx", ".props", ".targets", ".csv", ".gitignore", ".env"
     };
 
+    public static bool HasGitAncestor(string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath)) return false;
+        try
+        {
+            var dir = new DirectoryInfo(Path.GetFullPath(directoryPath));
+            while (dir != null)
+            {
+                string gitPath = Path.Combine(dir.FullName, ".git");
+                if (Directory.Exists(gitPath) || File.Exists(gitPath))
+                    return true;
+                dir = dir.Parent;
+            }
+        }
+        catch { }
+        return false;
+    }
+
     public static List<FileSystemEntry> ListDirectory(
         string directoryPath,
         FileTagStore? tagStore = null,
@@ -29,51 +57,168 @@ public static class FileExplorerService
         string? nameFilter = null,
         FileSortColumn sortBy = FileSortColumn.Name,
         bool ascending = true,
-        bool includeGitStatus = false)
+        bool includeGitStatus = false,
+        CancellationToken ct = default)
     {
         string fullDir = Path.GetFullPath(directoryPath);
         if (!Directory.Exists(fullDir))
             throw new DirectoryNotFoundException($"Cartella non trovata: {fullDir}");
 
-        var gitMap = includeGitStatus ? TryReadGitStatuses(fullDir) : null;
-        var entries = new List<FileSystemEntry>();
-        var dirInfo = new DirectoryInfo(fullDir);
+        var gitMap = includeGitStatus && HasGitAncestor(fullDir) ? TryReadGitStatuses(fullDir) : null;
+        string? trimmedFilter = string.IsNullOrWhiteSpace(nameFilter) ? null : nameFilter.Trim();
+        var enumOptions = CreateFastEnumerationOptions(includeHidden);
 
-        foreach (var info in dirInfo.EnumerateFileSystemInfos())
+        var enumerable = new FileSystemEnumerable<FileSystemEntry>(
+            fullDir,
+            (ref System.IO.Enumeration.FileSystemEntry entry) =>
+            {
+                bool isDir = entry.IsDirectory;
+                string name = entry.FileName.ToString();
+                string fullPath = Path.Join(entry.Directory, entry.FileName);
+                string ext = isDir ? "" : Path.GetExtension(name);
+                bool isHidden = (entry.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0;
+                string gitStatus = "";
+                if (gitMap != null && gitMap.TryGetValue(fullPath, out string? status))
+                    gitStatus = status;
+
+                return new FileSystemEntry
+                {
+                    Name = name,
+                    FullPath = fullPath,
+                    IsDirectory = isDir,
+                    Extension = ext,
+                    SizeBytes = isDir ? 0 : entry.Length,
+                    ModifiedUtc = entry.LastWriteTimeUtc.UtcDateTime,
+                    IsHidden = isHidden,
+                    Tags = tagStore?.GetTagsForPath(fullPath) ?? [],
+                    GitStatus = gitStatus
+                };
+            },
+            enumOptions);
+
+        var entries = new List<FileSystemEntry>(256);
+        foreach (var item in enumerable)
         {
-            bool isHidden = (info.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0;
-            if (!includeHidden && isHidden) continue;
-
-            if (!string.IsNullOrWhiteSpace(nameFilter) &&
-                !info.Name.Contains(nameFilter.Trim(), StringComparison.OrdinalIgnoreCase))
+            ct.ThrowIfCancellationRequested();
+            if (trimmedFilter != null && !item.Name.Contains(trimmedFilter, StringComparison.OrdinalIgnoreCase))
                 continue;
-
-            bool isDir = info is DirectoryInfo;
-            long size = 0;
-            if (info is FileInfo fi)
-            {
-                try { size = fi.Length; } catch { }
-            }
-
-            string gitStatus = "";
-            if (gitMap != null && gitMap.TryGetValue(info.FullName, out string? status))
-                gitStatus = status;
-
-            entries.Add(new FileSystemEntry
-            {
-                Name = info.Name,
-                FullPath = info.FullName,
-                IsDirectory = isDir,
-                Extension = isDir ? "" : info.Extension,
-                SizeBytes = size,
-                ModifiedUtc = info.LastWriteTimeUtc,
-                IsHidden = isHidden,
-                Tags = tagStore?.GetTagsForPath(info.FullName) ?? [],
-                GitStatus = gitStatus
-            });
+            entries.Add(item);
         }
 
         return SortEntries(entries, sortBy, ascending);
+    }
+
+    public static void TryListDirectoryFast(
+        string directoryPath,
+        int maxSyncItems,
+        out List<FileSystemEntry> entries,
+        out bool truncated,
+        FileTagStore? tagStore = null,
+        bool includeHidden = false,
+        FileSortColumn sortBy = FileSortColumn.Name,
+        bool ascending = true)
+    {
+        string fullDir = Path.GetFullPath(directoryPath);
+        if (!Directory.Exists(fullDir))
+            throw new DirectoryNotFoundException($"Cartella non trovata: {fullDir}");
+
+        var enumOptions = CreateFastEnumerationOptions(includeHidden);
+        var enumerable = new FileSystemEnumerable<FileSystemEntry>(
+            fullDir,
+            (ref System.IO.Enumeration.FileSystemEntry entry) =>
+            {
+                bool isDir = entry.IsDirectory;
+                string name = entry.FileName.ToString();
+                string fullPath = Path.Join(entry.Directory, entry.FileName);
+                string ext = isDir ? "" : Path.GetExtension(name);
+                bool isHidden = (entry.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0;
+
+                return new FileSystemEntry
+                {
+                    Name = name,
+                    FullPath = fullPath,
+                    IsDirectory = isDir,
+                    Extension = ext,
+                    SizeBytes = isDir ? 0 : entry.Length,
+                    ModifiedUtc = entry.LastWriteTimeUtc.UtcDateTime,
+                    IsHidden = isHidden,
+                    Tags = tagStore?.GetTagsForPath(fullPath) ?? []
+                };
+            },
+            enumOptions);
+
+        var list = new List<FileSystemEntry>(Math.Min(maxSyncItems, 256));
+        truncated = false;
+        foreach (var item in enumerable)
+        {
+            if (list.Count >= maxSyncItems)
+            {
+                truncated = true;
+                break;
+            }
+            list.Add(item);
+        }
+
+        entries = SortEntries(list, sortBy, ascending);
+    }
+
+    private static EnumerationOptions CreateFastEnumerationOptions(bool includeHidden) => new()
+    {
+        BufferSize = 65536,
+        ReturnSpecialDirectories = false,
+        RecurseSubdirectories = false,
+        IgnoreInaccessible = false,
+        AttributesToSkip = includeHidden ? 0 : (FileAttributes.Hidden | FileAttributes.System)
+    };
+
+    public static Task<List<FileSystemEntry>> ListDirectoryAsync(
+        string directoryPath,
+        FileTagStore? tagStore = null,
+        bool includeHidden = false,
+        string? nameFilter = null,
+        FileSortColumn sortBy = FileSortColumn.Name,
+        bool ascending = true,
+        bool includeGitStatus = false,
+        CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            var entries = ListDirectory(
+                directoryPath,
+                tagStore,
+                includeHidden,
+                nameFilter,
+                sortBy,
+                ascending,
+                includeGitStatus: false,
+                ct);
+
+            if (includeGitStatus && entries.Count <= 25000 && HasGitAncestor(directoryPath))
+            {
+                ct.ThrowIfCancellationRequested();
+                var gitMap = TryReadGitStatuses(Path.GetFullPath(directoryPath));
+                if (gitMap != null)
+                {
+                    foreach (var e in entries)
+                    {
+                        if (gitMap.TryGetValue(e.FullPath, out string? status))
+                            e.GitStatus = status;
+                    }
+                }
+            }
+            return entries;
+        }, ct);
+    }
+
+    public static Task<Dictionary<string, string>?> ReadGitStatusesAsync(string directoryPath, CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            string fullDir = Path.GetFullPath(directoryPath);
+            if (!HasGitAncestor(fullDir)) return null;
+            return TryReadGitStatuses(fullDir);
+        }, ct);
     }
 
     public static List<FileSystemEntry> ListTaggedEntries(FileTagStore tagStore, string tagIdOrName)
@@ -119,17 +264,19 @@ public static class FileExplorerService
 
     public static List<FileSystemEntry> SortEntries(IEnumerable<FileSystemEntry> source, FileSortColumn sortBy, bool ascending)
     {
-        IOrderedEnumerable<FileSystemEntry> ordered = source.OrderByDescending(e => e.IsDirectory);
+        var list = source as List<FileSystemEntry> ?? source.ToList();
+        var strComparer = list.Count > 2000 ? StringComparer.OrdinalIgnoreCase : StringComparer.CurrentCultureIgnoreCase;
+        IOrderedEnumerable<FileSystemEntry> ordered = list.OrderByDescending(e => e.IsDirectory);
         ordered = (sortBy, ascending) switch
         {
             (FileSortColumn.Modified, true) => ordered.ThenBy(e => e.ModifiedUtc),
             (FileSortColumn.Modified, false) => ordered.ThenByDescending(e => e.ModifiedUtc),
-            (FileSortColumn.Type, true) => ordered.ThenBy(e => e.TypeLabel, StringComparer.CurrentCultureIgnoreCase),
-            (FileSortColumn.Type, false) => ordered.ThenByDescending(e => e.TypeLabel, StringComparer.CurrentCultureIgnoreCase),
+            (FileSortColumn.Type, true) => ordered.ThenBy(e => e.TypeLabel, strComparer),
+            (FileSortColumn.Type, false) => ordered.ThenByDescending(e => e.TypeLabel, strComparer),
             (FileSortColumn.Size, true) => ordered.ThenBy(e => e.SizeBytes),
             (FileSortColumn.Size, false) => ordered.ThenByDescending(e => e.SizeBytes),
-            (_, false) => ordered.ThenByDescending(e => e.Name, StringComparer.CurrentCultureIgnoreCase),
-            _ => ordered.ThenBy(e => e.Name, StringComparer.CurrentCultureIgnoreCase)
+            (_, false) => ordered.ThenByDescending(e => e.Name, strComparer),
+            _ => ordered.ThenBy(e => e.Name, strComparer)
         };
         return ordered.ToList();
     }
@@ -239,29 +386,423 @@ public static class FileExplorerService
         return fullZip;
     }
 
-    public static string ExtractZip(string zipFilePath, string destinationDirectory)
+    public static string ExtractZip(string zipFilePath, string destinationDirectory, ZipExtractionLimits? limits = null)
     {
+        var effLimits = limits ?? ZipExtractionLimits.Default;
         string fullDest = Path.GetFullPath(destinationDirectory);
+        string fullDestWithSep = fullDest.EndsWith(Path.DirectorySeparatorChar)
+            ? fullDest
+            : fullDest + Path.DirectorySeparatorChar;
         Directory.CreateDirectory(fullDest);
+        EnsureNoReparsePointInPath(fullDest, fullDest);
+
+        int entryCount = 0;
+        long totalBytes = 0;
 
         using var archive = ZipFile.OpenRead(zipFilePath);
         foreach (var entry in archive.Entries)
         {
-            string targetPath = Path.GetFullPath(Path.Combine(fullDest, entry.FullName));
-            if (!targetPath.StartsWith(fullDest, StringComparison.OrdinalIgnoreCase))
+            entryCount++;
+            if (entryCount > effLimits.MaxEntries)
+                throw new InvalidDataException($"Limite voci ZIP superato ({effLimits.MaxEntries}).");
+
+            ValidateZipEntrySecurity(entry, fullDest, fullDestWithSep, out string targetPath);
+
+            if (string.IsNullOrEmpty(entry.Name))
+            {
+                Directory.CreateDirectory(targetPath);
+                EnsureNoReparsePointInPath(fullDest, targetPath);
+            }
+            else
+            {
+                ExtractEntryStreamSafely(entry, fullDest, targetPath, effLimits, ref totalBytes);
+            }
+        }
+        return fullDest;
+    }
+
+    public static List<FileSystemEntry> ListZipDirectory(
+        string zipFilePath,
+        string internalDirectory = "",
+        string? nameFilter = null,
+        FileSortColumn sortBy = FileSortColumn.Name,
+        bool ascending = true,
+        CancellationToken ct = default)
+    {
+        string fullZip = Path.GetFullPath(zipFilePath);
+        if (!File.Exists(fullZip))
+            throw new FileNotFoundException($"Archivio ZIP non trovato: {fullZip}", fullZip);
+
+        if (!ZipVirtualPath.TryNormalizeInternalPath(internalDirectory, out string normDir))
+            throw new InvalidDataException($"Percorso interno ZIP non sicuro: {internalDirectory}");
+
+        string prefix = string.IsNullOrEmpty(normDir) ? "" : normDir + "/";
+        string? trimmedFilter = string.IsNullOrWhiteSpace(nameFilter) ? null : nameFilter.Trim();
+
+        var dirMap = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        var files = new List<FileSystemEntry>();
+
+        using var archive = ZipFile.OpenRead(fullZip);
+        foreach (var entry in archive.Entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!ZipVirtualPath.TryNormalizeInternalPath(entry.FullName, out string entryNorm) || string.IsNullOrEmpty(entryNorm))
+                continue;
+
+            bool isExplicitDir = entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\');
+            if (!string.IsNullOrEmpty(prefix) && !entryNorm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string remainder = string.IsNullOrEmpty(prefix) ? entryNorm : entryNorm[prefix.Length..];
+            if (string.IsNullOrEmpty(remainder)) continue;
+
+            int slashIdx = remainder.IndexOf('/');
+            if (slashIdx >= 0 || isExplicitDir)
+            {
+                string folderName = slashIdx >= 0 ? remainder[..slashIdx] : remainder;
+                DateTime modUtc = entry.LastWriteTime.UtcDateTime;
+                if (!dirMap.TryGetValue(folderName, out var existing) || modUtc > existing)
+                    dirMap[folderName] = modUtc;
+            }
+            else
+            {
+                if (trimmedFilter != null && !remainder.Contains(trimmedFilter, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string internalPath = prefix + remainder;
+                files.Add(new FileSystemEntry
+                {
+                    Name = remainder,
+                    FullPath = ZipVirtualPath.Combine(fullZip, internalPath),
+                    IsDirectory = false,
+                    Extension = Path.GetExtension(remainder),
+                    SizeBytes = entry.Length,
+                    ModifiedUtc = entry.LastWriteTime.UtcDateTime,
+                    IsHidden = false,
+                    IsVirtualArchiveEntry = true,
+                    ArchiveSourcePath = fullZip,
+                    ArchiveInternalPath = internalPath
+                });
+            }
+        }
+
+        var result = new List<FileSystemEntry>(dirMap.Count + files.Count);
+        foreach (var (folderName, modUtc) in dirMap)
+        {
+            if (trimmedFilter != null && !folderName.Contains(trimmedFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string internalPath = prefix + folderName;
+            result.Add(new FileSystemEntry
+            {
+                Name = folderName,
+                FullPath = ZipVirtualPath.Combine(fullZip, internalPath),
+                IsDirectory = true,
+                Extension = "",
+                SizeBytes = 0,
+                ModifiedUtc = modUtc,
+                IsHidden = false,
+                IsVirtualArchiveEntry = true,
+                ArchiveSourcePath = fullZip,
+                ArchiveInternalPath = internalPath
+            });
+        }
+        result.AddRange(files);
+        return SortEntries(result, sortBy, ascending);
+    }
+
+    public static FilePreviewInfo BuildZipEntryPreview(string zipFilePath, string internalEntryPath, int maxTextBytes = 32 * 1024)
+    {
+        string fullZip = Path.GetFullPath(zipFilePath);
+        if (!ZipVirtualPath.TryNormalizeInternalPath(internalEntryPath, out string normPath))
+            throw new InvalidDataException($"Percorso interno ZIP non sicuro: {internalEntryPath}");
+
+        using var archive = ZipFile.OpenRead(fullZip);
+        var entry = FindZipEntry(archive, normPath);
+        if (entry == null)
+        {
+            string folderPrefix = string.IsNullOrEmpty(normPath) ? "" : normPath + "/";
+            int childCount = archive.Entries.Count(e =>
+                ZipVirtualPath.TryNormalizeInternalPath(e.FullName, out string n) &&
+                (string.IsNullOrEmpty(folderPrefix) ? !string.IsNullOrEmpty(n) : n.StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase)));
+
+            return new FilePreviewInfo
+            {
+                FullPath = ZipVirtualPath.Combine(fullZip, normPath),
+                IsDirectory = true,
+                IsImage = false,
+                IsText = false,
+                IsVirtualArchive = true,
+                ArchiveSourcePath = fullZip,
+                ArchiveInternalPath = normPath,
+                MetadataSummary =
+                    $"Cartella ZIP: {(string.IsNullOrEmpty(normPath) ? Path.GetFileName(fullZip) : Path.GetFileName(normPath))}\n" +
+                    $"Archivio: {Path.GetFileName(fullZip)}\n" +
+                    $"Voci contenute: {childCount}"
+            };
+        }
+
+        string ext = Path.GetExtension(entry.Name);
+        bool isImage = ImageExtensions.Contains(ext);
+        bool isText = TextExtensions.Contains(ext);
+        string snippet = "";
+
+        if (!isImage && entry.Length > 0)
+        {
+            int toRead = (int)Math.Min(maxTextBytes, entry.Length);
+            byte[] buf = new byte[toRead];
+            using var stream = entry.Open();
+            int totalRead = ReadExactUpTo(stream, buf, toRead);
+            bool looksBinary = buf.Take(totalRead).Any(b => b == 0);
+            if (!looksBinary)
+            {
+                isText = true;
+                snippet = Encoding.UTF8.GetString(buf, 0, totalRead);
+                if (entry.Length > maxTextBytes)
+                    snippet += $"\n\n... [anteprima troncata a {FileSystemEntry.FormatBytes(maxTextBytes)}]";
+            }
+        }
+
+        double ratio = entry.Length > 0
+            ? (1.0 - (double)entry.CompressedLength / entry.Length) * 100.0
+            : 0.0;
+
+        return new FilePreviewInfo
+        {
+            FullPath = ZipVirtualPath.Combine(fullZip, normPath),
+            IsDirectory = false,
+            IsImage = isImage,
+            IsText = isText,
+            IsVirtualArchive = true,
+            ArchiveSourcePath = fullZip,
+            ArchiveInternalPath = normPath,
+            TextSnippet = snippet,
+            MetadataSummary =
+                $"File ZIP: {entry.Name}\n" +
+                $"Archivio: {Path.GetFileName(fullZip)}\n" +
+                $"Dimensione: {FileSystemEntry.FormatBytes(entry.Length)} (compresso: {FileSystemEntry.FormatBytes(entry.CompressedLength)}, {ratio:0.#}%)\n" +
+                $"Modificato: {entry.LastWriteTime.LocalDateTime:dd/MM/yyyy HH:mm}"
+        };
+    }
+
+    public static byte[]? ReadZipEntryBytes(string zipFilePath, string internalEntryPath, int maxBytes = 20 * 1024 * 1024)
+    {
+        if (!ZipVirtualPath.TryNormalizeInternalPath(internalEntryPath, out string normPath) || string.IsNullOrEmpty(normPath))
+            return null;
+
+        using var archive = ZipFile.OpenRead(Path.GetFullPath(zipFilePath));
+        var entry = FindZipEntry(archive, normPath);
+        if (entry == null || entry.Length > maxBytes)
+            return null;
+
+        using var stream = entry.Open();
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[16384];
+        int total = 0;
+        int read;
+        while ((read = stream.Read(buf, 0, buf.Length)) > 0)
+        {
+            total += read;
+            if (total > maxBytes) return null;
+            ms.Write(buf, 0, read);
+        }
+        return ms.ToArray();
+    }
+
+    public static string ExtractZipEntry(string zipFilePath, string internalEntryPath, string destinationDirectory, ZipExtractionLimits? limits = null)
+    {
+        var effLimits = limits ?? ZipExtractionLimits.Default;
+        string fullZip = Path.GetFullPath(zipFilePath);
+        if (!ZipVirtualPath.TryNormalizeInternalPath(internalEntryPath, out string normPath))
+            throw new InvalidDataException($"Percorso interno ZIP non sicuro: {internalEntryPath}");
+
+        string fullDest = Path.GetFullPath(destinationDirectory);
+        string fullDestWithSep = fullDest.EndsWith(Path.DirectorySeparatorChar)
+            ? fullDest
+            : fullDest + Path.DirectorySeparatorChar;
+        Directory.CreateDirectory(fullDest);
+        EnsureNoReparsePointInPath(fullDest, fullDest);
+
+        long totalBytes = 0;
+        int entryCount = 0;
+
+        using var archive = ZipFile.OpenRead(fullZip);
+        var exactFile = FindZipEntry(archive, normPath);
+        if (exactFile != null)
+        {
+            if (IsUnixSymlink(exactFile))
+                throw new InvalidDataException($"Link simbolico ZIP bloccato: {exactFile.FullName}");
+            if (exactFile.Name.Contains(':') || exactFile.Name.Contains(".."))
+                throw new InvalidDataException($"Nome voce ZIP non sicuro bloccato: {exactFile.FullName}");
+
+            string targetPath = Path.GetFullPath(Path.Combine(fullDest, exactFile.Name));
+            if (!targetPath.StartsWith(fullDestWithSep, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Percorso ZIP non sicuro bloccato: {exactFile.FullName}");
+
+            ExtractEntryStreamSafely(exactFile, fullDest, targetPath, effLimits, ref totalBytes);
+            return targetPath;
+        }
+
+        string prefix = string.IsNullOrEmpty(normPath) ? "" : normPath + "/";
+        string baseFolderName = string.IsNullOrEmpty(normPath) ? "" : Path.GetFileName(normPath);
+        string outRoot = string.IsNullOrEmpty(baseFolderName) ? fullDest : Path.Combine(fullDest, baseFolderName);
+        int extracted = 0;
+
+        foreach (var entry in archive.Entries)
+        {
+            if (!ZipVirtualPath.TryNormalizeInternalPath(entry.FullName, out string entryNorm) || string.IsNullOrEmpty(entryNorm))
+                continue;
+            if (!string.IsNullOrEmpty(prefix) && !entryNorm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string rel = string.IsNullOrEmpty(prefix) ? entryNorm : entryNorm[prefix.Length..];
+            if (string.IsNullOrEmpty(rel)) continue;
+
+            entryCount++;
+            if (entryCount > effLimits.MaxEntries)
+                throw new InvalidDataException($"Limite voci ZIP superato ({effLimits.MaxEntries}).");
+
+            if (IsUnixSymlink(entry))
+                throw new InvalidDataException($"Link simbolico ZIP bloccato: {entry.FullName}");
+            if (HasSuspiciousPathSegment(entry.FullName))
+                throw new InvalidDataException($"Percorso ZIP non sicuro bloccato: {entry.FullName}");
+
+            string targetPath = Path.GetFullPath(Path.Combine(outRoot, rel.Replace('/', Path.DirectorySeparatorChar)));
+            if (!targetPath.Equals(fullDest, StringComparison.OrdinalIgnoreCase) &&
+                !targetPath.StartsWith(fullDestWithSep, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"Percorso ZIP non sicuro bloccato: {entry.FullName}");
 
             if (string.IsNullOrEmpty(entry.Name))
             {
                 Directory.CreateDirectory(targetPath);
+                EnsureNoReparsePointInPath(fullDest, targetPath);
             }
             else
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
-                entry.ExtractToFile(targetPath, overwrite: true);
+                ExtractEntryStreamSafely(entry, fullDest, targetPath, effLimits, ref totalBytes);
+                extracted++;
             }
         }
-        return fullDest;
+
+        if (extracted == 0 && !Directory.Exists(outRoot))
+            throw new FileNotFoundException($"Voce non trovata nello ZIP: {normPath}");
+        return outRoot;
+    }
+
+    private static bool IsUnixSymlink(ZipArchiveEntry entry)
+    {
+        int unixMode = (entry.ExternalAttributes >> 16) & 0xF000;
+        return unixMode == 0xA000;
+    }
+
+    private static bool HasSuspiciousPathSegment(string entryFullName)
+    {
+        if (string.IsNullOrWhiteSpace(entryFullName)) return true;
+        if (entryFullName.Contains(':')) return true; // drive letter or NTFS ADS
+        if (entryFullName.StartsWith('/') || entryFullName.StartsWith('\\')) return true;
+        var parts = entryFullName.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Any(p => p == "..");
+    }
+
+    private static void ValidateZipEntrySecurity(ZipArchiveEntry entry, string fullDest, string fullDestWithSep, out string targetPath)
+    {
+        if (IsUnixSymlink(entry))
+            throw new InvalidDataException($"Link simbolico ZIP bloccato: {entry.FullName}");
+        if (HasSuspiciousPathSegment(entry.FullName))
+            throw new InvalidDataException($"Percorso ZIP non sicuro bloccato: {entry.FullName}");
+
+        targetPath = Path.GetFullPath(Path.Combine(fullDest, entry.FullName));
+        if (!targetPath.Equals(fullDest, StringComparison.OrdinalIgnoreCase) &&
+            !targetPath.StartsWith(fullDestWithSep, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"Percorso ZIP non sicuro bloccato: {entry.FullName}");
+
+        EnsureNoReparsePointInPath(fullDest, targetPath);
+    }
+
+    private static void EnsureNoReparsePointInPath(string rootDest, string targetPath)
+    {
+        string fullRoot = Path.GetFullPath(rootDest).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string current = Path.GetFullPath(targetPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        while (!string.IsNullOrEmpty(current))
+        {
+            if (File.Exists(current) || Directory.Exists(current))
+            {
+                var attrs = File.GetAttributes(current);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException($"Junction/link simbolico rilevato nel percorso di estrazione e bloccato: {current}");
+            }
+            if (string.Equals(current, fullRoot, StringComparison.OrdinalIgnoreCase))
+                break;
+            string? parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                break;
+            current = parent;
+        }
+    }
+
+    private static void ExtractEntryStreamSafely(ZipArchiveEntry entry, string fullDest, string targetPath, ZipExtractionLimits limits, ref long totalBytes)
+    {
+        string? parentDir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+            EnsureNoReparsePointInPath(fullDest, parentDir);
+        }
+        EnsureNoReparsePointInPath(fullDest, targetPath);
+
+        long entryBytes = 0;
+        byte[] buf = new byte[32768];
+        try
+        {
+            using var src = entry.Open();
+            using var dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None);
+            int read;
+            while ((read = src.Read(buf, 0, buf.Length)) > 0)
+            {
+                entryBytes += read;
+                totalBytes += read;
+
+                if (entryBytes > limits.MaxSingleEntryBytes)
+                    throw new InvalidDataException($"Voce ZIP '{entry.FullName}' supera il limite massimo ({FileSystemEntry.FormatBytes(limits.MaxSingleEntryBytes)}).");
+                if (totalBytes > limits.MaxTotalUncompressedBytes)
+                    throw new InvalidDataException($"Estrazione ZIP supera il limite totale ({FileSystemEntry.FormatBytes(limits.MaxTotalUncompressedBytes)}).");
+                if (entry.CompressedLength > 0 && entryBytes > 1024 * 1024 && (double)entryBytes / entry.CompressedLength > limits.MaxCompressionRatio)
+                    throw new InvalidDataException($"Rapporto di compressione sospetto bloccato su '{entry.FullName}'.");
+
+                dst.Write(buf, 0, read);
+            }
+        }
+        catch
+        {
+            try { if (File.Exists(targetPath)) File.Delete(targetPath); } catch { }
+            throw;
+        }
+    }
+
+    private static ZipArchiveEntry? FindZipEntry(ZipArchive archive, string normalizedInternalPath)
+    {
+        if (string.IsNullOrEmpty(normalizedInternalPath)) return null;
+        foreach (var entry in archive.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.Name)) continue;
+            if (ZipVirtualPath.TryNormalizeInternalPath(entry.FullName, out string n) &&
+                string.Equals(n, normalizedInternalPath, StringComparison.OrdinalIgnoreCase))
+                return entry;
+        }
+        return null;
+    }
+
+    private static int ReadExactUpTo(Stream stream, byte[] buffer, int maxBytes)
+    {
+        int total = 0;
+        while (total < maxBytes)
+        {
+            int read = stream.Read(buffer, total, maxBytes - total);
+            if (read <= 0) break;
+            total += read;
+        }
+        return total;
     }
 
     public static string ComputeSha256(string filePath)
