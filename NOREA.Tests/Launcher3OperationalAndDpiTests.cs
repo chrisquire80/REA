@@ -59,7 +59,8 @@ public class Launcher3OperationalAndDpiTests
                     WorkspaceDir = workspace,
                     InstallFolder = Path.Combine(tempRoot, "programs"),
                     Appearance = "Light",
-                    CheckCloudUpdatesOnStartup = false
+                    CheckCloudUpdatesOnStartup = false,
+                    LoadedFromPath = Path.Combine(tempRoot, "launcher_settings.json")
                 };
                 using var form = new MainForm(settings, enableBackgroundServices: false, workspaceOverride: workspace, persistOnClose: false)
                 {
@@ -96,7 +97,8 @@ public class Launcher3OperationalAndDpiTests
                     WorkspaceDir = workspace,
                     InstallFolder = Path.Combine(tempRoot, "programs"),
                     Appearance = "Dark",
-                    CheckCloudUpdatesOnStartup = false
+                    CheckCloudUpdatesOnStartup = false,
+                    LoadedFromPath = Path.Combine(tempRoot, "launcher_settings.json")
                 };
                 using var form = new MainForm(settings, enableBackgroundServices: false, workspaceOverride: workspace, persistOnClose: false)
                 {
@@ -177,7 +179,8 @@ public class Launcher3OperationalAndDpiTests
                     WorkspaceDir = workspace,
                     InstallFolder = Path.Combine(tempRoot, "programs"),
                     Appearance = "Dark",
-                    CheckCloudUpdatesOnStartup = false
+                    CheckCloudUpdatesOnStartup = false,
+                    LoadedFromPath = Path.Combine(tempRoot, "launcher_settings.json")
                 };
                 using var form = new MainForm(settings, enableBackgroundServices: false, workspaceOverride: workspace, persistOnClose: false)
                 {
