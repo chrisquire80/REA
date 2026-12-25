@@ -4,7 +4,7 @@
     Tutte le applicazioni e librerie Core ereditano NoreaSuiteVersion.
   -->
   <PropertyGroup>
-    <NoreaSuiteVersion>3.0.0-rc.1</NoreaSuiteVersion>
+    <NoreaSuiteVersion>3.0.0</NoreaSuiteVersion>
     <Version>$(NoreaSuiteVersion)</Version>
     <Company>Christian Robecchi</Company>
     <Copyright>Copyright (c) 2026 Christian Robecchi</Copyright>

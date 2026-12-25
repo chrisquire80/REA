@@ -43,7 +43,7 @@ public sealed partial class MainForm
         }
 
         string currentVer = LauncherVersion;
-        var check = await CloudUpdateService.CheckForUpdatesAsync(_settings.GitHubRepo, currentVer, _settings.IncludePreReleases);
+        var check = await CloudUpdateService.CheckForUpdatesAsync(_settings.GitHubRepo, currentVer, _settings.EffectiveIncludePreReleases);
         if (check.NotFound)
         {
             _infoBar.ShowMessage(

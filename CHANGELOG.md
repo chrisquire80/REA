@@ -2,15 +2,17 @@
 
 Generato dai messaggi di commit fra i tag `v*`. Se esiste `docs/release-notes/<tag>.md`, quella sezione usa quel testo. Il workflow di release aggiorna questo file e usa la sezione del tag come note della release.
 
-## v3.0.0-rc.1
+## v3.0.0
 
-- Suite unificata alla versione **3.0.0-rc.1** (C# 14 / .NET 10 LTS) con adozione definitiva di **WinForms modernizzato (`NoreaDesign 3.0`)** su tutte e 7 le applicazioni (`NoreaLauncher`, `FilesREA`, `TriliumREA`, `EverythingREA`, `SettleREA`, `WinSCPREA`, `NotepadREA`) più `NoreaCli` / server MCP.
+- Suite unificata alla versione stabile **3.0.0** (C# 14 / .NET 10 LTS) con adozione definitiva di **WinForms modernizzato (`NoreaDesign 3.0`)** su tutte e 7 le applicazioni (`NoreaLauncher`, `FilesREA`, `TriliumREA`, `EverythingREA`, `SettleREA`, `WinSCPREA`, `NotepadREA`) più `NoreaCli` / server MCP.
 - Componenti condivisi `NoreaDesign 3.0`: cornice Windows 11 (`NoreaFluentChrome`), tema chiaro/scuro e nuovo tema **Alto contrasto** WCAG AAA, scrollbar scure, scaling DPI 100/150/200% e navigazione completa da tastiera.
-- Affidabilità e hardening RC1:
+- Migrazione sicura impostazioni `2.6.4 → 3.0.0`: le configurazioni esistenti con `IncludePreReleases=true` (senza `SettingsSchemaVersion`) vengono migrate automaticamente a `IncludePreReleases=false` (`SettingsSchemaVersion = 2`) e richiedono ora **consenso esplicito** (`IncludePreReleasesExplicitOptIn`) tramite la nuova casella nelle *Impostazioni → Aggiornamenti cloud*. Anche `release.yml` gestisce automaticamente tag prerelease (`prerelease: true`, `make_latest: false`).
+- Ottimizzazioni di avvio e RAM senza compromessi su funzionalità o sicurezza: `FilesREA` (doppio pannello lazy, più veloce di `2.6.4` anche su 1.000 file), `NotepadREA` (terminale Scintilla lazy e cache icone toolbar, p95 ridotto da 1.067 ms a 621 ms), `NoreaLauncher` (impostazioni e guida rapida lazy, snapshot processi OS singolo).
+- Affidabilità e hardening:
   - **EverythingREA**: `ListView` virtualizzata, annullamento cooperativo della ricerca, protezione contro risultati obsoleti (*stale-result*), benchmark su 100.000 file sintetici.
   - **WinSCPREA**: coda trasferimenti annullabile con staging `.part` univoco e rinomina remota **no-overwrite** esplicita (`SSH_FXP_RENAME`, `isPosix: false`) anche in caso di race TOCTOU fra `Exists` e `RenameFile`.
-  - **NotepadREA**: barra laterale *Esplora file*, dialoghi Fluent (*Preferenze*), `Scintilla` + `Lexilla` con cancellazione alla chiusura e marshaling thread-safe per prevenire crash su apertura/chiusura asincrona.
-  - **NoreaLauncher**: confronto versioni SemVer con supporto pre-release (`-rc.1`, `-pilot.1`), pacchetto portatile con catalogo e changelog inclusi.
+  - **NotepadREA**: barra laterale *Esplora file*, dialoghi Fluent (*Preferenze*), `Scintilla` + `Lexilla` con cancellazione alla chiusura e marshaling thread-safe verificato con stress test asincrono.
+  - **CI & Test**: `174/174` test xUnit superati su `windows-latest` con serializzazione delle suite che condividono variabili d'ambiente e `paramiko` installato automaticamente per i test SFTP isolati.
 - Nota firma: il pacchetto MSIX resta esplicitamente non firmato (`NOREA_Suite_unsigned.msix`) in assenza di certificato Authenticode.
 
 ## v2.6.4

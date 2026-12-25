@@ -47,6 +47,7 @@ public sealed class SettingsView : UserControl
     readonly CheckBox _chkNotify = new() { AutoSize = true, Text = "Mostra notifica quando è disponibile un aggiornamento", UseMnemonic = false, AccessibleName = "Notifica aggiornamenti disponibili" };
     readonly CheckBox _chkHidePlanned = new() { AutoSize = true, Text = "Nascondi applicazioni pianificate non compilate", UseMnemonic = false, AccessibleName = "Nascondi applicazioni pianificate" };
     readonly CheckBox _chkCloudStartup = new() { AutoSize = true, Text = "Verifica aggiornamenti cloud all'avvio", UseMnemonic = false, AccessibleName = "Verifica aggiornamenti cloud all'avvio" };
+    readonly CheckBox _chkPreReleases = new() { AutoSize = true, Text = "Includi versioni prerelease / RC (consenso esplicito)", UseMnemonic = false, AccessibleName = "Includi versioni prerelease con consenso esplicito" };
     readonly CheckBox _chkTray = new() { AutoSize = true, Text = "Riduci nella barra delle applicazioni alla chiusura", UseMnemonic = false, AccessibleName = "Riduci nella tray alla chiusura" };
     readonly CheckBox _chkLogin = new() { AutoSize = true, Text = "Avvia NOREA Launcher all'accesso di Windows", UseMnemonic = false, AccessibleName = "Avvia all'accesso di Windows" };
     readonly CheckBox _chkTelemetry = new() { AutoSize = true, Text = "Mostra RAM, tempo di attività e thread (solo locali)", UseMnemonic = false, AccessibleName = "Mostra telemetria locale processi" };
@@ -88,6 +89,7 @@ public sealed class SettingsView : UserControl
 
     public CheckBox TelemetryCheckBox => _chkTelemetry;
     public CheckBox KeepInTrayCheckBox => _chkTray;
+    public CheckBox IncludePreReleasesCheckBox => _chkPreReleases;
     public TextBox RepoTextBox => _tbRepo;
     public NoreaFluentButton DoneButton => _btnDone;
     public NoreaFluentButton DarkThemeButton => _btnDark;
@@ -134,7 +136,7 @@ public sealed class SettingsView : UserControl
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
             .FirstOrDefault()?.InformationalVersion?.Split('+')[0]
             ?? typeof(SettingsView).Assembly.GetName().Version?.ToString(3)
-            ?? "3.0.0-rc.1";
+            ?? "3.0.0";
         _subLabel.Text = $"NOREA LAUNCHER v{lVer}";
         _subLabel.Font = _sectionFont;
         _headerBox.Controls.AddRange([_titleLabel, _subLabel]);
@@ -180,11 +182,19 @@ public sealed class SettingsView : UserControl
         _repoBox.Controls.Add(_tbRepo);
         _chkCloudStartup.Font = _bodyFont;
         _chkCloudStartup.CheckedChanged += (_, _) => { if (!_loading) { _settings.CheckCloudUpdatesOnStartup = _chkCloudStartup.Checked; _settings.Save(); } };
+        _chkPreReleases.Font = _bodyFont;
+        _chkPreReleases.CheckedChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _settings.IncludePreReleases = _chkPreReleases.Checked;
+            _settings.IncludePreReleasesExplicitOptIn = _chkPreReleases.Checked;
+            _settings.Save();
+        };
         _btnCheckCloud.Font = _bodyBoldFont;
         _btnCheckCloud.Clicked += (_, _) => CheckCloudUpdatesRequested?.Invoke(this, EventArgs.Empty);
         _btnTestFlyout.Font = _bodyBoldFont;
         _btnTestFlyout.Clicked += (_, _) => TestFlyoutRequested?.Invoke(this, EventArgs.Empty);
-        _cardCloud.Controls.AddRange([lblRepo, _repoBox, _chkCloudStartup, _btnCheckCloud, _btnTestFlyout]);
+        _cardCloud.Controls.AddRange([lblRepo, _repoBox, _chkCloudStartup, _chkPreReleases, _btnCheckCloud, _btnTestFlyout]);
 
         RegisterCard(_cardPrivacy, "PRIVACY E TELEMETRIA");
         var lblPriv1 = MakeMutedLabel("Nessun dato di utilizzo viene inviato a server esterni.");
@@ -369,14 +379,15 @@ public sealed class SettingsView : UserControl
             _chkHidePlanned.Location = new Point(cardPad, S(88));
             ly = _cardApp.Bottom + S(14);
 
-            _cardCloud.Bounds = new Rectangle(leftX, ly, colW, S(164));
+            _cardCloud.Bounds = new Rectangle(leftX, ly, colW, S(192));
             PositionHeader(_cardCloud, cardPad);
             _cardCloud.Controls[1].Location = new Point(cardPad, S(38));
             _repoBox.Bounds = new Rectangle(cardPad, S(58), innerW, S(30));
             _tbRepo.Bounds = new Rectangle(S(10), (_repoBox.Height - _tbRepo.PreferredHeight) / 2, Math.Max(40, _repoBox.Width - S(20)), _tbRepo.PreferredHeight);
             _chkCloudStartup.Location = new Point(cardPad, S(96));
-            _btnCheckCloud.Bounds = new Rectangle(cardPad, S(122), S(136), btnH);
-            _btnTestFlyout.Bounds = new Rectangle(_btnCheckCloud.Right + S(10), S(122), S(126), btnH);
+            _chkPreReleases.Location = new Point(cardPad, S(122));
+            _btnCheckCloud.Bounds = new Rectangle(cardPad, S(150), S(136), btnH);
+            _btnTestFlyout.Bounds = new Rectangle(_btnCheckCloud.Right + S(10), S(150), S(126), btnH);
             ly = _cardCloud.Bottom + S(14);
 
             _cardPrivacy.Bounds = new Rectangle(leftX, ly, colW, S(122));
@@ -460,6 +471,7 @@ public sealed class SettingsView : UserControl
         _chkNotify.Checked = _settings.NotifyUpdates;
         _chkHidePlanned.Checked = _settings.HidePlannedApps;
         _chkCloudStartup.Checked = _settings.CheckCloudUpdatesOnStartup;
+        _chkPreReleases.Checked = _settings.EffectiveIncludePreReleases;
         _chkTray.Checked = _settings.KeepInTray;
         _chkLogin.Checked = _settings.StartOnLogin;
         _chkTelemetry.Checked = _settings.CollectProcessTelemetry;
@@ -545,7 +557,7 @@ public sealed class SettingsView : UserControl
             cb.ForeColor = t.TextPrimary;
         }
 
-        foreach (var chk in new[] { _chkAutoInstall, _chkNotify, _chkHidePlanned, _chkCloudStartup, _chkTray, _chkLogin, _chkTelemetry })
+        foreach (var chk in new[] { _chkAutoInstall, _chkNotify, _chkHidePlanned, _chkCloudStartup, _chkPreReleases, _chkTray, _chkLogin, _chkTelemetry })
         {
             chk.ForeColor = t.TextPrimary;
             chk.BackColor = t.CardBg;

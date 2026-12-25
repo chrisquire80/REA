@@ -216,4 +216,68 @@ public class LauncherSettingsTests
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void Settings_Load_MigratesLegacy264IncludePreReleasesTrueToFalseAndPersists()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"norea-prerel-mig-{Guid.NewGuid():N}");
+        string path = Path.Combine(root, "launcher_settings.json");
+        Directory.CreateDirectory(root);
+        try
+        {
+            // Exact legacy 2.6.4 settings JSON: IncludePreReleases=true, no SettingsSchemaVersion, no explicit opt-in
+            File.WriteAllText(path, """{"Appearance":"Dark","IncludePreReleases":true,"CheckCloudUpdatesOnStartup":true,"GitHubRepo":"chrisquire80/REA"}""");
+
+            var migrated = LauncherSettings.Load(path);
+
+            Assert.False(migrated.IncludePreReleases);
+            Assert.False(migrated.IncludePreReleasesExplicitOptIn);
+            Assert.False(migrated.EffectiveIncludePreReleases);
+            Assert.Equal(LauncherSettings.CurrentSettingsSchemaVersion, migrated.SettingsSchemaVersion);
+
+            string persisted = File.ReadAllText(path);
+            Assert.Contains("\"IncludePreReleases\": false", persisted, StringComparison.Ordinal);
+            Assert.Contains($"\"SettingsSchemaVersion\": {LauncherSettings.CurrentSettingsSchemaVersion}", persisted, StringComparison.Ordinal);
+
+            var reloaded = LauncherSettings.Load(path);
+            Assert.False(reloaded.IncludePreReleases);
+            Assert.False(reloaded.IncludePreReleasesExplicitOptIn);
+            Assert.False(reloaded.EffectiveIncludePreReleases);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Settings_Load_PreservesExplicitPreReleaseOptIn_AndRejectsUnconsentedFlag()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"norea-prerel-optin-{Guid.NewGuid():N}");
+        string path = Path.Combine(root, "launcher_settings.json");
+        Directory.CreateDirectory(root);
+        try
+        {
+            // Explicit opt-in is preserved across Save/Load
+            var optedIn = new LauncherSettings
+            {
+                IncludePreReleases = true,
+                IncludePreReleasesExplicitOptIn = true
+            };
+            optedIn.Save(path);
+            var loadedOptIn = LauncherSettings.Load(path);
+            Assert.True(loadedOptIn.IncludePreReleases);
+            Assert.True(loadedOptIn.IncludePreReleasesExplicitOptIn);
+            Assert.True(loadedOptIn.EffectiveIncludePreReleases);
+
+            // Schema v2 with IncludePreReleases=true but without explicit consent is NOT effective
+            File.WriteAllText(path, """{"SettingsSchemaVersion":2,"IncludePreReleases":true,"IncludePreReleasesExplicitOptIn":false}""");
+            var loadedUnconsented = LauncherSettings.Load(path);
+            Assert.False(loadedUnconsented.EffectiveIncludePreReleases);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
 }

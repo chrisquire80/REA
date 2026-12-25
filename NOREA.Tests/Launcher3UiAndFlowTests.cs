@@ -97,7 +97,8 @@ public class Launcher3UiAndFlowTests
                     Appearance = "Dark",
                     KeepInTray = true,
                     CheckCloudUpdatesOnStartup = false,
-                    CollectProcessTelemetry = true
+                    CollectProcessTelemetry = true,
+                    LoadedFromPath = Path.Combine(tempRoot, "launcher_settings.json")
                 };
 
                 using var form = new MainForm(settings, enableBackgroundServices: false, workspaceOverride: workspace, persistOnClose: false)
@@ -124,6 +125,16 @@ public class Launcher3UiAndFlowTests
                 Assert.False(string.IsNullOrWhiteSpace(form.SettingsPanel.RepoTextBox.AccessibleName));
                 Assert.False(string.IsNullOrWhiteSpace(form.SettingsPanel.KeepInTrayCheckBox.AccessibleName));
                 Assert.False(string.IsNullOrWhiteSpace(form.SettingsPanel.TelemetryCheckBox.AccessibleName));
+                Assert.False(string.IsNullOrWhiteSpace(form.SettingsPanel.IncludePreReleasesCheckBox.AccessibleName));
+                Assert.False(form.SettingsPanel.IncludePreReleasesCheckBox.Checked);
+                form.SettingsPanel.IncludePreReleasesCheckBox.Checked = true;
+                Assert.True(settings.IncludePreReleases);
+                Assert.True(settings.IncludePreReleasesExplicitOptIn);
+                Assert.True(settings.EffectiveIncludePreReleases);
+                form.SettingsPanel.IncludePreReleasesCheckBox.Checked = false;
+                Assert.False(settings.IncludePreReleases);
+                Assert.False(settings.IncludePreReleasesExplicitOptIn);
+                Assert.False(settings.EffectiveIncludePreReleases);
 
                 // Search filter
                 form.SearchBoxControl.Text = "Settle";

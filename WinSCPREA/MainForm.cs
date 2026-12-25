@@ -213,7 +213,7 @@ internal sealed class MainForm : Form
         string verTag = "v" + (typeof(MainForm).Assembly
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
-            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0-rc.1");
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0");
         _versionBadge.Paint += (_, e) =>
         {
             NoreaFluentChrome.ConfigureGraphics(e.Graphics);
@@ -559,7 +559,7 @@ internal sealed class MainForm : Form
             string verTag = "v" + (typeof(MainForm).Assembly
                 .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
                 .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
-                .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0-rc.1");
+                .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0");
             var badgeSz = TextRenderer.MeasureText(verTag, _badgeFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
             _versionBadge.Bounds = new Rectangle(_brandLabel.Right + S(8), (headerH - S(20)) / 2, badgeSz.Width + S(14), S(20));
 
