@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace FilesREA;
 
 public enum FileOperationKind
@@ -14,7 +17,9 @@ public sealed record FileOperationStep(
     string SourcePath,
     string TargetPath,
     long? TargetSizeBytes = null,
-    DateTime? TargetLastWriteUtc = null);
+    DateTime? TargetLastWriteUtc = null,
+    string? TargetSha256 = null,
+    string? SourceSha256 = null);
 
 public sealed record FileOperationRecord(
     FileOperationKind Kind,
@@ -197,15 +202,71 @@ public sealed class FileOperationHistory
         return new UndoResult(true, $"Annullato: {rec.Description}", reverted);
     }
 
+    private const string EmptyFileSha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    public static string ComputeContentSha256(string path)
+    {
+        string full = Path.GetFullPath(path);
+        if (File.Exists(full))
+            return FileExplorerService.ComputeSha256(full);
+
+        if (!Directory.Exists(full))
+            throw new FileNotFoundException("Percorso non trovato per verifica SHA-256.", full);
+
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var entries = Directory.EnumerateFileSystemEntries(full, "*", SearchOption.AllDirectories)
+            .Select(p => (Full: p, Rel: Path.GetRelativePath(full, p).Replace('\\', '/')))
+            .OrderBy(x => x.Rel, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (entryFull, rel) in entries)
+        {
+            if (Directory.Exists(entryFull))
+            {
+                hasher.AppendData(Encoding.UTF8.GetBytes($"D|{rel}\n"));
+            }
+            else if (File.Exists(entryFull))
+            {
+                long len = new FileInfo(entryFull).Length;
+                string fileHash = FileExplorerService.ComputeSha256(entryFull);
+                hasher.AppendData(Encoding.UTF8.GetBytes($"F|{rel}|{len}|{fileHash}\n"));
+            }
+        }
+        return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+    }
+
     private static UndoResult UndoCopies(FileOperationRecord rec)
     {
-        // Pre-check all copied files for external modifications before deleting anything
+        // Pre-check EVERY copied target AND its surviving source via SHA-256 before deleting anything
         foreach (var s in rec.Steps)
         {
             string copied = Path.GetFullPath(s.TargetPath);
-            if (!File.Exists(copied)) continue;
-            if (IsFileModifiedSince(copied, s.TargetSizeBytes, s.TargetLastWriteUtc))
+            bool targetExists = File.Exists(copied) || Directory.Exists(copied);
+            if (!targetExists) continue;
+
+            if (File.Exists(copied) && IsFileModifiedSince(copied, s.TargetSizeBytes, s.TargetLastWriteUtc))
                 return new UndoResult(false, $"File copiato modificato nel frattempo — annullamento bloccato per evitare perdita dati: {Path.GetFileName(copied)}", 0);
+
+            if (!string.IsNullOrEmpty(s.TargetSha256))
+            {
+                string liveTargetHash = ComputeContentSha256(copied);
+                if (!string.Equals(liveTargetHash, s.TargetSha256, StringComparison.OrdinalIgnoreCase))
+                    return new UndoResult(false, $"Contenuto della copia modificato (SHA-256 diverso) — annullamento bloccato: {Path.GetFileName(copied)}", 0);
+            }
+
+            if (!string.IsNullOrWhiteSpace(s.SourcePath))
+            {
+                string source = Path.GetFullPath(s.SourcePath);
+                if (!File.Exists(source) && !Directory.Exists(source))
+                    return new UndoResult(false, $"Copia originale superstite mancante — impossibile annullare la copia di '{Path.GetFileName(copied)}'.", 0);
+
+                string? expectedSurvivorHash = s.SourceSha256 ?? s.TargetSha256;
+                if (!string.IsNullOrEmpty(expectedSurvivorHash))
+                {
+                    string liveSurvivorHash = ComputeContentSha256(source);
+                    if (!string.Equals(liveSurvivorHash, expectedSurvivorHash, StringComparison.OrdinalIgnoreCase))
+                        return new UndoResult(false, $"Copia originale superstite modificata (SHA-256 diverso) — annullamento bloccato: {Path.GetFileName(source)}", 0);
+                }
+            }
         }
 
         int reverted = 0;
@@ -253,6 +314,11 @@ public sealed class FileOperationHistory
             var fi = new FileInfo(file);
             if (fi.Length > 0 || IsFileModifiedSince(file, s.TargetSizeBytes, s.TargetLastWriteUtc))
                 return new UndoResult(false, $"Impossibile rimuovere '{fi.Name}': il file è stato modificato.", reverted);
+
+            string expectedHash = string.IsNullOrEmpty(s.TargetSha256) ? EmptyFileSha256 : s.TargetSha256;
+            string liveHash = FileExplorerService.ComputeSha256(file);
+            if (!string.Equals(liveHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                return new UndoResult(false, $"Impossibile rimuovere '{fi.Name}': contenuto modificato (SHA-256 diverso).", reverted);
 
             File.Delete(file);
             reverted++;

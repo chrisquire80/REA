@@ -521,4 +521,140 @@ public sealed class FilesReaAdvancedTests : IDisposable
         Assert.Throws<InvalidDataException>(() =>
             FileExplorerService.ExtractZip(bombZip, Path.Combine(_tempDir, "out_ratio"), new ZipExtractionLimits(MaxCompressionRatio: 50.0)));
     }
+
+    [Fact]
+    public void UndoCopy_VerifiesSha256OnTargetAndSurvivor_EvenWithSameSizeAndTimestamp()
+    {
+        string srcDir = Path.Combine(_tempDir, "sha_src");
+        string dstDir = Path.Combine(_tempDir, "sha_dst");
+        Directory.CreateDirectory(srcDir);
+        Directory.CreateDirectory(dstDir);
+
+        // 1. File copy: flip 1 byte keeping identical length AND identical LastWriteTimeUtc
+        string orig = Path.Combine(srcDir, "payload.bin");
+        byte[] origBytes = "ABCDEF0123456789"u8.ToArray();
+        File.WriteAllBytes(orig, origBytes);
+        DateTime fixedTime = new(2026, 12, 25, 10, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(orig, fixedTime);
+
+        string copied = FileExplorerService.CopyEntry(orig, dstDir);
+        File.SetLastWriteTimeUtc(copied, fixedTime);
+        string origHash = FileOperationHistory.ComputeContentSha256(orig);
+        string copyHash = FileOperationHistory.ComputeContentSha256(copied);
+
+        var history = new FileOperationHistory();
+        history.Record(new FileOperationRecord(
+            FileOperationKind.Copy,
+            "Copia payload.bin",
+            [new FileOperationStep(orig, copied, origBytes.Length, fixedTime, copyHash, origHash)],
+            DateTime.UtcNow));
+
+        byte[] flipped = (byte[])origBytes.Clone();
+        flipped[0] = (byte)'Z';
+        File.WriteAllBytes(copied, flipped);
+        File.SetLastWriteTimeUtc(copied, fixedTime);
+
+        var refuseTarget = history.UndoLast();
+        Assert.False(refuseTarget.Success);
+        Assert.Contains("SHA-256", refuseTarget.Message);
+        Assert.True(File.Exists(copied));
+
+        // Restore copy, now corrupt survivor with same size & timestamp
+        File.WriteAllBytes(copied, origBytes);
+        File.SetLastWriteTimeUtc(copied, fixedTime);
+        File.WriteAllBytes(orig, flipped);
+        File.SetLastWriteTimeUtc(orig, fixedTime);
+
+        var refuseSurvivor = history.UndoLast();
+        Assert.False(refuseSurvivor.Success);
+        Assert.Contains("superstite", refuseSurvivor.Message);
+        Assert.True(File.Exists(copied));
+
+        // Delete survivor -> Undo must still refuse
+        File.Delete(orig);
+        var refuseMissing = history.UndoLast();
+        Assert.False(refuseMissing.Success);
+        Assert.True(File.Exists(copied));
+
+        // Restore intact survivor -> Undo succeeds
+        File.WriteAllBytes(orig, origBytes);
+        File.SetLastWriteTimeUtc(orig, fixedTime);
+        var okFile = history.UndoLast();
+        Assert.True(okFile.Success);
+        Assert.True(File.Exists(orig));
+        Assert.False(File.Exists(copied));
+
+        // 2. Directory copy: flip 1 byte inside copied folder with same length & timestamp
+        string subSrc = Path.Combine(srcDir, "folder");
+        Directory.CreateDirectory(subSrc);
+        string innerSrc = Path.Combine(subSrc, "nested.txt");
+        File.WriteAllBytes(innerSrc, origBytes);
+        File.SetLastWriteTimeUtc(innerSrc, fixedTime);
+
+        string subDst = FileExplorerService.CopyEntry(subSrc, dstDir);
+        string innerDst = Path.Combine(subDst, "nested.txt");
+        File.SetLastWriteTimeUtc(innerDst, fixedTime);
+        string dirSrcHash = FileOperationHistory.ComputeContentSha256(subSrc);
+        string dirDstHash = FileOperationHistory.ComputeContentSha256(subDst);
+
+        history.Record(new FileOperationRecord(
+            FileOperationKind.Copy,
+            "Copia cartella",
+            [new FileOperationStep(subSrc, subDst, null, null, dirDstHash, dirSrcHash)],
+            DateTime.UtcNow));
+
+        File.WriteAllBytes(innerDst, flipped);
+        File.SetLastWriteTimeUtc(innerDst, fixedTime);
+        var refuseDir = history.UndoLast();
+        Assert.False(refuseDir.Success);
+        Assert.Contains("SHA-256", refuseDir.Message);
+        Assert.True(Directory.Exists(subDst));
+
+        // Restore -> Undo succeeds
+        File.WriteAllBytes(innerDst, origBytes);
+        File.SetLastWriteTimeUtc(innerDst, fixedTime);
+        Assert.True(history.UndoLast().Success);
+        Assert.True(Directory.Exists(subSrc));
+        Assert.False(Directory.Exists(subDst));
+    }
+
+    [Fact]
+    public async Task DuplicateDeleteSafely_VerifiesSha256OnTargetAndSurvivor_EvenWithSameSizeAndTimestamp()
+    {
+        string dir = Path.Combine(_tempDir, "dup_sha");
+        Directory.CreateDirectory(dir);
+        string f1 = Path.Combine(dir, "keep.bin");
+        string f2 = Path.Combine(dir, "dup.bin");
+        byte[] payload = "0123456789ABCDEF"u8.ToArray();
+        DateTime fixedTime = new(2026, 12, 25, 11, 0, 0, DateTimeKind.Utc);
+        File.WriteAllBytes(f1, payload);
+        File.WriteAllBytes(f2, payload);
+        File.SetLastWriteTimeUtc(f1, fixedTime);
+        File.SetLastWriteTimeUtc(f2, fixedTime);
+
+        var scan = await DuplicateFinderService.FindDuplicatesAsync(dir);
+        Assert.Single(scan.Groups);
+
+        // Flip 1 byte in target duplicate keeping identical size & timestamp -> skipped
+        byte[] flipped = (byte[])payload.Clone();
+        flipped[15] = (byte)'X';
+        File.WriteAllBytes(f2, flipped);
+        File.SetLastWriteTimeUtc(f2, fixedTime);
+
+        var targetTampered = DuplicateFinderService.DeleteDuplicatesSafely(scan, [f2], confirmedByUser: true);
+        Assert.Equal(0, targetTampered.DeletedCount);
+        Assert.Single(targetTampered.SkippedOrProtected);
+        Assert.True(File.Exists(f1) && File.Exists(f2));
+
+        // Restore target, flip 1 byte in surviving copy keeping identical size & timestamp -> group protected
+        File.WriteAllBytes(f2, payload);
+        File.SetLastWriteTimeUtc(f2, fixedTime);
+        File.WriteAllBytes(f1, flipped);
+        File.SetLastWriteTimeUtc(f1, fixedTime);
+
+        var survivorTampered = DuplicateFinderService.DeleteDuplicatesSafely(scan, [f2], confirmedByUser: true);
+        Assert.Equal(0, survivorTampered.DeletedCount);
+        Assert.Single(survivorTampered.SkippedOrProtected);
+        Assert.True(File.Exists(f1) && File.Exists(f2));
+    }
 }

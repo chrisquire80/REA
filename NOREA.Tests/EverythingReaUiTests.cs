@@ -290,6 +290,7 @@ public class EverythingReaUiTests
                 Application.DoEvents();
 
                 // 2. Rapid typing: stale search completes late (without OCE) -> must be discarded, NOT overwrite newer result
+                int staleBefore = form.DiscardedStaleSearchCount;
                 using var slowStarted = new ManualResetEventSlim(false);
                 using var releaseSlow = new ManualResetEventSlim(false);
                 var oldEntry = new FileIndexEntry("OLD.txt", dataDir, Path.Combine(dataDir, "OLD.txt"), false, 10, DateTime.UtcNow, ".txt");
@@ -318,6 +319,7 @@ public class EverythingReaUiTests
                     form.SearchBoxControl.Text = "fast_new";
                     var fastTask = form.ExecuteSearchAsync();
                     WaitTask(fastTask);
+                    Application.DoEvents();
                     Assert.Single(form.CurrentResults);
                     Assert.Equal("NEW.txt", form.CurrentResults[0].Name);
                 }
@@ -326,9 +328,10 @@ public class EverythingReaUiTests
                     releaseSlow.Set();
                 }
                 WaitTask(slowTask);
+                Application.DoEvents();
                 Assert.Single(form.CurrentResults);
                 Assert.Equal("NEW.txt", form.CurrentResults[0].Name);
-                Assert.True(form.DiscardedStaleSearchCount >= 1);
+                Assert.Equal(staleBefore + 1, form.DiscardedStaleSearchCount);
                 Assert.Equal(EverythingREA.MainForm.SearchOutcome.Completed, form.LastSearchOutcome);
 
                 // 3. True cooperative cancellation: executor honors ct and throws OCE
@@ -350,11 +353,13 @@ public class EverythingReaUiTests
                 Assert.True(WaitSignal(cancelStarted, TimeSpan.FromSeconds(5)));
                 form.CancelActiveOperations();
                 WaitTask(cancelTask);
-                Assert.True(form.CancelledSearchCount > cancelsBefore);
+                Application.DoEvents();
+                Assert.Equal(cancelsBefore + 1, form.CancelledSearchCount);
                 Assert.Single(form.CurrentResults);
                 Assert.Equal("NEW.txt", form.CurrentResults[0].Name);
 
                 // 4. Reindex race: newer user search started during reindex search must win and keep its status/results
+                int staleBeforeReindex = form.DiscardedStaleSearchCount;
                 using var reindexSearchStarted = new ManualResetEventSlim(false);
                 using var releaseReindexSearch = new ManualResetEventSlim(false);
                 var reindexEntry = new FileIndexEntry("REINDEX.txt", dataDir, Path.Combine(dataDir, "REINDEX.txt"), false, 10, DateTime.UtcNow, ".txt");
@@ -365,7 +370,7 @@ public class EverythingReaUiTests
                     if (q == "reindex_query")
                     {
                         reindexSearchStarted.Set();
-                        releaseReindexSearch.Wait(TimeSpan.FromSeconds(15));
+                        releaseReindexSearch.Wait(TimeSpan.FromSeconds(5));
                         return [reindexEntry];
                     }
                     if (q == "fresh_user_query")
@@ -377,12 +382,15 @@ public class EverythingReaUiTests
                 var reindexTask = form.RebuildIndexAsync();
                 try
                 {
-                    Assert.True(WaitSignal(reindexSearchStarted, TimeSpan.FromSeconds(20)));
+                    Assert.True(WaitSignal(reindexSearchStarted, TimeSpan.FromSeconds(5)));
 
                     // User types a newer query before the reindex's post-index search completes
                     form.SearchBoxControl.Text = "fresh_user_query";
                     var userSearchTask = form.ExecuteSearchAsync();
                     WaitTask(userSearchTask);
+                    Application.DoEvents();
+                    Assert.Single(form.CurrentResults);
+                    Assert.Equal("USER_FRESH.txt", form.CurrentResults[0].Name);
                 }
                 finally
                 {
@@ -393,6 +401,7 @@ public class EverythingReaUiTests
 
                 Assert.Single(form.CurrentResults);
                 Assert.Equal("USER_FRESH.txt", form.CurrentResults[0].Name);
+                Assert.Equal(staleBeforeReindex + 1, form.DiscardedStaleSearchCount);
                 Assert.DoesNotContain("indicizzato in", form.StatusText, StringComparison.OrdinalIgnoreCase);
 
                 form.SearchExecutorOverride = null;

@@ -641,13 +641,24 @@ internal sealed class MainForm : Form
                     : FileExplorerService.CopyEntry(item.FullPath, target.CurrentPath);
                 long? destSize = null;
                 DateTime? destMtime = null;
-                if (!move && File.Exists(destPath))
+                string? destHash = null;
+                string? srcHash = null;
+                if (!move)
                 {
-                    var fi = new FileInfo(destPath);
-                    destSize = fi.Length;
-                    destMtime = fi.LastWriteTimeUtc;
+                    if (File.Exists(destPath))
+                    {
+                        var fi = new FileInfo(destPath);
+                        destSize = fi.Length;
+                        destMtime = fi.LastWriteTimeUtc;
+                    }
+                    try
+                    {
+                        destHash = FileOperationHistory.ComputeContentSha256(destPath);
+                        srcHash = FileOperationHistory.ComputeContentSha256(item.FullPath);
+                    }
+                    catch { }
                 }
-                steps.Add(new FileOperationStep(item.FullPath, destPath, destSize, destMtime));
+                steps.Add(new FileOperationStep(item.FullPath, destPath, destSize, destMtime, destHash, srcHash));
             }
             catch (Exception ex)
             {
