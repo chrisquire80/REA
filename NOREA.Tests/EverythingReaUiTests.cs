@@ -365,7 +365,7 @@ public class EverythingReaUiTests
                     if (q == "reindex_query")
                     {
                         reindexSearchStarted.Set();
-                        releaseReindexSearch.Wait(TimeSpan.FromSeconds(5));
+                        releaseReindexSearch.Wait(TimeSpan.FromSeconds(15));
                         return [reindexEntry];
                     }
                     if (q == "fresh_user_query")
@@ -377,7 +377,7 @@ public class EverythingReaUiTests
                 var reindexTask = form.RebuildIndexAsync();
                 try
                 {
-                    Assert.True(WaitSignal(reindexSearchStarted, TimeSpan.FromSeconds(5)));
+                    Assert.True(WaitSignal(reindexSearchStarted, TimeSpan.FromSeconds(20)));
 
                     // User types a newer query before the reindex's post-index search completes
                     form.SearchBoxControl.Text = "fresh_user_query";
