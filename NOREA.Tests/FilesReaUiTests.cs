@@ -218,7 +218,11 @@ public class FilesReaUiTests(ITestOutputHelper output)
             File.WriteAllText(Path.Combine(otherDir, "single.txt"), "ok");
 
             const int totalFiles = 100_000;
-            Parallel.For(0, totalFiles, i =>
+            var parallelOpts = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 2, 4)
+            };
+            Parallel.For(0, totalFiles, parallelOpts, i =>
             {
                 using var _ = File.Create(Path.Combine(bigDir, $"f_{i:000000}.dat"));
             });
