@@ -52,6 +52,7 @@ public sealed partial class MainForm : Form
 
     // Settings (lazy-initialized on first open to keep startup fast)
     SettingsView? _settingsView;
+    NoreaDockForm? _dockForm;
 
     // Status Bar
     readonly Panel _statusBar = new() { Dock = DockStyle.Bottom };
@@ -82,7 +83,7 @@ public sealed partial class MainForm : Form
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
             .FirstOrDefault()?.InformationalVersion?.Split('+')[0]
             ?? typeof(MainForm).Assembly.GetName().Version?.ToString(3)
-            ?? "3.0.0");
+            ?? "3.1.0");
 
     // Internal accessors for automated UI/accessibility tests
     internal bool? HighContrastOverride { get; set; }
@@ -96,6 +97,7 @@ public sealed partial class MainForm : Form
     internal NoreaFluentButton SettingsButton => _btnSettings;
     internal InfoBarControl NotificationBar => _infoBar;
     internal SettingsView SettingsPanel => EnsureSettingsView();
+    internal NoreaDockForm? ActiveDockForm => _dockForm;
     internal AppDetailView DetailPanel => _detailView;
     internal bool IsSettingsVisible => _inSettings;
     internal string ActiveFilter => _activeFilter;
@@ -190,7 +192,11 @@ public sealed partial class MainForm : Form
         ResumeLayout(true);
 
         if (_enableBackgroundServices)
+        {
             ShowPendingDeferredUpdateStatus();
+            if (_settings.ShowFloatingDock)
+                SyncDockFromSettings();
+        }
     }
 
     SettingsView EnsureSettingsView()
@@ -200,6 +206,7 @@ public sealed partial class MainForm : Form
         sv.DoneRequested += (_, _) => ToggleSettings(false);
         sv.QuitRequested += (_, _) => QuitApplication();
         sv.ThemeChanged += (_, _) => ApplyTheme();
+        sv.DockSettingsChanged += (_, _) => SyncDockFromSettings();
         sv.CheckCloudUpdatesRequested += async (_, _) => await CheckCloudUpdatesAsync(manual: true);
         sv.TestFlyoutRequested += (_, _) => ShowUpdateFlyoutDemo();
         sv.SetupAiRequested += (_, _) => ConfigureAiBridge();
@@ -297,6 +304,7 @@ public sealed partial class MainForm : Form
             }
             UpdateFilterLabels();
             _statusBar.Invalidate();
+            _dockForm?.UpdateApps(_apps);
         }
     }
 

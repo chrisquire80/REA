@@ -248,7 +248,7 @@ public static partial class CatalogService
     [
         new()
         {
-            Id = "NotepadREA", Prefix = "Notepad", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0",
+            Id = "NotepadREA", Prefix = "Notepad", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.1.0",
             Runtime = "Scintilla/Lexilla · .NET 10",
             Tagline = "Editor di testo e codice Scintilla/Lexilla",
             Description = "Ricostruzione completa da zero basata sull'analisi statica REA di Notepad++ 8.9.8.1.",
@@ -269,7 +269,7 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "WinSCPREA", Prefix = "WinSCP", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0",
+            Id = "WinSCPREA", Prefix = "WinSCP", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.1.0",
             Runtime = "SSH.NET · .NET 10",
             Tagline = "Client SFTP e file manager a due pannelli",
             Description = "Ricostruzione nativa da zero basata sull'analisi statica di WinSCP 6.7.1.",
@@ -306,7 +306,7 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "EverythingREA", Prefix = "Everything", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0",
+            Id = "EverythingREA", Prefix = "Everything", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.1.0",
             Runtime = "Indicizzazione parallela · .NET 10",
             Tagline = "Motore di ricerca istantanea file e cartelle",
             Description = "Ricostruzione nativa da zero basata sull'analisi statica di Everything 1.4.1.1032.",
@@ -324,7 +324,7 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "TriliumREA", Prefix = "Trilium", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0",
+            Id = "TriliumREA", Prefix = "Trilium", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.1.0",
             Runtime = "Vault gerarchico AES-256 · .NET 10",
             Tagline = "Knowledge base gerarchica e note collegate",
             Description = "Ricostruzione nativa da zero basata sull'analisi statica di Trilium Notes 0.108.0.",
@@ -342,7 +342,7 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "FilesREA", Prefix = "Files", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0",
+            Id = "FilesREA", Prefix = "Files", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.1.0",
             Runtime = "Multi-Tab & Dual-Pane · .NET 10",
             Tagline = "File manager moderno con schede, doppio pannello e tag",
             Description = "Ricostruzione nativa da zero ispirata a Files (files-community/Files v4.3).",
@@ -360,7 +360,7 @@ public static partial class CatalogService
         },
         new()
         {
-            Id = "SettleREA", Prefix = "Settle", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.0.0",
+            Id = "SettleREA", Prefix = "Settle", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.1.0",
             Runtime = "Markdown + Auto-Kanban + MCP · .NET 10",
             Tagline = "Alternativa local-first a Notion su file .md con Tabelle, Kanban e Git",
             Description = "Ricostruzione nativa da zero ispirata a Settle (XDA Developers, Nolen Jonker).",

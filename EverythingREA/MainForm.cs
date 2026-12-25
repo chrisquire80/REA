@@ -61,7 +61,7 @@ public sealed class MainForm : Form
         Text = "v" + (typeof(MainForm).Assembly
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
-            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0"),
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.1.0"),
         BackColor = Color.Transparent,
         TextAlign = ContentAlignment.MiddleCenter
     };
@@ -721,6 +721,7 @@ public sealed class MainForm : Form
 
         await RunOnUiAsync(() =>
         {
+            _searchDebounce.Stop();
             SetIndexingState(true);
             _statusLabel.Text = "Indicizzazione in corso...";
             _statusBar.Invalidate();
@@ -746,6 +747,7 @@ public sealed class MainForm : Form
             int startedGen = 0;
             await RunOnUiAsync(() =>
             {
+                _searchDebounce.Stop();
                 _liveRefreshDebounce.Stop();
                 if (ReferenceEquals(_indexCts, cts) && !token.IsCancellationRequested)
                 {
@@ -829,6 +831,7 @@ public sealed class MainForm : Form
 
     internal Task ExecuteSearchAsync()
     {
+        _searchDebounce.Stop();
         SafeCancel(ref _searchCts);
         _progressiveTimer.Stop();
         int gen = Interlocked.Increment(ref _searchGeneration);

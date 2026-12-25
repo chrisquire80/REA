@@ -12,6 +12,7 @@ public sealed partial class MainForm
         FilterSidebarList();
         UpdateStatusBarText();
         _statusBar.Invalidate();
+        _dockForm?.UpdateApps(_apps);
     }
 
     internal void SetFilter(string filter)
@@ -168,7 +169,8 @@ public sealed partial class MainForm
             },
             onCheckCloudUpdates: () => _ = CheckCloudUpdatesAsync(manual: true),
             onShowUpdateDemo: ShowUpdateFlyoutDemo,
-            onToggleTheme: ToggleQuickTheme);
+            onToggleTheme: ToggleQuickTheme,
+            onToggleDock: () => SetDockVisible(!_settings.ShowFloatingDock));
         cp.ShowDialog(this);
     }
 

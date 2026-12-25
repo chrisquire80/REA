@@ -25,7 +25,7 @@ L'app MSIX dipende dal runtime .NET 10 Desktop già installato sulla macchina, c
 
 ## winget
 
-Il workflow scrive `installer_out/ChristianRobecchi.NOREA.yaml`: un manifest singleton che punta allo zip della release, con hash SHA-256 calcolato su quel file, e comandi portatili `norea-launcher`, `norea` e `notepadrea`.
+Il workflow scrive `installer_out/ChristianRobecchi.NOREA.yaml`: un manifest singleton allineato a `NoreaSuiteVersion` (`3.1.0` in [Directory.Build.props](../Directory.Build.props)) che punta allo zip della release, con hash SHA-256 calcolato su quel file, e comandi portatili `norea-launcher`, `norea` e `notepadrea`.
 
 Questo file **non** compare in `winget search` da solo. Va proposto con una pull request al repository [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs), di solito sotto `manifests/c/ChristianRobecchi/NOREA/<versione>/`. L'identificativo `ChristianRobecchi.NOREA` si può cambiare in quella pull request se il team winget ne chiede un altro. Non serve un certificato per lo zip portatile.
 

@@ -50,6 +50,8 @@ public sealed class SettingsView : UserControl
     readonly CheckBox _chkPreReleases = new() { AutoSize = true, Text = "Includi versioni prerelease / RC (consenso esplicito)", UseMnemonic = false, AccessibleName = "Includi versioni prerelease con consenso esplicito" };
     readonly CheckBox _chkTray = new() { AutoSize = true, Text = "Riduci nella barra delle applicazioni alla chiusura", UseMnemonic = false, AccessibleName = "Riduci nella tray alla chiusura" };
     readonly CheckBox _chkLogin = new() { AutoSize = true, Text = "Avvia NOREA Launcher all'accesso di Windows", UseMnemonic = false, AccessibleName = "Avvia all'accesso di Windows" };
+    readonly CheckBox _chkDock = new() { AutoSize = true, Text = "Mostra barra flottante NOREA Dock (opzionale)", UseMnemonic = false, AccessibleName = "Mostra barra flottante NOREA Dock" };
+    readonly CheckBox _chkDockAutoHide = new() { AutoSize = true, Text = "Nascondi automaticamente la NOREA Dock ai bordi", UseMnemonic = false, AccessibleName = "Nascondi automaticamente la NOREA Dock" };
     readonly CheckBox _chkTelemetry = new() { AutoSize = true, Text = "Mostra RAM, tempo di attività e thread (solo locali)", UseMnemonic = false, AccessibleName = "Mostra telemetria locale processi" };
 
     readonly NoreaFluentButton _btnSys = new() { Kind = NoreaButtonKind.Secondary, Text = "Sistema", AccessibleName = "Tema di sistema" };
@@ -86,9 +88,12 @@ public sealed class SettingsView : UserControl
     public event EventHandler? CheckCloudUpdatesRequested;
     public event EventHandler? TestFlyoutRequested;
     public event EventHandler? SetupAiRequested;
+    public event EventHandler? DockSettingsChanged;
 
     public CheckBox TelemetryCheckBox => _chkTelemetry;
     public CheckBox KeepInTrayCheckBox => _chkTray;
+    public CheckBox FloatingDockCheckBox => _chkDock;
+    public CheckBox DockAutoHideCheckBox => _chkDockAutoHide;
     public CheckBox IncludePreReleasesCheckBox => _chkPreReleases;
     public TextBox RepoTextBox => _tbRepo;
     public NoreaFluentButton DoneButton => _btnDone;
@@ -136,7 +141,7 @@ public sealed class SettingsView : UserControl
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
             .FirstOrDefault()?.InformationalVersion?.Split('+')[0]
             ?? typeof(SettingsView).Assembly.GetName().Version?.ToString(3)
-            ?? "3.0.0";
+            ?? "3.1.0";
         _subLabel.Text = $"NOREA LAUNCHER v{lVer}";
         _subLabel.Font = _sectionFont;
         _headerBox.Controls.AddRange([_titleLabel, _subLabel]);
@@ -246,9 +251,13 @@ public sealed class SettingsView : UserControl
         RegisterCard(_cardBg, "ESECUZIONE IN BACKGROUND");
         _chkTray.Font = _bodyFont;
         _chkLogin.Font = _bodyFont;
+        _chkDock.Font = _bodyFont;
+        _chkDockAutoHide.Font = _bodyFont;
         _chkTray.CheckedChanged += (_, _) => SyncBooleans();
         _chkLogin.CheckedChanged += (_, _) => { SyncBooleans(); _settings.ApplyStartupRegistry(); };
-        _cardBg.Controls.AddRange([_chkTray, _chkLogin]);
+        _chkDock.CheckedChanged += (_, _) => { SyncBooleans(); if (!_loading) DockSettingsChanged?.Invoke(this, EventArgs.Empty); };
+        _chkDockAutoHide.CheckedChanged += (_, _) => { SyncBooleans(); if (!_loading) DockSettingsChanged?.Invoke(this, EventArgs.Empty); };
+        _cardBg.Controls.AddRange([_chkTray, _chkLogin, _chkDock, _chkDockAutoHide]);
 
         RegisterCard(_cardCommunity, "CATALOGO E AREA DI LAVORO");
         var lblComm = MakeMutedLabel("Gestione progetti analizzati e catalogo della suite.");
@@ -426,10 +435,12 @@ public sealed class SettingsView : UserControl
             _cardWin.Controls[3].Location = new Point(cardPad, S(82));
             ry = _cardWin.Bottom + S(14);
 
-            _cardBg.Bounds = new Rectangle(rightX, ry, colW, S(108));
+            _cardBg.Bounds = new Rectangle(rightX, ry, colW, S(168));
             PositionHeader(_cardBg, cardPad);
             _chkTray.Location = new Point(cardPad, S(42));
             _chkLogin.Location = new Point(cardPad, S(72));
+            _chkDock.Location = new Point(cardPad, S(102));
+            _chkDockAutoHide.Location = new Point(cardPad, S(132));
             ry = _cardBg.Bottom + S(14);
 
             _cardCommunity.Bounds = new Rectangle(rightX, ry, colW, S(108));
@@ -474,6 +485,8 @@ public sealed class SettingsView : UserControl
         _chkPreReleases.Checked = _settings.EffectiveIncludePreReleases;
         _chkTray.Checked = _settings.KeepInTray;
         _chkLogin.Checked = _settings.StartOnLogin;
+        _chkDock.Checked = _settings.ShowFloatingDock;
+        _chkDockAutoHide.Checked = _settings.DockAutoHide;
         _chkTelemetry.Checked = _settings.CollectProcessTelemetry;
         _loading = false;
         UpdateAppearanceButtons();
@@ -488,6 +501,8 @@ public sealed class SettingsView : UserControl
         _settings.HidePlannedApps = _chkHidePlanned.Checked;
         _settings.KeepInTray = _chkTray.Checked;
         _settings.StartOnLogin = _chkLogin.Checked;
+        _settings.ShowFloatingDock = _chkDock.Checked;
+        _settings.DockAutoHide = _chkDockAutoHide.Checked;
         _settings.CollectProcessTelemetry = _chkTelemetry.Checked;
         ProcessTelemetryGate.Apply(_settings);
         _settings.Save();
@@ -557,7 +572,7 @@ public sealed class SettingsView : UserControl
             cb.ForeColor = t.TextPrimary;
         }
 
-        foreach (var chk in new[] { _chkAutoInstall, _chkNotify, _chkHidePlanned, _chkCloudStartup, _chkPreReleases, _chkTray, _chkLogin, _chkTelemetry })
+        foreach (var chk in new[] { _chkAutoInstall, _chkNotify, _chkHidePlanned, _chkCloudStartup, _chkPreReleases, _chkTray, _chkLogin, _chkDock, _chkDockAutoHide, _chkTelemetry })
         {
             chk.ForeColor = t.TextPrimary;
             chk.BackColor = t.CardBg;

@@ -5,6 +5,7 @@ namespace FilesREA;
 internal sealed class MainForm : Form
 {
     private readonly FileTagStore _tagStore;
+    private readonly FileOperationHistory _history = new();
     private readonly List<WorkspaceTab> _tabs = [];
 
     private NoreaPalette _basePalette;
@@ -24,7 +25,7 @@ internal sealed class MainForm : Form
         "v" + (typeof(MainForm).Assembly
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
-            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0");
+            .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.1.0");
 
     private readonly NoreaFluentButton _btnNewTab = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "plus", Text = "Scheda", AccessibleName = "Nuova scheda (Ctrl+T)" };
     private readonly NoreaFluentButton _btnCloseTab = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "close", Text = "Chiudi", AccessibleName = "Chiudi scheda corrente (Ctrl+W)" };
@@ -87,6 +88,7 @@ internal sealed class MainForm : Form
     private bool _previewVisible = true;
 
     internal bool? HighContrastOverride { get; set; }
+    internal FileOperationHistory OperationHistory => _history;
     internal int TabCount => _tabs.Count;
     internal bool IsDualPaneActive => CurrentTab != null && !CurrentTab.Split.Panel2Collapsed;
     internal bool IsPreviewVisible => _previewVisible;
@@ -348,6 +350,21 @@ internal sealed class MainForm : Form
             e.SuppressKeyPress = true;
             ShowCommandPalette();
         }
+        else if (e.Control && e.Shift && e.KeyCode == Keys.R)
+        {
+            e.SuppressKeyPress = true;
+            ShowBulkRenameDialog(ActivePane?.GetSelectedEntries());
+        }
+        else if (e.Control && e.Shift && e.KeyCode == Keys.D)
+        {
+            e.SuppressKeyPress = true;
+            ShowDuplicateFinderDialog(ActivePane?.CurrentPath);
+        }
+        else if (e.Control && e.KeyCode == Keys.Z && !IsTextInputFocused())
+        {
+            e.SuppressKeyPress = true;
+            UndoLastOperation();
+        }
         else if (e.Control && e.KeyCode == Keys.T)
         {
             e.SuppressKeyPress = true;
@@ -445,13 +462,89 @@ internal sealed class MainForm : Form
         }
     }
 
+    private bool IsTextInputFocused()
+    {
+        Control? c = ActiveControl;
+        while (c is ContainerControl cc && cc.ActiveControl != null)
+            c = cc.ActiveControl;
+        return c is TextBoxBase or ComboBox;
+    }
+
+    internal UndoResult UndoLastOperation()
+    {
+        var result = _history.UndoLast(_tagStore);
+        _statusMain.Text = result.Message;
+        if (result.Success)
+        {
+            foreach (var t in _tabs)
+            {
+                t.LeftPane.Reload();
+                if (t.HasRightPane) t.RightPane.Reload();
+            }
+        }
+        return result;
+    }
+
+    internal DirectLookDialog CreateDirectLookDialog(FileSystemEntry entry) =>
+        new(entry, _palette);
+
+    private void ShowDirectLook(FileSystemEntry? entry)
+    {
+        if (entry == null) return;
+        using var dlg = CreateDirectLookDialog(entry);
+        dlg.ShowDialog(this);
+    }
+
+    private void ShowBulkRenameDialog(List<FileSystemEntry>? selected)
+    {
+        if (ActivePane == null || ActivePane.IsInsideVirtualArchive)
+        {
+            _statusMain.Text = "La rinomina massiva non è disponibile dentro uno ZIP.";
+            return;
+        }
+        var items = (selected != null && selected.Count > 0 ? selected : ActivePane.GetSelectedEntries())
+            .Where(i => !i.IsVirtualArchiveEntry)
+            .Select(i => i.FullPath)
+            .ToList();
+        if (items.Count == 0)
+        {
+            _statusMain.Text = "Seleziona uno o più elementi per la rinomina massiva.";
+            return;
+        }
+        using var dlg = new BulkRenameDialog(items, _palette, _tagStore, _history);
+        if (dlg.ShowDialog(this) == DialogResult.OK && dlg.LastResult != null)
+        {
+            ActivePane.Reload();
+            _statusMain.Text = dlg.LastResult.Message;
+        }
+    }
+
+    private void ShowDuplicateFinderDialog(string? directory)
+    {
+        string target = directory ?? ActivePane?.CurrentPath ?? "";
+        if (string.IsNullOrEmpty(target) || ZipVirtualPath.IsVirtualPath(target) || !Directory.Exists(target))
+        {
+            _statusMain.Text = "Seleziona una cartella reale per cercare file duplicati.";
+            return;
+        }
+        using var dlg = new DuplicateFinderDialog(target, _palette);
+        dlg.ShowDialog(this);
+        if (dlg.DeletedAnyFiles)
+        {
+            ActivePane?.Reload();
+        }
+    }
+
     private ExplorerPaneControl CreatePane(string initialDirectory)
     {
-        var pane = new ExplorerPaneControl(_tagStore, _palette, initialDirectory);
+        var pane = new ExplorerPaneControl(_tagStore, _palette, initialDirectory, _history);
         pane.SetShowHidden(_showHidden);
         pane.SelectionChanged += (_, entry) => UpdatePreview(entry);
         pane.StatusMessage += (_, msg) => _statusMain.Text = msg;
         pane.TransferToOtherPaneRequested += (_, req) => HandlePaneTransfer(req.Source, req.Items, req.Move);
+        pane.DirectLookRequested += (_, entry) => ShowDirectLook(entry);
+        pane.BulkRenameRequested += (_, items) => ShowBulkRenameDialog(items);
+        pane.DuplicateFinderRequested += (_, dir) => ShowDuplicateFinderDialog(dir);
         return pane;
     }
 
@@ -512,20 +605,60 @@ internal sealed class MainForm : Form
         }
 
         ExplorerPaneControl target = ReferenceEquals(source, CurrentTab.LeftPane) ? CurrentTab.RightPane : CurrentTab.LeftPane;
-        if (!string.IsNullOrEmpty(target.ActiveTagFilter) || !Directory.Exists(target.CurrentPath))
+        if (!string.IsNullOrEmpty(target.ActiveTagFilter) || target.IsInsideVirtualArchive || !Directory.Exists(target.CurrentPath))
         {
             _statusMain.Text = "Il pannello di destinazione deve puntare a una cartella reale.";
             return;
         }
 
-        int ok = 0;
+        if (items.Any(i => i.IsVirtualArchiveEntry))
+        {
+            int extracted = 0;
+            foreach (var item in items.Where(i => i.IsVirtualArchiveEntry && i.ArchiveSourcePath != null))
+            {
+                try
+                {
+                    FileExplorerService.ExtractZipEntry(item.ArchiveSourcePath!, item.ArchiveInternalPath ?? "", target.CurrentPath);
+                    extracted++;
+                }
+                catch (Exception ex)
+                {
+                    _statusMain.Text = $"Errore estrazione {item.Name}: {ex.Message}";
+                }
+            }
+            target.Reload();
+            _statusMain.Text = $"Estratti {extracted} elementi dallo ZIP in {target.CurrentPath}";
+            return;
+        }
+
+        var steps = new List<FileOperationStep>();
         foreach (var item in items)
         {
             try
             {
-                if (move) FileExplorerService.MoveEntry(item.FullPath, target.CurrentPath, _tagStore);
-                else FileExplorerService.CopyEntry(item.FullPath, target.CurrentPath);
-                ok++;
+                string destPath = move
+                    ? FileExplorerService.MoveEntry(item.FullPath, target.CurrentPath, _tagStore)
+                    : FileExplorerService.CopyEntry(item.FullPath, target.CurrentPath);
+                long? destSize = null;
+                DateTime? destMtime = null;
+                string? destHash = null;
+                string? srcHash = null;
+                if (!move)
+                {
+                    if (File.Exists(destPath))
+                    {
+                        var fi = new FileInfo(destPath);
+                        destSize = fi.Length;
+                        destMtime = fi.LastWriteTimeUtc;
+                    }
+                    try
+                    {
+                        destHash = FileOperationHistory.ComputeContentSha256(destPath);
+                        srcHash = FileOperationHistory.ComputeContentSha256(item.FullPath);
+                    }
+                    catch { }
+                }
+                steps.Add(new FileOperationStep(item.FullPath, destPath, destSize, destMtime, destHash, srcHash));
             }
             catch (Exception ex)
             {
@@ -533,11 +666,20 @@ internal sealed class MainForm : Form
             }
         }
 
+        if (steps.Count > 0)
+        {
+            _history.Record(new FileOperationRecord(
+                move ? FileOperationKind.Move : FileOperationKind.Copy,
+                move ? $"Spostamento di {steps.Count} elementi" : $"Copia di {steps.Count} elementi",
+                steps,
+                DateTime.UtcNow));
+        }
+
         source.Reload();
         target.Reload();
         _statusMain.Text = move
-            ? $"Spostati {ok} elementi in {target.CurrentPath}"
-            : $"Copiati {ok} elementi in {target.CurrentPath}";
+            ? $"Spostati {steps.Count} elementi in {target.CurrentPath}"
+            : $"Copiati {steps.Count} elementi in {target.CurrentPath}";
     }
 
     internal void UpdatePreview(FileSystemEntry? entry)
@@ -560,16 +702,30 @@ internal sealed class MainForm : Form
 
         try
         {
-            var info = FileExplorerService.BuildPreview(entry.FullPath);
+            var info = entry.IsVirtualArchiveEntry && entry.ArchiveSourcePath != null
+                ? FileExplorerService.BuildZipEntryPreview(entry.ArchiveSourcePath, entry.ArchiveInternalPath ?? "")
+                : FileExplorerService.BuildPreview(entry.FullPath);
             string tagsLine = entry.Tags.Count > 0 ? $"\nTag: {entry.TagsSummary}" : "";
             _previewMeta.Text = info.MetadataSummary + tagsLine;
 
             if (info.IsImage)
             {
-                using var fs = File.OpenRead(entry.FullPath);
-                _previewImage.Image = Image.FromStream(fs);
-                _previewImage.Visible = true;
-                _previewText.Text = "[Anteprima immagine]";
+                byte[]? imgBytes = entry.IsVirtualArchiveEntry && entry.ArchiveSourcePath != null
+                    ? FileExplorerService.ReadZipEntryBytes(entry.ArchiveSourcePath, entry.ArchiveInternalPath ?? "")
+                    : File.ReadAllBytes(entry.FullPath);
+
+                if (imgBytes is { Length: > 0 })
+                {
+                    using var ms = new MemoryStream(imgBytes);
+                    using var tempImg = Image.FromStream(ms);
+                    _previewImage.Image = new Bitmap(tempImg);
+                    _previewImage.Visible = true;
+                    _previewText.Text = "[Anteprima immagine]";
+                }
+                else
+                {
+                    _previewText.Text = "[Immagine troppo grande per l'anteprima rapida]";
+                }
             }
             else if (info.IsText)
             {
@@ -628,6 +784,10 @@ internal sealed class MainForm : Form
             new("Chiudi scheda corrente", "Ctrl+W", CloseCurrentTab),
             new("Attiva / Disattiva Doppio pannello", "F3", ToggleDualPane),
             new("Attiva / Disattiva Anteprima rapida", "", TogglePreviewPane),
+            new("DirectLook — Anteprima rapida flottante", "Spazio", () => ShowDirectLook(ActivePane?.GetPrimarySelectedEntry())),
+            new("Rinomina massiva elementi selezionati", "Ctrl+Shift+R", () => ShowBulkRenameDialog(ActivePane?.GetSelectedEntries())),
+            new("Cerca file duplicati nella cartella", "Ctrl+Shift+D", () => ShowDuplicateFinderDialog(ActivePane?.CurrentPath)),
+            new("Annulla ultima operazione", "Ctrl+Z", () => UndoLastOperation()),
             new("Nuova cartella nel pannello attivo", "", () => ActivePane?.CreateNewFolder()),
             new("Rinomina elemento selezionato", "F2", () => ActivePane?.RenameSelected()),
             new("Copia selezione nell'altro pannello", "F5", () =>

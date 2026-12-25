@@ -15,6 +15,7 @@ public sealed partial class MainForm
             _trayMenu.Items.Add($"Avvia {a.DisplayName} ({a.Version})", null, (_, _) => LaunchApp(a));
         }
         _trayMenu.Items.Add(new ToolStripSeparator());
+        _trayMenu.Items.Add(_settings.ShowFloatingDock ? "Nascondi NOREA Dock" : "Mostra NOREA Dock", null, (_, _) => SetDockVisible(!_settings.ShowFloatingDock));
         _trayMenu.Items.Add("Impostazioni...", null, (_, _) => { RestoreFromTray(); ToggleSettings(true); });
         _trayMenu.Items.Add("Esci da NOREA Launcher", null, (_, _) => QuitApplication());
         NoreaFluentChrome.ApplyMenuTheme(_trayMenu, _theme.Palette);
@@ -78,6 +79,8 @@ public sealed partial class MainForm
         if (!skipDetailRebind)
             _detailView.SetTheme(_theme);
         _settingsView?.SetTheme(_theme);
+        if (_dockForm is not null && !_dockForm.IsDisposed)
+            _dockForm.ApplyTheme(_theme);
 
         _statusBar.BackColor = _theme.HeaderBg;
         _statusLeftLabel.BackColor = _theme.HeaderBg;
@@ -90,6 +93,52 @@ public sealed partial class MainForm
 
         ResumeLayout(true);
         Invalidate(true);
+    }
+
+    internal void SetDockVisible(bool visible, bool persist = true)
+    {
+        _settings.ShowFloatingDock = visible;
+        if (persist) _settings.Save();
+        _settingsView?.LoadFromSettings();
+        SyncDockFromSettings();
+    }
+
+    internal void SyncDockFromSettings()
+    {
+        if (!_settings.ShowFloatingDock)
+        {
+            if (_dockForm is not null && !_dockForm.IsDisposed)
+            {
+                _dockForm.Close();
+                _dockForm.Dispose();
+            }
+            _dockForm = null;
+            return;
+        }
+
+        if (_dockForm is null || _dockForm.IsDisposed)
+        {
+            var dock = new NoreaDockForm(_theme, _apps, _settings.DockPosition, _settings.DockAutoHide);
+            dock.AppLaunchRequested += (_, app) => LaunchApp(app);
+            dock.OpenLauncherRequested += (_, _) => RestoreFromTray();
+            dock.HideDockRequested += (_, _) => SetDockVisible(false, persist: _persistOnClose);
+            dock.PreferencesChanged += (_, prefs) =>
+            {
+                _settings.DockPosition = prefs.Position;
+                _settings.DockAutoHide = prefs.AutoHide;
+                if (_persistOnClose) _settings.Save();
+                _settingsView?.LoadFromSettings();
+            };
+            _dockForm = dock;
+            dock.Show();
+        }
+        else
+        {
+            _dockForm.ApplyTheme(_theme);
+            _dockForm.ApplyPosition(_settings.DockPosition, _settings.DockAutoHide);
+            _dockForm.UpdateApps(_apps);
+            if (!_dockForm.Visible) _dockForm.Show();
+        }
     }
 
     public void ExportPreviews(string outDir) =>
@@ -121,6 +170,12 @@ public sealed partial class MainForm
             if (_enableBackgroundServices)
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             _procTimer.Dispose();
+            if (_dockForm is not null && !_dockForm.IsDisposed)
+            {
+                _dockForm.Close();
+                _dockForm.Dispose();
+                _dockForm = null;
+            }
             _trayIcon?.Dispose();
             _trayMenu.Dispose();
             _brandFont.Dispose();

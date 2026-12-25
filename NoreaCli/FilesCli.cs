@@ -22,6 +22,8 @@ public static class FilesCli
         string? storePath = null;
         bool json = false;
         bool hidden = false;
+        bool recursive = false;
+        bool includeEmpty = false;
         var positional = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
@@ -30,6 +32,8 @@ public static class FilesCli
             if (a is "-h" or "--help") { PrintHelp(stdout); return 0; }
             if (a == "--json") { json = true; continue; }
             if (a == "--hidden") { hidden = true; continue; }
+            if (a == "--recursive") { recursive = true; continue; }
+            if (a == "--include-empty") { includeEmpty = true; continue; }
             if (a == "--store" && i + 1 < args.Length) { storePath = args[++i]; continue; }
             positional.Add(a);
         }
@@ -150,6 +154,73 @@ public static class FilesCli
                 return 0;
             }
 
+            case "zip-ls":
+            {
+                if (positional.Count < 2)
+                {
+                    stderr.WriteLine("Uso: norea files zip-ls <archivio.zip> [cartella_interna] [--json]");
+                    return 1;
+                }
+                string innerDir = positional.Count >= 3 ? positional[2] : "";
+                var entries = FileExplorerService.ListZipDirectory(positional[1], innerDir);
+                if (json)
+                {
+                    stdout.WriteLine(JsonSerializer.Serialize(entries.Select(e => new
+                    {
+                        e.Name,
+                        e.FullPath,
+                        e.ArchiveInternalPath,
+                        e.IsDirectory,
+                        e.SizeBytes,
+                        e.ModifiedUtc
+                    }), new JsonSerializerOptions { WriteIndented = true }));
+                }
+                else
+                {
+                    foreach (var e in entries)
+                    {
+                        string kind = e.IsDirectory ? "[DIR]" : e.FormattedSize.PadLeft(9);
+                        stdout.WriteLine($"{kind}  {e.Name}");
+                    }
+                }
+                return 0;
+            }
+
+            case "duplicates":
+            {
+                string dir = positional.Count >= 2 ? positional[1] : Directory.GetCurrentDirectory();
+                var res = DuplicateFinderService.FindDuplicatesAsync(dir, recursive: recursive, includeEmptyFiles: includeEmpty)
+                    .GetAwaiter()
+                    .GetResult();
+                if (json)
+                {
+                    stdout.WriteLine(JsonSerializer.Serialize(new
+                    {
+                        res.ScannedFiles,
+                        res.TotalWastedBytes,
+                        Groups = res.Groups.Select(g => new
+                        {
+                            g.Sha256,
+                            g.FileSizeBytes,
+                            g.WastedBytes,
+                            g.FilePaths
+                        })
+                    }, new JsonSerializerOptions { WriteIndented = true }));
+                }
+                else
+                {
+                    stdout.WriteLine($"Scansionati {res.ScannedFiles} file · {res.Groups.Count} gruppi duplicati · Spreco: {FileSystemEntry.FormatBytes(res.TotalWastedBytes)}");
+                    int idx = 1;
+                    foreach (var g in res.Groups)
+                    {
+                        stdout.WriteLine($"[{idx++}] {FileSystemEntry.FormatBytes(g.FileSizeBytes)} · {g.Sha256[..12]}");
+                        foreach (string p in g.FilePaths)
+                            stdout.WriteLine($"    {p}");
+                    }
+                }
+                return 0;
+            }
+
             default:
                 stderr.WriteLine($"Sottocomando sconosciuto: {action}");
                 PrintHelp(stderr);
@@ -168,6 +239,9 @@ Comandi:
   untag <percorso> <tag>                         Rimuove un tag
   tagged <tag> [--json]                          Elenca tutti i file con un determinato tag
   zip <sorgente> <archivio.zip>                  Comprimi file o cartella in ZIP
-  unzip <archivio.zip> <destinazione>            Estrai un archivio ZIP");
+  unzip <archivio.zip> <destinazione>            Estrai un archivio ZIP
+  zip-ls <archivio.zip> [dir_interna] [--json]   Esplora il contenuto di uno ZIP senza estrarlo
+  duplicates [cartella] [--recursive] [--include-empty] [--json]
+                                                 Trova file duplicati tramite SHA-256");
     }
 }

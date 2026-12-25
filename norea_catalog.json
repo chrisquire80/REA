@@ -4,10 +4,10 @@
     "Prefix": "Notepad",
     "Suffix": "REA",
     "AuthorBadge": "BY NOREA",
-    "Version": "v3.0.0",
+    "Version": "v3.1.0",
     "Runtime": "Scintilla/Lexilla · NoreaDesign 3.0 · .NET 10",
     "Tagline": "Editor di testo e codice Scintilla/Lexilla",
-    "Description": "Ricostruzione completa da zero basata sull'analisi statica REA di Notepad++ 8.9.8.1 con interfaccia NoreaDesign 3.0, barra Esplora file, Preferenze Fluent, scrollbar scure e protezione thread-safe su apertura/chiusura asincrona.",
+    "Description": "Ricostruzione completa da zero basata sull'analisi statica REA di Notepad++ 8.9.8.1 con interfaccia NoreaDesign 3.0, barra Esplora file, Preferenze Fluent, scrollbar scure e protezione thread-safe su GitGutter e apertura/chiusura asincrona.",
     "IconType": "notepad",
     "AccentHex": "#60A5FA",
     "ProjectPath": "NotepadREA",
@@ -33,7 +33,7 @@
     "Prefix": "WinSCP",
     "Suffix": "REA",
     "AuthorBadge": "BY NOREA",
-    "Version": "v3.0.0",
+    "Version": "v3.1.0",
     "Runtime": "SSH.NET · NoreaDesign 3.0 · .NET 10",
     "Tagline": "Client SFTP e file manager a due pannelli",
     "Description": "Ricostruzione nativa da zero basata sull'analisi statica di WinSCP 6.7.1 con interfaccia NoreaDesign 3.0. Supporta connessioni SFTP, autenticazione con password o chiave SSH, coda trasferimenti annullabile con staging .part e rinomina remota no-overwrite.",
@@ -96,7 +96,7 @@
     "Prefix": "Everything",
     "Suffix": "REA",
     "AuthorBadge": "BY NOREA",
-    "Version": "v3.0.0",
+    "Version": "v3.1.0",
     "Runtime": "Indicizzazione parallela · NoreaDesign 3.0 · .NET 10",
     "Tagline": "Motore di ricerca istantanea file e cartelle",
     "Description": "Ricostruzione nativa da zero basata sull'analisi statica di Everything 1.4.1.1032 con interfaccia NoreaDesign 3.0, lista virtualizzata, annullamento cooperativo delle ricerche, protezione dai risultati obsoleti e apertura diretta in NotepadREA.",
@@ -148,7 +148,7 @@
     "Prefix": "Trilium",
     "Suffix": "REA",
     "AuthorBadge": "BY NOREA",
-    "Version": "v3.0.0",
+    "Version": "v3.1.0",
     "Runtime": "Vault gerarchico AES-256 · NoreaDesign 3.0 · .NET 10",
     "Tagline": "Knowledge base gerarchica e note collegate",
     "Description": "Ricostruzione nativa da zero basata sull'analisi statica di Trilium Notes 0.108.0 con interfaccia NoreaDesign 3.0. Albero note infinito, diario giornaliero, attributi ereditabili (#tag), wiki-link/backlink, ricerca full-text, cronologia revisioni e cifratura AES-256-GCM.",
@@ -200,10 +200,10 @@
     "Prefix": "Files",
     "Suffix": "REA",
     "AuthorBadge": "BY NOREA",
-    "Version": "v3.0.0",
+    "Version": "v3.1.0",
     "Runtime": "Multi-Tab & Dual-Pane · NoreaDesign 3.0 · .NET 10",
     "Tagline": "File manager moderno con schede, doppio pannello e tag",
-    "Description": "Ricostruzione nativa da zero ispirata a Files (files-community/Files v4.3) con interfaccia NoreaDesign 3.0. Offre schede multiple, doppio pannello affiancato (F3), tag colorati persistenti, Command Palette (Ctrl+Shift+P), anteprima rapida, stato Git, ZIP e integrazione con NotepadREA.",
+    "Description": "Ricostruzione nativa da zero ispirata a Files (files-community/Files v4.3) con interfaccia NoreaDesign 3.0. Offre VirtualMode asincrono (100.000 file) con stato esplicito, filtro asincrono con debounce, anteprima DirectLook (Spazio) senza lock su disco, navigazione ZIP virtuale sicura, rinomina massiva (Ctrl+Shift+R), ricerca duplicati 3-stage (Ctrl+Shift+D), Undo (Ctrl+Z) con verifica SHA-256, schede multiple, doppio pannello affiancato (F3), tag colorati persistenti e stato Git.",
     "IconType": "files",
     "AccentHex": "#6DA9FF",
     "ProjectPath": "FilesREA",
@@ -231,14 +231,19 @@
           "Description": "Assegna tag colorati a file e cartelle e ritrovali da qualsiasi percorso."
         },
         {
-          "Title": "Comprimi o estrai archivi ZIP",
-          "Command": "norea files zip .\\docs .\\docs.zip\nnorea files unzip .\\docs.zip .\\estratto",
-          "Description": "Gestione ZIP sicura con protezione Zip Slip."
+          "Title": "Comprimi, esplora o estrai archivi ZIP",
+          "Command": "norea files zip .\\docs .\\docs.zip\nnorea files zip-ls .\\docs.zip --json\nnorea files unzip .\\docs.zip .\\estratto",
+          "Description": "Esplorazione ZIP virtuale ed estrazione sicura con blocco path traversal, symlink Unix, junction NTFS e limiti anti zip-bomb."
+        },
+        {
+          "Title": "Individua file duplicati",
+          "Command": "norea files duplicates .\\cartella --json",
+          "Description": "Ricerca duplicati a 3 stadi (dimensione, hash parziale, SHA-256 completo) senza eliminazione automatica."
         }
       ],
       "Notes": [
-        "Scorciatoie GUI: Ctrl+T nuova scheda, Ctrl+W chiudi scheda, F3 doppio pannello, F5 copia nell'altro pannello, F6 sposta nell'altro pannello, Ctrl+Shift+P Command Palette.",
-        "Fai clic destro su uno o più file per assegnare tag, comprimere/estrarre ZIP o aprire in NotepadREA."
+        "Scorciatoie GUI: Ctrl+T nuova scheda, Ctrl+W chiudi scheda, F3 doppio pannello, Spazio DirectLook, F5/F6 copia/sposta, Ctrl+Shift+R rinomina massiva, Ctrl+Shift+D ricerca duplicati, Ctrl+Z Undo con verifica SHA-256, Ctrl+Shift+P Command Palette.",
+        "Fai clic destro su uno o più file per assegnare tag, esplorare/comprimere/estrarre ZIP, avviare rinomina massiva o aprire in NotepadREA."
       ]
     }
   },
@@ -247,7 +252,7 @@
     "Prefix": "Settle",
     "Suffix": "REA",
     "AuthorBadge": "BY NOREA",
-    "Version": "v3.0.0",
+    "Version": "v3.1.0",
     "Runtime": "Markdown + Auto-Kanban + MCP · NoreaDesign 3.0 · .NET 10",
     "Tagline": "Alternativa local-first a Notion su file .md con Tabelle, Kanban e Git",
     "Description": "Ricostruzione nativa da zero ispirata a Settle (XDA Developers, Nolen Jonker) con interfaccia NoreaDesign 3.0. Ogni nota è un file .md locale con frontmatter YAML; genera automaticamente Tabelle e Bacheche Kanban dalle proprietà, include Checkpoint Git con rollback e connettore MCP sicuro senza cancellazione AI.",

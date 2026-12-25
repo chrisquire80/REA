@@ -267,4 +267,75 @@ public class Launcher3UiAndFlowTests
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void Launcher31_FloatingDock_OptInToggle_ThemeSync_PositionAndAutoHide()
+    {
+        string tempRoot = Directory.CreateTempSubdirectory("norea31-dock-test-").FullName;
+        try
+        {
+            RunSta(() =>
+            {
+                var settings = new LauncherSettings
+                {
+                    Appearance = "Dark",
+                    CheckCloudUpdatesOnStartup = false,
+                    KeepInTray = false,
+                    LoadedFromPath = Path.Combine(tempRoot, "launcher_settings.json")
+                };
+                Assert.False(settings.ShowFloatingDock);
+
+                using var form = new MainForm(settings, enableBackgroundServices: false, persistOnClose: false)
+                {
+                    Opacity = 0,
+                    ShowInTaskbar = false
+                };
+                form.Show();
+                Application.DoEvents();
+
+                // Opt-in default: NO dock created
+                Assert.Null(form.ActiveDockForm);
+
+                // Toggle ON via Settings checkbox
+                form.ToggleSettings(true);
+                form.SettingsPanel.FloatingDockCheckBox.Checked = true;
+                Application.DoEvents();
+
+                Assert.NotNull(form.ActiveDockForm);
+                form.ActiveDockForm!.Opacity = 0;
+                Assert.Equal("Bottom", form.ActiveDockForm.CurrentPosition);
+                Assert.False(form.ActiveDockForm.CurrentAutoHide);
+                Assert.True(form.ActiveDockForm.IsHandleCreated);
+
+                // Theme sync: Dark -> Light -> HighContrast
+                form.ApplyTheme(LauncherTheme.Light);
+                Assert.False(form.ActiveDockForm.CurrentTheme.IsDark);
+
+                form.HighContrastOverride = true;
+                form.ApplyTheme(LauncherTheme.Dark);
+                Assert.Equal("HighContrast", form.ActiveDockForm.CurrentTheme.Palette.Name);
+                form.HighContrastOverride = false;
+
+                // Position & auto-hide
+                form.ActiveDockForm.ApplyPosition("Top", autoHide: true);
+                Assert.Equal("Top", form.ActiveDockForm.CurrentPosition);
+                Assert.True(form.ActiveDockForm.CurrentAutoHide);
+                form.ActiveDockForm.SetCollapsedForTest(true);
+                Assert.True(form.ActiveDockForm.IsCollapsed);
+                form.ActiveDockForm.SetCollapsedForTest(false);
+                Assert.False(form.ActiveDockForm.IsCollapsed);
+
+                // Toggle OFF disposes dock cleanly
+                form.SetDockVisible(false, persist: false);
+                Assert.Null(form.ActiveDockForm);
+                Assert.False(settings.ShowFloatingDock);
+
+                form.Close();
+            });
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

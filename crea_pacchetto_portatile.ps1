@@ -56,20 +56,24 @@ Copy-Item "$root\docs\TELEMETRIA.md" -Destination "$outDir\" -Force -ErrorAction
 
 $readmeContent = @"
 ==================================================
-           NOREA Suite — Versione Portatile
+           NOREA Suite v3.1.0 — Versione Portatile
 ==================================================
 
 COME USARE LA SUITE SU QUESTO PC:
 
 1. Avvio immediato:
    - Fai doppio clic su "NoreaLauncher.exe" per aprire il launcher della suite.
+     (Il Dock flottante "NOREA Dock" e' opzionale e disattivato di default.)
    - Oppure apri direttamente "NotepadREA.exe" per l'editor.
    - Apri "WinSCPREA.exe" per il client SFTP a due pannelli.
    - Apri "EverythingREA.exe" per la ricerca istantanea di file e cartelle.
    - Apri "TriliumREA.exe" per la knowledge base gerarchica con note collegate e diario.
-   - Apri "FilesREA.exe" per il file manager multi-tab, doppio pannello e tag.
+   - Apri "FilesREA.exe" per il file manager multi-tab, doppio pannello, tag, DirectLook (Spazio),
+     navigazione ZIP virtuale sicura, rinomina massiva (Ctrl+Shift+R), duplicati (Ctrl+Shift+D)
+     e Undo (Ctrl+Z) con verifica SHA-256.
    - Apri "SettleREA.exe" per le note .md locali con Tabelle/Kanban auto-generate e Git checkpoints.
-   - Dal terminale, "norea search", "norea notes", "norea files" e "norea settle" usano i motori nativi.
+   - Dal terminale, "norea search", "norea notes", "norea files" (inclusi "zip-ls" e "duplicates")
+     e "norea settle" usano i motori nativi.
 
 2. Requisiti:
    - Windows 10 o Windows 11 (x64).

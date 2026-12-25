@@ -404,7 +404,7 @@ public sealed partial class MainForm : Form
                 var infoVer = typeof(MainForm).Assembly
                     .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
                     .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
-                    .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.0.0";
+                    .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.1.0";
                 MessageBox.Show(this,
                     $"NotepadREA v{infoVer}\n\nEditor di testo ricostruito da zero partendo dall'analisi statica (REA) di Notepad++ 8.9.8.1 portable.\n" +
                     "Motore di editing: Scintilla + Lexilla (gli stessi componenti identificati nel binario originale).\n\n" +

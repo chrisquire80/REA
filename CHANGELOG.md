@@ -2,6 +2,25 @@
 
 Generato dai messaggi di commit fra i tag `v*`. Se esiste `docs/release-notes/<tag>.md`, quella sezione usa quel testo. Il workflow di release aggiorna questo file e usa la sezione del tag come note della release.
 
+## v3.1.0
+
+- Suite unificata alla versione stabile **3.1.0** (C# 14 / .NET 10 LTS) con `NoreaDesign 3.0`, senza modifiche al formato dati, alle impostazioni utente o alla taskbar di Windows.
+- **FilesREA 3.1**:
+  - Caricamento asincrono progressivo con `VirtualMode` e stato esplicito (`Partial`, `Completed`, `Cancelled`, `Error`).
+  - Filtro asincrono con debounce e aggiornamento O(1) della griglia (~31 ms mediana su 100.000 file sintetici).
+  - **DirectLook (`Spazio`)**: anteprima rapida di testo, codice, immagini (via `MemoryStream`, zero lock su disco) e contenuti ZIP virtuali.
+  - **Navigazione ZIP virtuale sicura**: esplorazione diretta come cartelle, estrazione singolo elemento e protezioni contro path traversal, symlink Unix (`0xA000`), junction/symlink NTFS e limiti anti zip-bomb.
+  - **Rinomina massiva (`Ctrl+Shift+R`)**, **Ricerca duplicati 3-stage (`Ctrl+Shift+D`)** con conferma esplicita e preservazione garantita di almeno una copia, e **Undo (`Ctrl+Z`)** con verifica live del contenuto tramite **SHA-256** sia sul file target sia sulla copia superstite (anche a parità di dimensione e data di modifica).
+- **NoreaLauncher 3.1**:
+  - **NOREA Dock** flottante opzionale (**disattivato di default**, `ShowFloatingDock=false`), zero modifica della taskbar di Windows; attivabile da *Impostazioni* o Command Palette.
+- **NoreaCli**:
+  - Nuovi comandi `norea files zip-ls` e `norea files duplicates`.
+- **Affidabilità & Stabilità**:
+  - **NotepadREA**: risolta la race condition in `GitGutter.UpdateGutterAsync` con guardie strict sul thread UI/STA e cancellazione prima del `Dispose` (150 cicli stress in repo Git reale senza crash nativi Scintilla).
+  - **EverythingREA**: test di digitazione rapida e reindicizzazione reso deterministico con gate di sincronizzazione `ManualResetEventSlim` e arresto esplicito del debounce contro risultati obsoleti.
+  - **CI & Test**: `194/194` test xUnit superati su `windows-latest` con serializzazione delle suite pesanti (`HeavyUiAndIo`), copertura **63.7%** linee / **42.9%** rami, `PSScriptAnalyzer` con **0 errori**, `pytest` e benchmark verdi.
+- Nota firma: il pacchetto MSIX resta esplicitamente non firmato (`NOREA_Suite_unsigned.msix`) in assenza di certificato Authenticode.
+
 ## v3.0.0
 
 - Suite unificata alla versione stabile **3.0.0** (C# 14 / .NET 10 LTS) con adozione definitiva di **WinForms modernizzato (`NoreaDesign 3.0`)** su tutte e 7 le applicazioni (`NoreaLauncher`, `FilesREA`, `TriliumREA`, `EverythingREA`, `SettleREA`, `WinSCPREA`, `NotepadREA`) più `NoreaCli` / server MCP.

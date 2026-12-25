@@ -41,7 +41,7 @@ public sealed class AppEntry
     public string Prefix { get; set; } = "";
     public string Suffix { get; set; } = "REA";
     public string AuthorBadge { get; set; } = "BY NOREA";
-    public string Version { get; set; } = "v3.0.0";
+    public string Version { get; set; } = "v3.1.0";
     public string Runtime { get; set; } = "Scintilla/Lexilla · .NET 10";
     public string Tagline { get; set; } = "";
     public string Description { get; set; } = "";
@@ -134,6 +134,9 @@ public sealed class LauncherSettings
     public string InstallFormat { get; set; } = "Portable (.exe) + Associazioni";
     public bool KeepInTray { get; set; } = true;
     public bool StartOnLogin { get; set; }
+    public bool ShowFloatingDock { get; set; } = false;
+    public bool DockAutoHide { get; set; } = false;
+    public string DockPosition { get; set; } = "Bottom";
     public string? WorkspaceDir { get; set; }
     public string SortMode { get; set; } = "Name (A-Z)";
     public bool MasterDetailView { get; set; } = true;

@@ -8,6 +8,7 @@ using Xunit;
 
 namespace NOREA.Tests;
 
+[Collection("HeavyUiAndIo")]
 public sealed class NotepadReaUiTests
 {
     [ThreadStatic]
@@ -336,18 +337,6 @@ public sealed class NotepadReaUiTests
             Directory.CreateDirectory(repoDir);
 
             // Initialize a real git repository so GitGutter.UpdateGutterAsync spawns `git diff`
-            static void RunGit(string wd, string args)
-            {
-                using var p = Process.Start(new ProcessStartInfo("git", args)
-                {
-                    WorkingDirectory = wd,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                });
-                p?.WaitForExit(10_000);
-            }
             RunGit(repoDir, "init -q");
             RunGit(repoDir, "config user.email norea@test.local");
             RunGit(repoDir, "config user.name NoreaTest");
@@ -423,5 +412,80 @@ public sealed class NotepadReaUiTests
             Environment.SetEnvironmentVariable("NOTEPADREA_SETTINGS_DIR", prevDir);
             try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void NotepadRea31_GitGutter_StressOpenSaveCloseInRealGitRepo_ZeroNativeCrashes()
+    {
+        string tempRoot = Directory.CreateTempSubdirectory("norea31-gitgutter-stress-").FullName;
+        try
+        {
+            RunGit(tempRoot, "init -q");
+            RunGit(tempRoot, "config user.email norea-test@example.com");
+            RunGit(tempRoot, "config user.name NoreaTest");
+
+            var files = new List<string>();
+            for (int i = 0; i < 6; i++)
+            {
+                string f = Path.Combine(tempRoot, $"doc_{i}.cs");
+                File.WriteAllText(f, $"public class Doc{i} {{ public int X = {i}; }}\r\n");
+                files.Add(f);
+            }
+            RunGit(tempRoot, "add .");
+            RunGit(tempRoot, "commit -q -m init");
+            foreach (var f in files)
+                File.AppendAllText(f, $"// changed line for git gutter\r\n");
+
+            RunSta(() =>
+            {
+                var pending = new List<Task>();
+                for (int cycle = 0; cycle < 30; cycle++)
+                {
+                    using var doc = new NotepadREA.Document();
+                    var dummyHost = new Form { Opacity = 0, ShowInTaskbar = false };
+                    dummyHost.Controls.Add(doc);
+                    dummyHost.Show();
+                    Application.DoEvents();
+
+                    string path = files[cycle % files.Count];
+                    using var cts = new CancellationTokenSource();
+                    pending.Add(doc.LoadAsync(path, Theme.Dark, "Consolas", 10));
+                    pending.Add(GitGutter.UpdateGutterAsync(doc.Editor, path, cts.Token));
+                    if (cycle % 2 == 0)
+                        GitGutter.ClearGutter(doc.Editor);
+
+                    // Intentionally tear down immediately while git diff & LoadAsync are in flight
+                    if (cycle % 3 == 0)
+                        cts.Cancel();
+                    dummyHost.Close();
+                    dummyHost.Dispose();
+                }
+
+                // Wait for any trailing background work to settle safely
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (pending.Any(t => !t.IsCompleted) && DateTime.UtcNow < deadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(10);
+                }
+            });
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    static void RunGit(string wd, string args)
+    {
+        using var p = Process.Start(new ProcessStartInfo("git", args)
+        {
+            WorkingDirectory = wd,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        });
+        p?.WaitForExit(10_000);
     }
 }
