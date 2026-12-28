@@ -29,6 +29,8 @@
     <ProjectReference Include="..\FilesREA\FilesREA.csproj" />
     <ProjectReference Include="..\SettleREA.Core\SettleREA.Core.csproj" />
     <ProjectReference Include="..\SettleREA\SettleREA.csproj" />
+    <ProjectReference Include="..\SlackREA.Core\SlackREA.Core.csproj" />
+    <ProjectReference Include="..\SlackREA\SlackREA.csproj" />
   </ItemGroup>
 
   <ItemGroup>

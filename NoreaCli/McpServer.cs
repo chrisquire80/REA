@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using SettleREA;
+using SlackREA;
 
 namespace NoreaCli;
 
@@ -257,6 +258,68 @@ public static class McpServer
                         ["workspaceDir"] = new JsonObject { ["type"] = "string", ["description"] = "Cartella workspace personalizzata (opzionale)." }
                     }
                 }
+            },
+            new JsonObject
+            {
+                ["name"] = "norea_slack_list_channels",
+                ["description"] = "Elenca canali e messaggi diretti del workspace locale SlackREA (read-only).",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["workspacePath"] = new JsonObject { ["type"] = "string", ["description"] = "Percorso workspace.json personalizzato (opzionale)." }
+                    }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "norea_slack_read_messages",
+                ["description"] = "Legge i messaggi recenti di un canale SlackREA (senza mai esporre token DPAPI).",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["channel"] = new JsonObject { ["type"] = "string", ["description"] = "ID o nome canale (es. generale)." },
+                        ["limit"] = new JsonObject { ["type"] = "integer", ["description"] = "Numero massimo di messaggi (default: 50)." },
+                        ["workspacePath"] = new JsonObject { ["type"] = "string", ["description"] = "Percorso workspace.json personalizzato (opzionale)." }
+                    },
+                    ["required"] = new JsonArray { "channel" }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "norea_slack_post_message",
+                ["description"] = "Pubblica un messaggio locale o una risposta in thread in SlackREA. Non elimina mai messaggi.",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["channel"] = new JsonObject { ["type"] = "string", ["description"] = "ID o nome canale." },
+                        ["text"] = new JsonObject { ["type"] = "string", ["description"] = "Testo del messaggio." },
+                        ["author"] = new JsonObject { ["type"] = "string", ["description"] = "Autore opzionale." },
+                        ["parentMessageId"] = new JsonObject { ["type"] = "string", ["description"] = "ID messaggio padre per rispondere in thread (opzionale)." },
+                        ["workspacePath"] = new JsonObject { ["type"] = "string", ["description"] = "Percorso workspace.json personalizzato (opzionale)." }
+                    },
+                    ["required"] = new JsonArray { "channel", "text" }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "norea_slack_search",
+                ["description"] = "Cerca messaggi nel workspace locale SlackREA (supporta in:#canale, from:@autore, has:pin, has:thread, !esclusione).",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["query"] = new JsonObject { ["type"] = "string", ["description"] = "Query di ricerca." },
+                        ["workspacePath"] = new JsonObject { ["type"] = "string", ["description"] = "Percorso workspace.json personalizzato (opzionale)." }
+                    },
+                    ["required"] = new JsonArray { "query" }
+                }
             }
         };
 
@@ -286,6 +349,10 @@ public static class McpServer
                 "norea_settle_read" => ExecuteSettleRead(args),
                 "norea_settle_upsert" => ExecuteSettleUpsert(args),
                 "norea_settle_board" => ExecuteSettleBoard(args),
+                "norea_slack_list_channels" => ExecuteSlackListChannels(args),
+                "norea_slack_read_messages" => ExecuteSlackReadMessages(args),
+                "norea_slack_post_message" => ExecuteSlackPostMessage(args),
+                "norea_slack_search" => ExecuteSlackSearch(args),
                 _ => throw new InvalidOperationException($"Strumento sconosciuto: {name}")
             };
 
@@ -423,6 +490,49 @@ public static class McpServer
         var board = ws.BuildKanbanBoard(groupBy);
         var payload = board.ToDictionary(kv => kv.Key, kv => kv.Value.Select(n => new { n.FileName, n.Title, n.Properties }).ToArray());
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string ExecuteSlackListChannels(JsonObject args)
+    {
+        var store = new SlackWorkspaceStore(args["workspacePath"]?.GetValue<string>());
+        var channels = store.GetChannels().Select(c => new { c.Id, c.Name, Kind = c.Kind.ToString(), c.DisplayName, c.Topic });
+        return JsonSerializer.Serialize(channels, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string ExecuteSlackReadMessages(JsonObject args)
+    {
+        var store = new SlackWorkspaceStore(args["workspacePath"]?.GetValue<string>());
+        string chRef = args["channel"]?.GetValue<string>() ?? throw new ArgumentException("channel mancante");
+        int limit = Math.Clamp(args["limit"]?.GetValue<int>() ?? 50, 1, 200);
+        var ch = store.FindChannel(chRef) ?? throw new FileNotFoundException($"Canale non trovato: {chRef}");
+        var msgs = store.GetChannelMessages(ch.Id).TakeLast(limit).Select(m => new
+        {
+            m.Id, m.Author, m.Text, m.CreatedUtc, m.IsPinned, Replies = store.GetReplyCount(m.Id), m.Reactions
+        });
+        return JsonSerializer.Serialize(msgs, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string ExecuteSlackPostMessage(JsonObject args)
+    {
+        var store = new SlackWorkspaceStore(args["workspacePath"]?.GetValue<string>());
+        string chRef = args["channel"]?.GetValue<string>() ?? throw new ArgumentException("channel mancante");
+        string text = args["text"]?.GetValue<string>() ?? throw new ArgumentException("text mancante");
+        string? author = args["author"]?.GetValue<string>();
+        string? parentId = args["parentMessageId"]?.GetValue<string>();
+        var ch = store.FindChannel(chRef) ?? throw new FileNotFoundException($"Canale non trovato: {chRef}");
+        var saved = store.PostMessage(ch.Id, author, text, parentMessageId: parentId);
+        return JsonSerializer.Serialize(new { saved.Id, saved.ChannelId, saved.ParentMessageId, saved.Author, saved.Text, saved.CreatedUtc }, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string ExecuteSlackSearch(JsonObject args)
+    {
+        var store = new SlackWorkspaceStore(args["workspacePath"]?.GetValue<string>());
+        string query = args["query"]?.GetValue<string>() ?? "";
+        var hits = store.Search(query).Select(h => new
+        {
+            Channel = h.Channel.DisplayName, h.Message.Id, h.Message.Author, h.Message.Text, h.Message.IsPinned, h.ReplyCount
+        });
+        return JsonSerializer.Serialize(hits, new JsonSerializerOptions { WriteIndented = true });
     }
 
     private static JsonObject MakeSuccessResponse(JsonNode? id, JsonObject result)

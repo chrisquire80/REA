@@ -236,6 +236,7 @@ public static partial class CatalogService
         !string.IsNullOrWhiteSpace(value) && !value.Contains("$(");
 
     static string GuessIconType(string id) =>
+        id.Contains("slack", StringComparison.OrdinalIgnoreCase) || id.Contains("chat", StringComparison.OrdinalIgnoreCase) ? "chat" :
         id.Contains("settle", StringComparison.OrdinalIgnoreCase) || id.Contains("board", StringComparison.OrdinalIgnoreCase) ? "board" :
         id.Contains("files", StringComparison.OrdinalIgnoreCase) || id.Contains("explorer", StringComparison.OrdinalIgnoreCase) ? "files" :
         id.Contains("trilium", StringComparison.OrdinalIgnoreCase) || id.Contains("knowledge", StringComparison.OrdinalIgnoreCase) ? "knowledge" :
@@ -373,6 +374,24 @@ public static partial class CatalogService
                 [
                     new AnalysisRow { Label = "Riferimento:", Value = "Settle (Nolen Jonker, XDA) — alternativa local-first a Notion su file .md" },
                     new AnalysisRow { Label = "Ricostruzione NOREA:", Value = "C# .NET 10 WinForms nativo senza Electron con motore SettleREA.Core e MCP sicuro" }
+                ]
+            }
+        },
+        new()
+        {
+            Id = "SlackREA", Prefix = "Slack", Suffix = "REA", AuthorBadge = "BY NOREA", Version = "v3.1.0",
+            Runtime = "Local-First + DPAPI Bridge · .NET 10",
+            Tagline = "Messaggistica workspace con canali, thread, reazioni e bridge Slack opzionale",
+            Description = "Ricostruzione nativa clean-room con NoreaDesign 3.0 senza Electron e connettore Slack cifrato DPAPI.",
+            IconType = "chat", AccentHex = "#435BD2", ProjectPath = "SlackREA", BinaryPath = @"dist\SlackREA.exe",
+            AnalysisPath = "ANALISI_SLACK_REA.md", EstimatedSizeMb = 0.4, LastUpdatedText = "28 dic 2026", IsPlanned = false,
+            Analysis = new AnalysisSection
+            {
+                Title = "Esito analisi statica (Slack_Installer.exe · Store Installer)",
+                Rows =
+                [
+                    new AnalysisRow { Label = "Target analizzato:", Value = "Slack_Installer.exe (PE32, x86, 0,78 MB, stub Microsoft Store)" },
+                    new AnalysisRow { Label = "Ricostruzione NOREA:", Value = "C# 14 / .NET 10 WinForms nativo con SlackREA.Core e cifratura DPAPI" }
                 ]
             }
         }

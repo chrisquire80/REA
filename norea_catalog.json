@@ -293,5 +293,52 @@
         "Puoi aprire qualsiasi nota direttamente in NotepadREA o nella cartella locale dei file .md."
       ]
     }
+  },
+  {
+    "Id": "SlackREA",
+    "Prefix": "Slack",
+    "Suffix": "REA",
+    "AuthorBadge": "BY NOREA",
+    "Version": "v3.1.0",
+    "Runtime": "Local-First + DPAPI Bridge · NoreaDesign 3.0 · .NET 10",
+    "Tagline": "Messaggistica workspace con canali, thread, reazioni e bridge Slack opzionale",
+    "Description": "Ricostruzione nativa clean-room basata sull'analisi statica PE di Slack_Installer.exe (stub Microsoft Store) con interfaccia NoreaDesign 3.0 senza Electron. Funziona subito offline con archivio JSON atomico (canali, DM, thread, reazioni, pin, allegati, ricerca in:#/from:@/has:pin) e integra opzionalmente Incoming Webhooks e Slack Web API con token cifrati tramite Windows DPAPI.",
+    "IconType": "chat",
+    "AccentHex": "#435BD2",
+    "ProjectPath": "SlackREA",
+    "BinaryPath": "dist\\SlackREA.exe",
+    "AnalysisPath": "ANALISI_SLACK_REA.md",
+    "EstimatedSizeMb": 0.4,
+    "LastUpdatedText": "28 dic 2026",
+    "IsPlanned": false,
+    "Analysis": {
+      "Title": "Esito analisi statica (Slack_Installer.exe · Store Installer)",
+      "Rows": [
+        { "Label": "Target analizzato:", "Value": "Slack_Installer.exe (PE32, x86, 0,78 MB, stub Microsoft Store v22609.1501.4.0)" },
+        { "Label": "Firma Authenticode:", "Value": "Valida (CN=Microsoft Corporation, marcatori MSStoreTag001 / MSStoreDynTag001)" },
+        { "Label": "Ricostruzione NOREA:", "Value": "C# 14 / .NET 10 WinForms nativo senza Electron con motore SlackREA.Core" },
+        { "Label": "Sicurezza credenziali:", "Value": "Token Bot e Webhook cifrati localmente con Windows DPAPI (crypt32.dll)" }
+      ]
+    },
+    "UsageGuide": {
+      "Title": "Guida rapida · Messaggistica workspace & CLI",
+      "Introduction": "SlackREA salva il workspace locale in %LocalAppData%\\NOREA\\SlackREA\\workspace.json. Puoi interagire anche da CLI (norea slack) o via MCP (norea_slack_*).",
+      "Examples": [
+        {
+          "Title": "Elenca canali, invia messaggi e cerca",
+          "Command": "norea slack channels --json\nnorea slack post generale \"Build completata!\"\nnorea slack search \"in:#generale has:pin\"",
+          "Description": "Supporta i filtri in:#canale, from:@autore, has:pin, has:attachment, has:thread e !esclusione."
+        },
+        {
+          "Title": "Esporta un canale in Markdown",
+          "Command": "norea slack export generale --out .\\generale.md",
+          "Description": "Include messaggi, allegati, reazioni e risposte nei thread."
+        }
+      ],
+      "Notes": [
+        "Sicurezza AI: né la CLI né il server MCP espongono comandi di eliminazione messaggi.",
+        "I token Slack Bot (xoxb-...) e gli Incoming Webhook sono opzionali e cifrati tramite Windows DPAPI."
+      ]
+    }
   }
 ]
