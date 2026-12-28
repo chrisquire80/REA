@@ -58,7 +58,7 @@ Copy-Item "$root\docs\TELEMETRIA.md" -Destination "$outDir\" -Force -ErrorAction
 
 $readmeContent = @"
 ==================================================
-           NOREA Suite v3.1.0 — Versione Portatile
+           NOREA Suite v3.2.0 — Versione Portatile
 ==================================================
 
 COME USARE LA SUITE SU QUESTO PC:

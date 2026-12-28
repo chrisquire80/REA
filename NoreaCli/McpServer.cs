@@ -100,7 +100,7 @@ public static class McpServer
                 ["version"] = typeof(McpServer).Assembly
                     .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
                     .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
-                    .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.1.0"
+                    .FirstOrDefault()?.InformationalVersion?.Split('+')[0] ?? "3.2.0"
             }
         };
         return MakeSuccessResponse(id, result);
