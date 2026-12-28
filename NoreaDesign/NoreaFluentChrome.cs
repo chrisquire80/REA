@@ -277,6 +277,15 @@ public static class NoreaFluentChrome
                 g.DrawLine(pen, ix + iw * 0.68f, iy + ih * 0.22f, ix + iw * 0.82f, iy + ih * 0.80f);
                 break;
 
+            case "chat":
+                using (var bubble = GraphicsHelper.RoundRect(new RectangleF(ix + iw * 0.08f, iy + ih * 0.16f, iw * 0.84f, ih * 0.56f), s * 0.12f))
+                    g.DrawPath(pen, bubble);
+                g.DrawLine(pen, ix + iw * 0.26f, iy + ih * 0.72f, ix + iw * 0.18f, iy + ih * 0.88f);
+                g.DrawLine(pen, ix + iw * 0.18f, iy + ih * 0.88f, ix + iw * 0.44f, iy + ih * 0.72f);
+                g.DrawLine(pen, ix + iw * 0.26f, iy + ih * 0.36f, ix + iw * 0.74f, iy + ih * 0.36f);
+                g.DrawLine(pen, ix + iw * 0.26f, iy + ih * 0.52f, ix + iw * 0.58f, iy + ih * 0.52f);
+                break;
+
             default:
                 float box = iw * 0.34f;
                 using (var p1 = GraphicsHelper.RoundRect(new RectangleF(ix + iw * 0.08f, iy + ih * 0.08f, box, box), s * 0.05f))

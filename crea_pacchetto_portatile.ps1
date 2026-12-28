@@ -21,7 +21,8 @@ $projects = @(
     "EverythingREA\EverythingREA.csproj",
     "TriliumREA\TriliumREA.csproj",
     "FilesREA\FilesREA.csproj",
-    "SettleREA\SettleREA.csproj"
+    "SettleREA\SettleREA.csproj",
+    "SlackREA\SlackREA.csproj"
 )
 if ($SelfContained) {
     Write-Host "[1/3] Compilazione Self-Contained (Zero Dipendenze)..." -ForegroundColor Yellow
@@ -50,13 +51,14 @@ Copy-Item "$root\ANALISI_EVERYTHING_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_TRILIUM_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_FILES_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\ANALISI_SETTLE_REA.md" -Destination "$outDir\" -Force
+Copy-Item "$root\ANALISI_SLACK_REA.md" -Destination "$outDir\" -Force
 Copy-Item "$root\norea_catalog.json" -Destination "$outDir\" -Force
 Copy-Item "$root\CHANGELOG.md" -Destination "$outDir\" -Force -ErrorAction SilentlyContinue
 Copy-Item "$root\docs\TELEMETRIA.md" -Destination "$outDir\" -Force -ErrorAction SilentlyContinue
 
 $readmeContent = @"
 ==================================================
-           NOREA Suite v3.1.0 — Versione Portatile
+           NOREA Suite v3.2.0 — Versione Portatile
 ==================================================
 
 COME USARE LA SUITE SU QUESTO PC:
@@ -72,8 +74,9 @@ COME USARE LA SUITE SU QUESTO PC:
      navigazione ZIP virtuale sicura, rinomina massiva (Ctrl+Shift+R), duplicati (Ctrl+Shift+D)
      e Undo (Ctrl+Z) con verifica SHA-256.
    - Apri "SettleREA.exe" per le note .md locali con Tabelle/Kanban auto-generate e Git checkpoints.
-   - Dal terminale, "norea search", "norea notes", "norea files" (inclusi "zip-ls" e "duplicates")
-     e "norea settle" usano i motori nativi.
+   - Apri "SlackREA.exe" per la messaggistica workspace local-first (con bridge Slack opzionale DPAPI).
+   - Dal terminale, "norea search", "norea notes", "norea files" (inclusi "zip-ls" e "duplicates"),
+     "norea settle" e "norea slack" usano i motori nativi.
 
 2. Requisiti:
    - Windows 10 o Windows 11 (x64).

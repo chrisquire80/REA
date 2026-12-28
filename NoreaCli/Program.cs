@@ -64,6 +64,9 @@ static class Program
                 case "settle":
                     return SettleCli.Run(args[1..]);
 
+                case "slack":
+                    return SlackCli.Run(args[1..]);
+
                 default:
                     // Se l'argomento è un file esistente, aprilo direttamente in NotepadREA
                     if (File.Exists(args[0]))
@@ -285,6 +288,8 @@ Comandi Suite & Notifiche:
                                            Gestisce file, tag colorati e archivi ZIP di FilesREA
   settle <list|read|upsert|set-prop|board|checkpoint|history>
                                            Note .md locali con Auto-Kanban, Git e blocco cancellazione AI
+  slack <channels|create-channel|read|post|search|export>
+                                           Messaggistica workspace local-first (SlackREA) e blocco cancellazione AI
 
 Gestione SFTP agent-native:
   winscp <comando> [--json]               Siti, elenco remoto e trasferimenti SFTP
