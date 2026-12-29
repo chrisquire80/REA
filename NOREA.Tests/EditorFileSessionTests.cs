@@ -71,4 +71,43 @@ public class EditorFileSessionTests
     {
         Assert.Equal(reject, EditorFileSession.ShouldRejectSave(sameTrackedFile, overwrite, exists, hasSnapshot, changed));
     }
+
+    [Theory]
+    [InlineData("note.txt", true)]
+    [InlineData("my file (1).md", true)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData(".", false)]
+    [InlineData("..", false)]
+    [InlineData("sub/file.txt", false)]
+    [InlineData(@"sub\file.txt", false)]
+    [InlineData("bad:name.txt", false)]
+    [InlineData("bad*name.txt", false)]
+    public void IsValidFileName_ValidatesStrictly(string name, bool expected)
+    {
+        Assert.Equal(expected, EditorFileSession.IsValidFileName(name));
+    }
+
+    [Theory]
+    [InlineData(false, true, false, false, true, true, false, RenameValidationStatus.NoTrackedFile)]
+    [InlineData(true, false, false, false, true, true, false, RenameValidationStatus.InvalidTargetName)]
+    [InlineData(true, true, false, true, true, true, false, RenameValidationStatus.TargetAlreadyExists)]
+    [InlineData(true, true, true, true, true, true, false, RenameValidationStatus.Allowed)]
+    [InlineData(true, true, false, false, false, true, false, RenameValidationStatus.SourceMissing)]
+    [InlineData(true, true, false, false, true, false, false, RenameValidationStatus.MissingSnapshot)]
+    [InlineData(true, true, false, false, true, true, true, RenameValidationStatus.ExternalChangeDetected)]
+    [InlineData(true, true, false, false, true, true, false, RenameValidationStatus.Allowed)]
+    public void ValidateRename_CoversAllSafetyRules(
+        bool hasTracked,
+        bool validName,
+        bool caseOnly,
+        bool targetExists,
+        bool sourceExists,
+        bool hasSnapshot,
+        bool changed,
+        RenameValidationStatus expected)
+    {
+        Assert.Equal(expected, EditorFileSession.ValidateRename(
+            hasTracked, validName, caseOnly, targetExists, sourceExists, hasSnapshot, changed));
+    }
 }

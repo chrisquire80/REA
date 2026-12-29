@@ -113,4 +113,43 @@ public class DiskFileSnapshotTests
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void HasChanged_DetectsFileReplacementWithSameLengthTimestampAndContent()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"norea-disk-id-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        string path = Path.Combine(root, "sample.txt");
+        string replacement = Path.Combine(root, "replacement.txt");
+        try
+        {
+            File.WriteAllText(path, "same-content");
+            var snapshot = DiskFileSnapshot.Capture(path);
+            Assert.NotNull(snapshot.VolumeSerialNumber);
+            Assert.NotNull(snapshot.FileIndex);
+
+            File.WriteAllText(replacement, "same-content");
+            File.SetLastWriteTimeUtc(replacement, snapshot.LastWriteUtc);
+            File.Move(replacement, path, overwrite: true);
+
+            Assert.True(snapshot.HasChanged(path));
+            Assert.True(snapshot.MetadataChanged(path));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MatchesSnapshot_ReturnsTrueForIdenticalSnapshotAndFalseOnMismatch()
+    {
+        var baseTime = new DateTime(2026, 12, 29, 10, 0, 0, DateTimeKind.Utc);
+        var a = new DiskFileSnapshot(baseTime, 12, "abc", 100, 200);
+        Assert.True(a.MatchesSnapshot(new DiskFileSnapshot(baseTime, 12, "abc", 100, 200)));
+        Assert.False(a.MatchesSnapshot(new DiskFileSnapshot(baseTime, 12, "abc", 100, 201)));
+        Assert.False(a.MatchesSnapshot(new DiskFileSnapshot(baseTime.AddSeconds(1), 12, "abc", 100, 200)));
+        Assert.False(a.MatchesSnapshot(new DiskFileSnapshot(baseTime, 12, "def", 100, 200)));
+        Assert.False(a.MatchesSnapshot(new DiskFileSnapshot(baseTime, 12, "abc", null, null)));
+    }
 }

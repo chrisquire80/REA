@@ -530,6 +530,140 @@ public sealed class Document : UserControl
         RaiseState();
     }
 
+    internal static Action<string, string>? BeforeRenameMoveForTest { get; set; }
+    internal static Action<string, string>? AfterRenameMoveBeforeCommitForTest { get; set; }
+
+    /// <summary>
+    /// Rinomina il file su disco SENZA scriverne o sovrascriverne il contenuto.
+    /// Verifica identità fisica, timestamp, dimensione e SHA-256 prima e dopo lo spostamento.
+    /// Mantiene intatte eventuali modifiche non salvate in memoria e aggiorna lo stato solo a rinomina confermata.
+    /// </summary>
+    public string RenameTo(string newFileName, Theme theme, string font, int size)
+    {
+        if (FilePath is null)
+            throw new InvalidOperationException("Il documento non è ancora associato a un file su disco.");
+        if (!EditorFileSession.IsValidFileName(newFileName))
+            throw new ArgumentException("Nome file non valido.", nameof(newFileName));
+
+        string cleanName = newFileName.Trim();
+        string fullSource = Path.GetFullPath(FilePath);
+        string parentDir = Path.GetDirectoryName(fullSource)
+            ?? throw new InvalidOperationException("Impossibile determinare la cartella del file.");
+        string fullTarget = Path.GetFullPath(Path.Combine(parentDir, cleanName));
+
+        if (string.Equals(fullSource, fullTarget, StringComparison.Ordinal))
+            return fullSource;
+
+        bool isCaseOnly = string.Equals(fullSource, fullTarget, StringComparison.OrdinalIgnoreCase);
+
+        void ValidateBeforeMove()
+        {
+            bool targetExists = File.Exists(fullTarget) || Directory.Exists(fullTarget);
+            bool sourceExists = File.Exists(fullSource);
+            bool hasSnapshot = _diskSnapshot is not null;
+            bool snapshotChanged = sourceExists && _diskSnapshot is { } snap && snap.HasChanged(fullSource);
+
+            var status = EditorFileSession.ValidateRename(
+                hasTrackedFile: true,
+                isValidTargetName: true,
+                isCaseOnlySameFile: isCaseOnly,
+                targetExists: targetExists,
+                sourceExists: sourceExists,
+                hasSnapshot: hasSnapshot,
+                snapshotChanged: snapshotChanged);
+
+            switch (status)
+            {
+                case RenameValidationStatus.TargetAlreadyExists:
+                    throw new RenameTargetExistsException(fullTarget);
+                case RenameValidationStatus.SourceMissing:
+                    throw new FileNotFoundException("File sorgente non trovato.", fullSource);
+                case RenameValidationStatus.MissingSnapshot:
+                case RenameValidationStatus.ExternalChangeDetected:
+                    throw new ExternalFileChangedException(fullSource);
+            }
+        }
+
+        // Pre-validation
+        ValidateBeforeMove();
+        var expectedSnapshot = _diskSnapshot!.Value;
+
+        // Deterministic concurrency hook for testing races between check and move
+        BeforeRenameMoveForTest?.Invoke(fullSource, fullTarget);
+
+        // Re-verify immediately before moving
+        ValidateBeforeMove();
+
+        bool moved = false;
+        try
+        {
+            if (isCaseOnly)
+            {
+                // Two-phase rename for case-only changes on case-insensitive NTFS
+                string tempPath = Path.Combine(parentDir, $".{Guid.NewGuid():N}.norea_ren_tmp");
+                File.Move(fullSource, tempPath, overwrite: false);
+                try
+                {
+                    File.Move(tempPath, fullTarget, overwrite: false);
+                }
+                catch
+                {
+                    if (File.Exists(tempPath) && !File.Exists(fullSource))
+                    {
+                        try { File.Move(tempPath, fullSource, overwrite: false); } catch { }
+                    }
+                    throw;
+                }
+            }
+            else
+            {
+                File.Move(fullSource, fullTarget, overwrite: false);
+            }
+            moved = true;
+        }
+        catch (IOException) when (!isCaseOnly && (File.Exists(fullTarget) || Directory.Exists(fullTarget)))
+        {
+            throw new RenameTargetExistsException(fullTarget);
+        }
+
+        // Deterministic concurrency hook for testing races between move and state commit
+        AfterRenameMoveBeforeCommitForTest?.Invoke(fullSource, fullTarget);
+
+        DiskFileSnapshot postMoveSnapshot;
+        try
+        {
+            postMoveSnapshot = DiskFileSnapshot.Capture(fullTarget);
+            if (!expectedSnapshot.MatchesSnapshot(postMoveSnapshot))
+                throw new ExternalFileChangedException(fullSource);
+        }
+        catch
+        {
+            // Roll back filesystem rename only if the original path is still free
+            if (moved && File.Exists(fullTarget) && !File.Exists(fullSource))
+            {
+                try { File.Move(fullTarget, fullSource, overwrite: false); } catch { }
+            }
+            throw;
+        }
+
+        // Commit document metadata ONLY after the rename is fully verified.
+        // Do NOT call SaveTo and do NOT alter Editor.Text, Encoding, EolMode, HasMixedEol or SavePoint!
+        bool langChange = !string.Equals(Path.GetExtension(fullSource), Path.GetExtension(fullTarget), StringComparison.OrdinalIgnoreCase);
+        FilePath = fullTarget;
+        DisplayName = Path.GetFileName(fullTarget);
+        _diskSnapshot = postMoveSnapshot;
+        LastWriteUtc = postMoveSnapshot.LastWriteUtc;
+        MissingAcknowledged = false;
+        if (IsModified)
+            DirtySinceBackup = true;
+        if (langChange)
+            SetLanguage(Languages.FromPath(fullTarget), theme, font, size);
+        if (Volatile.Read(ref _disposedFlag) == 0 && !Editor.IsDisposed && !Editor.Disposing)
+            _ = GitGutter.UpdateGutterAsync(Editor, FilePath, _disposeCts.Token);
+        RaiseState();
+        return fullTarget;
+    }
+
     public bool ChangedOnDisk => FilePath is not null && File.Exists(FilePath) &&
         (_diskSnapshot is not { } snapshot || snapshot.MetadataChanged(FilePath));
     public bool MissingOnDisk => FilePath is not null && !File.Exists(FilePath);

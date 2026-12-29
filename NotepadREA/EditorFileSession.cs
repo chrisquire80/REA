@@ -15,6 +15,17 @@ public readonly record struct DecodedFile(
     bool MixedEol,
     Eol Eol);
 
+public enum RenameValidationStatus
+{
+    Allowed,
+    NoTrackedFile,
+    InvalidTargetName,
+    TargetAlreadyExists,
+    SourceMissing,
+    MissingSnapshot,
+    ExternalChangeDetected
+}
+
 public static class EditorFileSession
 {
     public static DecodedFile Decode(byte[] bytes)
@@ -54,5 +65,33 @@ public static class EditorFileSession
     {
         if (!sameTrackedFile || overwriteExternalChanges) return false;
         return !fileExists || !hasSnapshot || snapshotChanged;
+    }
+
+    public static bool IsValidFileName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        string trimmed = name.Trim();
+        if (trimmed is "." or "..") return false;
+        if (trimmed.Contains('/') || trimmed.Contains('\\')) return false;
+        if (trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+        return true;
+    }
+
+    public static RenameValidationStatus ValidateRename(
+        bool hasTrackedFile,
+        bool isValidTargetName,
+        bool isCaseOnlySameFile,
+        bool targetExists,
+        bool sourceExists,
+        bool hasSnapshot,
+        bool snapshotChanged)
+    {
+        if (!hasTrackedFile) return RenameValidationStatus.NoTrackedFile;
+        if (!isValidTargetName) return RenameValidationStatus.InvalidTargetName;
+        if (!isCaseOnlySameFile && targetExists) return RenameValidationStatus.TargetAlreadyExists;
+        if (!sourceExists) return RenameValidationStatus.SourceMissing;
+        if (!hasSnapshot) return RenameValidationStatus.MissingSnapshot;
+        if (snapshotChanged) return RenameValidationStatus.ExternalChangeDetected;
+        return RenameValidationStatus.Allowed;
     }
 }
