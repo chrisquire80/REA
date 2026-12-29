@@ -201,26 +201,41 @@ public sealed class SlackReaIntegrityTests : IDisposable
         string fakeToken = MakeFakeToken("timeout-TESTTOKEN");
         int postCount = 0;
         bool historyContainsMessage = false;
+        string? capturedClientMsgId = null;
         string nowTs = $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}.000100";
 
-        var handler = new StubHttpHandler(req =>
+        var handler = new StubHttpHandler(async req =>
         {
             string uri = req.RequestUri!.ToString();
             if (uri.Contains("conversations.info"))
-                return Task.FromResult(JsonResponse(HttpStatusCode.OK, new { ok = true, channel = new { id = "C_OPS", name = "ops", context_team_id = "T_OPS" } }));
+                return JsonResponse(HttpStatusCode.OK, new { ok = true, channel = new { id = "C_OPS", name = "ops", context_team_id = "T_OPS" } });
             if (uri.Contains("chat.postMessage"))
             {
                 postCount++;
+                string body = await req.Content!.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("metadata", out var md) &&
+                    md.TryGetProperty("event_payload", out var ep) &&
+                    ep.TryGetProperty("client_msg_id", out var cm))
+                {
+                    capturedClientMsgId = cm.GetString();
+                }
                 throw new TaskCanceledException("Simulated HTTP timeout after POST");
             }
             if (uri.Contains("conversations.history"))
             {
-                object[] msgs = historyContainsMessage
-                    ? [new { ts = nowTs, user = "bot", text = "Messaggio timeout reconciliato" }]
+                object[] msgs = historyContainsMessage && !string.IsNullOrWhiteSpace(capturedClientMsgId)
+                    ? [new
+                    {
+                        ts = nowTs,
+                        user = "bot",
+                        text = "Messaggio timeout reconciliato",
+                        metadata = new { event_type = "norea_slack_msg", event_payload = new { client_msg_id = capturedClientMsgId } }
+                    }]
                     : [];
-                return Task.FromResult(JsonResponse(HttpStatusCode.OK, new { ok = true, messages = msgs, has_more = false }));
+                return JsonResponse(HttpStatusCode.OK, new { ok = true, messages = msgs, has_more = false });
             }
-            return Task.FromResult(JsonResponse(HttpStatusCode.OK, new { ok = true }));
+            return JsonResponse(HttpStatusCode.OK, new { ok = true });
         });
 
         string wsPath = Path.Combine(_tempDir, "ws_timeout.json");
@@ -471,5 +486,59 @@ public sealed class SlackReaIntegrityTests : IDisposable
         t.Start();
         t.Join();
         if (captured != null) throw new AggregateException(captured);
+    }
+
+    [Fact]
+    public async Task RemotePost_Timeout_IdenticalTextWithoutMatchingClientId_RemainsUncertain()
+    {
+        string fakeToken = MakeFakeToken("ambiguous-TESTTOKEN");
+        string existingTs = $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}.000100";
+        const string identicalText = "OK confermato";
+
+        var handler = new StubHttpHandler(req =>
+        {
+            string uri = req.RequestUri!.ToString();
+            if (uri.Contains("conversations.info"))
+                return Task.FromResult(JsonResponse(HttpStatusCode.OK, new { ok = true, channel = new { id = "C_AMB", name = "amb", context_team_id = "T_AMB" } }));
+            if (uri.Contains("chat.postMessage"))
+                throw new TaskCanceledException("Simulated HTTP timeout");
+            if (uri.Contains("conversations.history"))
+            {
+                // Contains a message with IDENTICAL text within 10 minutes, but NO matching client_msg_id!
+                return Task.FromResult(JsonResponse(HttpStatusCode.OK, new
+                {
+                    ok = true,
+                    messages = new[]
+                    {
+                        new { ts = existingTs, user = "other_user", text = identicalText }
+                    },
+                    has_more = false
+                }));
+            }
+            return Task.FromResult(JsonResponse(HttpStatusCode.OK, new { ok = true }));
+        });
+
+        string wsPath = Path.Combine(_tempDir, "ws_ambiguous.json");
+        var store = new SlackWorkspaceStore(wsPath);
+        store.ConfigureBridge(botToken: fakeToken, remoteWorkspaceId: "T_AMB");
+        var ch = store.CreateChannel("amb", ChannelKind.PublicChannel);
+        store.BindChannelRemoteDestination(ch.Id, "C_AMB", "amb", "T_AMB");
+
+        using var http = new HttpClient(handler);
+        var api = new SlackApiClient(http);
+
+        var outcome = await SlackSyncCoordinator.SendRemoteAsync(store, api, ch.Id, identicalText);
+        Assert.False(outcome.Confirmed);
+        Assert.Equal(MessageDeliveryState.Uncertain, outcome.State);
+        Assert.Null(outcome.Message!.RemoteTs);
+
+        // MergeRemoteMessagesDetailed must also NOT reconcile an Uncertain message by text alone!
+        var (_, reconciled) = store.MergeRemoteMessagesDetailed(
+            ch.Id,
+            [new RemoteSlackMessage(existingTs, "other_user", identicalText, DateTime.UtcNow)],
+            "T_AMB",
+            "C_AMB");
+        Assert.Equal(0, reconciled);
+        Assert.Equal(MessageDeliveryState.Uncertain, store.GetMessage(outcome.Message.Id)!.DeliveryState);
     }
 }

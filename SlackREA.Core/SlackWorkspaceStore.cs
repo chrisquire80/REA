@@ -659,14 +659,19 @@ public sealed class SlackWorkspaceStore
             if (existingByKey.ContainsKey(key))
                 continue;
 
-            // Reconcile Pending/Uncertain app-sent messages matching same remote channel, text and close timestamp
-            var pendingMatch = _state.Messages.FirstOrDefault(m =>
-                m.ChannelId.Equals(ch.Id, StringComparison.OrdinalIgnoreCase) &&
-                m.DeliveryState is MessageDeliveryState.Pending or MessageDeliveryState.Uncertain &&
-                string.IsNullOrWhiteSpace(m.RemoteTs) &&
-                string.Equals(m.RemoteChannelId ?? effCh, effCh, StringComparison.Ordinal) &&
-                string.Equals(m.Text.Trim(), rm.Text.Trim(), StringComparison.Ordinal) &&
-                Math.Abs((m.CreatedUtc - rm.CreatedUtc).TotalMinutes) <= 10);
+            // STRICT reconciliation: match Pending/Uncertain app-sent messages EXCLUSIVELY by unique ClientMessageId.
+            SlackMessage? pendingMatch = null;
+            if (!string.IsNullOrWhiteSpace(rm.ClientMessageId))
+            {
+                string remoteClientId = rm.ClientMessageId.Trim();
+                pendingMatch = _state.Messages.FirstOrDefault(m =>
+                    m.ChannelId.Equals(ch.Id, StringComparison.OrdinalIgnoreCase) &&
+                    m.DeliveryState is MessageDeliveryState.Pending or MessageDeliveryState.Uncertain &&
+                    string.IsNullOrWhiteSpace(m.RemoteTs) &&
+                    string.Equals(m.RemoteChannelId ?? effCh, effCh, StringComparison.Ordinal) &&
+                    !string.IsNullOrWhiteSpace(m.ClientMessageId) &&
+                    string.Equals(m.ClientMessageId.Trim(), remoteClientId, StringComparison.Ordinal));
+            }
 
             if (pendingMatch != null)
             {

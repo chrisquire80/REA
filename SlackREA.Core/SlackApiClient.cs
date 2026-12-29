@@ -159,7 +159,7 @@ public sealed class SlackApiClient
             return new RemoteHistoryPageResult(false, [], null, false, "missing_channel_id");
 
         var sb = new StringBuilder();
-        sb.Append($"conversations.history?channel={Uri.EscapeDataString(remoteChannelId)}&limit={Math.Clamp(limit, 1, 200)}");
+        sb.Append($"conversations.history?channel={Uri.EscapeDataString(remoteChannelId)}&limit={Math.Clamp(limit, 1, 200)}&include_all_metadata=true");
         if (!string.IsNullOrWhiteSpace(cursor))
             sb.Append($"&cursor={Uri.EscapeDataString(cursor)}");
         if (!string.IsNullOrWhiteSpace(oldestTs))
@@ -181,8 +181,19 @@ public sealed class SlackApiClient
                 string user = item.TryGetProperty("user", out var uP) ? (uP.GetString() ?? "slack") : "slack";
                 string text = item.TryGetProperty("text", out var tP) ? (tP.GetString() ?? "") : "";
                 string? threadTs = item.TryGetProperty("thread_ts", out var ttP) ? ttP.GetString() : null;
+                string? clientMsgId = null;
+                if (item.TryGetProperty("metadata", out var mdP) && mdP.ValueKind == JsonValueKind.Object &&
+                    mdP.TryGetProperty("event_payload", out var epP) && epP.ValueKind == JsonValueKind.Object &&
+                    epP.TryGetProperty("client_msg_id", out var cmP))
+                {
+                    clientMsgId = cmP.GetString();
+                }
+                else if (item.TryGetProperty("client_msg_id", out var rootCmP))
+                {
+                    clientMsgId = rootCmP.GetString();
+                }
                 DateTime createdUtc = ParseSlackTs(ts);
-                list.Add(new RemoteSlackMessage(ts, user, text, createdUtc, threadTs));
+                list.Add(new RemoteSlackMessage(ts, user, text, createdUtc, threadTs, string.IsNullOrWhiteSpace(clientMsgId) ? null : clientMsgId.Trim()));
             }
         }
 
@@ -210,11 +221,20 @@ public sealed class SlackApiClient
         return (page.Ok, page.Messages, page.Error);
     }
 
-    public async Task<SlackApiPostResult> PostRemoteMessageAsync(
+    public Task<SlackApiPostResult> PostRemoteMessageAsync(
         string botToken,
         string remoteChannelId,
         string text,
         string? threadTs = null,
+        CancellationToken ct = default) =>
+        PostRemoteMessageAsync(botToken, remoteChannelId, text, threadTs, clientMessageId: null, ct);
+
+    public async Task<SlackApiPostResult> PostRemoteMessageAsync(
+        string botToken,
+        string remoteChannelId,
+        string text,
+        string? threadTs,
+        string? clientMessageId,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(remoteChannelId))
@@ -227,6 +247,17 @@ public sealed class SlackApiClient
         };
         if (!string.IsNullOrWhiteSpace(threadTs))
             payload["thread_ts"] = threadTs;
+        if (!string.IsNullOrWhiteSpace(clientMessageId))
+        {
+            payload["metadata"] = new Dictionary<string, object?>
+            {
+                ["event_type"] = "norea_slack_msg",
+                ["event_payload"] = new Dictionary<string, object?>
+                {
+                    ["client_msg_id"] = clientMessageId.Trim()
+                }
+            };
+        }
 
         using var doc = await PostApiAsync(botToken, "chat.postMessage", payload, ct).ConfigureAwait(false);
         var root = doc.RootElement;
