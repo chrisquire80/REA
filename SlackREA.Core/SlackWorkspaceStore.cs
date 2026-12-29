@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -5,7 +6,9 @@ using System.Text.Json.Serialization;
 namespace SlackREA;
 
 /// <summary>
-/// Store locale atomico per workspace SlackREA (canali, DM, thread, reazioni, pin, ricerca e bridge DPAPI).
+/// Store locale atomico per workspace SlackREA con coordinamento inter-processo (GUI/CLI/MCP),
+/// protezione contro sovrascrittura di file corrotti, rollback su errore di salvataggio,
+/// stato di consegna dei messaggi e deduplicazione composita (workspace, canale, ts).
 /// </summary>
 public sealed class SlackWorkspaceStore
 {
@@ -18,7 +21,11 @@ public sealed class SlackWorkspaceStore
     };
 
     private readonly object _gate = new();
+    private readonly string _mutexName;
     private SlackWorkspaceState _state;
+    private (DateTime LastWriteUtc, long Length)? _lastDiskStamp;
+
+    internal static Action<string, string>? BeforeSaveReplaceForTest { get; set; }
 
     public string WorkspacePath { get; }
 
@@ -32,47 +39,98 @@ public sealed class SlackWorkspaceStore
                     ? envPath
                     : DefaultWorkspacePath);
 
-        _state = LoadOrCreate(seedIfEmpty);
+        string pathHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(WorkspacePath.ToUpperInvariant())))[..16];
+        _mutexName = $"Local\\NOREA_SlackREA_WS_{pathHash}";
+
+        _state = ExecuteUnderLock(() => LoadOrCreateUnsafe(seedIfEmpty), mutating: false, reloadFirst: false);
     }
 
     public static string DefaultWorkspacePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "NOREA", "SlackREA", "workspace.json");
 
-    public SlackWorkspaceState GetSnapshot()
+    /// <summary>
+    /// Ripristina un workspace corrotto dal backup .bak valido, conservando copia forense del file corrotto.
+    /// </summary>
+    public static SlackWorkspaceStore RestoreFromBackup(string workspacePath, string? backupPath = null)
     {
-        lock (_gate)
+        string fullPath = Path.GetFullPath(workspacePath);
+        string fullBackup = Path.GetFullPath(backupPath ?? (fullPath + ".bak"));
+        if (!File.Exists(fullBackup))
+            throw new FileNotFoundException("Backup recuperabile non trovato.", fullBackup);
+
+        string bakRaw = File.ReadAllText(fullBackup, Encoding.UTF8);
+        var recovered = JsonSerializer.Deserialize<SlackWorkspaceState>(bakRaw, JsonOptions);
+        if (recovered == null || recovered.Channels.Count == 0)
+            throw new InvalidDataException("Il file di backup non contiene un workspace SlackREA valido.");
+
+        string pathHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fullPath.ToUpperInvariant())))[..16];
+        using var mutex = new Mutex(false, $"Local\\NOREA_SlackREA_WS_{pathHash}");
+        bool acquired = false;
+        try
         {
-            string json = JsonSerializer.Serialize(_state, JsonOptions);
-            return JsonSerializer.Deserialize<SlackWorkspaceState>(json, JsonOptions)
-                ?? new SlackWorkspaceState();
+            try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(15)); }
+            catch (AbandonedMutexException) { acquired = true; }
+
+            if (!acquired)
+                throw new TimeoutException("Impossibile acquisire il lock del workspace per il ripristino.");
+
+            if (File.Exists(fullPath))
+            {
+                string forensicCopy = $"{fullPath}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}";
+                File.Copy(fullPath, forensicCopy, overwrite: true);
+            }
+
+            string tmp = fullPath + $".{Guid.NewGuid():N}.restore.tmp";
+            try
+            {
+                WriteAllBytesDurable(tmp, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(recovered, JsonOptions)));
+                if (File.Exists(fullPath))
+                    File.Replace(tmp, fullPath, null, ignoreMetadataErrors: true);
+                else
+                    File.Move(tmp, fullPath);
+            }
+            finally
+            {
+                if (File.Exists(tmp))
+                {
+                    try { File.Delete(tmp); } catch { }
+                }
+            }
         }
+        finally
+        {
+            if (acquired)
+            {
+                try { mutex.ReleaseMutex(); } catch { }
+            }
+        }
+
+        return new SlackWorkspaceStore(fullPath, seedIfEmpty: false);
     }
 
-    public IReadOnlyList<SlackChannel> GetChannels(bool includeArchived = false)
-    {
-        lock (_gate)
-        {
-            return _state.Channels
-                .Where(c => includeArchived || !c.IsArchived)
-                .OrderBy(c => c.Kind == ChannelKind.DirectMessage ? 1 : 0)
-                .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
-                .Select(CloneChannel)
-                .ToList();
-        }
-    }
+    public SlackWorkspaceState GetSnapshot() => ExecuteUnderLock(() => DeepCloneState(_state), mutating: false);
+
+    public IReadOnlyList<SlackChannel> GetChannels(bool includeArchived = false) => ExecuteUnderLock(() =>
+        (IReadOnlyList<SlackChannel>)_state.Channels
+            .Where(c => includeArchived || !c.IsArchived)
+            .OrderBy(c => c.Kind == ChannelKind.DirectMessage ? 1 : 0)
+            .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(CloneChannel)
+            .ToList(),
+        mutating: false);
 
     public SlackChannel? FindChannel(string idOrName)
     {
         if (string.IsNullOrWhiteSpace(idOrName)) return null;
         string normalized = idOrName.Trim().TrimStart('#', '@');
-        lock (_gate)
+        return ExecuteUnderLock(() =>
         {
             var found = _state.Channels.FirstOrDefault(c =>
                 c.Id.Equals(idOrName.Trim(), StringComparison.OrdinalIgnoreCase) ||
                 c.Name.Equals(normalized, StringComparison.OrdinalIgnoreCase));
             return found == null ? null : CloneChannel(found);
-        }
+        }, mutating: false);
     }
 
     public SlackChannel CreateChannel(string name, ChannelKind kind = ChannelKind.PublicChannel, string topic = "", string? remoteChannelId = null)
@@ -81,7 +139,7 @@ public sealed class SlackWorkspaceStore
         if (string.IsNullOrWhiteSpace(cleaned))
             throw new ArgumentException("Nome canale non valido.", nameof(name));
 
-        lock (_gate)
+        return ExecuteUnderLock(() =>
         {
             var existing = _state.Channels.FirstOrDefault(c =>
                 c.Kind == kind && c.Name.Equals(cleaned, StringComparison.OrdinalIgnoreCase));
@@ -106,62 +164,60 @@ public sealed class SlackWorkspaceStore
             _state.Channels.Add(ch);
             SaveUnsafe();
             return CloneChannel(ch);
-        }
+        }, mutating: true);
     }
 
-    public bool ArchiveChannel(string channelId)
+    public SlackChannel BindChannelRemoteDestination(
+        string channelId,
+        string? remoteChannelId,
+        string? remoteChannelName = null,
+        string? remoteWorkspaceId = null) => ExecuteUnderLock(() =>
     {
-        lock (_gate)
-        {
-            var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase));
-            if (ch == null) return false;
-            ch.IsArchived = true;
-            SaveUnsafe();
-            return true;
-        }
-    }
+        var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException($"Canale non trovato: {channelId}");
 
-    public IReadOnlyList<SlackMessage> GetChannelMessages(string channelId)
-    {
-        lock (_gate)
-        {
-            return _state.Messages
-                .Where(m => m.ChannelId.Equals(channelId, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(m.ParentMessageId))
-                .OrderBy(m => m.CreatedUtc)
-                .Select(CloneMessage)
-                .ToList();
-        }
-    }
+        ch.RemoteChannelId = string.IsNullOrWhiteSpace(remoteChannelId) ? null : remoteChannelId.Trim();
+        ch.RemoteChannelName = string.IsNullOrWhiteSpace(remoteChannelName) ? null : remoteChannelName.Trim().TrimStart('#');
+        ch.RemoteWorkspaceId = string.IsNullOrWhiteSpace(remoteWorkspaceId) ? null : remoteWorkspaceId.Trim();
+        SaveUnsafe();
+        return CloneChannel(ch);
+    }, mutating: true);
 
-    public int GetReplyCount(string parentMessageId)
+    public bool ArchiveChannel(string channelId) => ExecuteUnderLock(() =>
     {
-        lock (_gate)
-        {
-            return _state.Messages.Count(m =>
-                string.Equals(m.ParentMessageId, parentMessageId, StringComparison.OrdinalIgnoreCase));
-        }
-    }
+        var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase));
+        if (ch == null) return false;
+        ch.IsArchived = true;
+        SaveUnsafe();
+        return true;
+    }, mutating: true);
 
-    public IReadOnlyList<SlackMessage> GetThreadReplies(string parentMessageId)
-    {
-        lock (_gate)
-        {
-            return _state.Messages
-                .Where(m => string.Equals(m.ParentMessageId, parentMessageId, StringComparison.OrdinalIgnoreCase))
-                .OrderBy(m => m.CreatedUtc)
-                .Select(CloneMessage)
-                .ToList();
-        }
-    }
+    public IReadOnlyList<SlackMessage> GetChannelMessages(string channelId) => ExecuteUnderLock(() =>
+        (IReadOnlyList<SlackMessage>)_state.Messages
+            .Where(m => m.ChannelId.Equals(channelId, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(m.ParentMessageId))
+            .OrderBy(m => m.CreatedUtc)
+            .Select(CloneMessage)
+            .ToList(),
+        mutating: false);
 
-    public SlackMessage? GetMessage(string messageId)
+    public int GetReplyCount(string parentMessageId) => ExecuteUnderLock(() =>
+        _state.Messages.Count(m =>
+            string.Equals(m.ParentMessageId, parentMessageId, StringComparison.OrdinalIgnoreCase)),
+        mutating: false);
+
+    public IReadOnlyList<SlackMessage> GetThreadReplies(string parentMessageId) => ExecuteUnderLock(() =>
+        (IReadOnlyList<SlackMessage>)_state.Messages
+            .Where(m => string.Equals(m.ParentMessageId, parentMessageId, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(m => m.CreatedUtc)
+            .Select(CloneMessage)
+            .ToList(),
+        mutating: false);
+
+    public SlackMessage? GetMessage(string messageId) => ExecuteUnderLock(() =>
     {
-        lock (_gate)
-        {
-            var found = _state.Messages.FirstOrDefault(m => m.Id.Equals(messageId, StringComparison.OrdinalIgnoreCase));
-            return found == null ? null : CloneMessage(found);
-        }
-    }
+        var found = _state.Messages.FirstOrDefault(m => m.Id.Equals(messageId, StringComparison.OrdinalIgnoreCase));
+        return found == null ? null : CloneMessage(found);
+    }, mutating: false);
 
     public SlackMessage PostMessage(
         string channelId,
@@ -177,7 +233,7 @@ public sealed class SlackWorkspaceStore
         if (string.IsNullOrWhiteSpace(text) && attList.Count == 0)
             throw new ArgumentException("Il messaggio non può essere vuoto.", nameof(text));
 
-        lock (_gate)
+        return ExecuteUnderLock(() =>
         {
             var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase))
                 ?? throw new InvalidOperationException($"Canale non trovato: {channelId}");
@@ -191,6 +247,10 @@ public sealed class SlackWorkspaceStore
                     throw new InvalidOperationException($"Messaggio padre non trovato nel canale: {parentMessageId}");
             }
 
+            var state = string.Equals(origin, "slack", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(remoteTs)
+                ? MessageDeliveryState.Sent
+                : MessageDeliveryState.LocalOnly;
+
             var msg = new SlackMessage
             {
                 Id = $"msg_{Guid.NewGuid():N}"[..12],
@@ -201,18 +261,112 @@ public sealed class SlackWorkspaceStore
                 CreatedUtc = createdUtc ?? DateTime.UtcNow,
                 Attachments = attList,
                 Origin = string.IsNullOrWhiteSpace(origin) ? "local" : origin,
-                RemoteTs = remoteTs
+                RemoteTs = remoteTs,
+                RemoteChannelId = state == MessageDeliveryState.Sent ? ch.RemoteChannelId : null,
+                RemoteWorkspaceId = state == MessageDeliveryState.Sent ? (ch.RemoteWorkspaceId ?? _state.Bridge.RemoteWorkspaceId) : null,
+                DeliveryState = state
             };
             _state.Messages.Add(msg);
             SaveUnsafe();
             return CloneMessage(msg);
-        }
+        }, mutating: true);
     }
+
+    public SlackMessage QueueRemoteMessage(
+        string channelId,
+        string? author,
+        string text,
+        string remoteWorkspaceId,
+        string remoteChannelId,
+        string? parentMessageId = null,
+        IEnumerable<SlackAttachment>? attachments = null)
+    {
+        var attList = attachments?.ToList() ?? [];
+        if (string.IsNullOrWhiteSpace(text) && attList.Count == 0)
+            throw new ArgumentException("Il messaggio non può essere vuoto.", nameof(text));
+
+        return ExecuteUnderLock(() =>
+        {
+            var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase))
+                ?? throw new InvalidOperationException($"Canale non trovato: {channelId}");
+
+            var msg = new SlackMessage
+            {
+                Id = $"msg_{Guid.NewGuid():N}"[..12],
+                ClientMessageId = Guid.NewGuid().ToString("N"),
+                ChannelId = ch.Id,
+                ParentMessageId = string.IsNullOrWhiteSpace(parentMessageId) ? null : parentMessageId,
+                Author = string.IsNullOrWhiteSpace(author) ? _state.CurrentUserHandle : author.Trim().TrimStart('@'),
+                Text = text.Trim(),
+                CreatedUtc = DateTime.UtcNow,
+                Attachments = attList,
+                Origin = "slack-pending",
+                RemoteWorkspaceId = remoteWorkspaceId.Trim(),
+                RemoteChannelId = remoteChannelId.Trim(),
+                DeliveryState = MessageDeliveryState.Pending
+            };
+            _state.Messages.Add(msg);
+            SaveUnsafe();
+            return CloneMessage(msg);
+        }, mutating: true);
+    }
+
+    public SlackMessage MarkMessageSent(string messageId, string remoteTs, string remoteChannelId, string? remoteWorkspaceId = null) =>
+        ExecuteUnderLock(() =>
+        {
+            var msg = _state.Messages.FirstOrDefault(m => m.Id.Equals(messageId, StringComparison.OrdinalIgnoreCase))
+                ?? throw new InvalidOperationException($"Messaggio non trovato: {messageId}");
+
+            msg.DeliveryState = MessageDeliveryState.Sent;
+            msg.Origin = "slack";
+            msg.RemoteTs = remoteTs.Trim();
+            msg.RemoteChannelId = remoteChannelId.Trim();
+            if (!string.IsNullOrWhiteSpace(remoteWorkspaceId))
+                msg.RemoteWorkspaceId = remoteWorkspaceId.Trim();
+            msg.RemoteError = null;
+            SaveUnsafe();
+            return CloneMessage(msg);
+        }, mutating: true);
+
+    public SlackMessage MarkMessageFailed(string messageId, string error) => ExecuteUnderLock(() =>
+    {
+        var msg = _state.Messages.FirstOrDefault(m => m.Id.Equals(messageId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException($"Messaggio non trovato: {messageId}");
+
+        msg.DeliveryState = MessageDeliveryState.Failed;
+        msg.RemoteError = SlackApiClient.SanitizeSecrets(error);
+        SaveUnsafe();
+        return CloneMessage(msg);
+    }, mutating: true);
+
+    public SlackMessage MarkMessageUncertain(string messageId, string reason) => ExecuteUnderLock(() =>
+    {
+        var msg = _state.Messages.FirstOrDefault(m => m.Id.Equals(messageId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException($"Messaggio non trovato: {messageId}");
+
+        msg.DeliveryState = MessageDeliveryState.Uncertain;
+        msg.RemoteError = SlackApiClient.SanitizeSecrets(reason);
+        SaveUnsafe();
+        return CloneMessage(msg);
+    }, mutating: true);
+
+    public void UpdateChannelSyncStatus(string channelId, string? confirmedCursor, bool incomplete, DateTime? syncedUtc = null) =>
+        ExecuteUnderLock(() =>
+        {
+            var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase))
+                ?? throw new InvalidOperationException($"Canale non trovato: {channelId}");
+
+            ch.SyncCursor = confirmedCursor;
+            ch.LastSyncIncomplete = incomplete;
+            if (syncedUtc.HasValue)
+                ch.LastSyncedUtc = syncedUtc.Value;
+            SaveUnsafe();
+        }, mutating: true);
 
     public bool EditMessage(string messageId, string newText)
     {
         if (string.IsNullOrWhiteSpace(newText)) return false;
-        lock (_gate)
+        return ExecuteUnderLock(() =>
         {
             var msg = _state.Messages.FirstOrDefault(m => m.Id.Equals(messageId, StringComparison.OrdinalIgnoreCase));
             if (msg == null) return false;
@@ -220,13 +374,13 @@ public sealed class SlackWorkspaceStore
             msg.EditedUtc = DateTime.UtcNow;
             SaveUnsafe();
             return true;
-        }
+        }, mutating: true);
     }
 
     public bool ToggleReaction(string messageId, string emoji, string? user = null)
     {
         if (string.IsNullOrWhiteSpace(emoji)) return false;
-        lock (_gate)
+        return ExecuteUnderLock(() =>
         {
             var msg = _state.Messages.FirstOrDefault(m => m.Id.Equals(messageId, StringComparison.OrdinalIgnoreCase));
             if (msg == null) return false;
@@ -247,37 +401,30 @@ public sealed class SlackWorkspaceStore
             }
             SaveUnsafe();
             return true;
-        }
+        }, mutating: true);
     }
 
-    public bool TogglePin(string messageId)
+    public bool TogglePin(string messageId) => ExecuteUnderLock(() =>
     {
-        lock (_gate)
-        {
-            var msg = _state.Messages.FirstOrDefault(m => m.Id.Equals(messageId, StringComparison.OrdinalIgnoreCase));
-            if (msg == null) return false;
-            msg.IsPinned = !msg.IsPinned;
-            SaveUnsafe();
-            return true;
-        }
-    }
+        var msg = _state.Messages.FirstOrDefault(m => m.Id.Equals(messageId, StringComparison.OrdinalIgnoreCase));
+        if (msg == null) return false;
+        msg.IsPinned = !msg.IsPinned;
+        SaveUnsafe();
+        return true;
+    }, mutating: true);
 
-    public IReadOnlyList<SlackMessage> GetPinnedMessages(string channelId)
-    {
-        lock (_gate)
-        {
-            return _state.Messages
-                .Where(m => m.ChannelId.Equals(channelId, StringComparison.OrdinalIgnoreCase) && m.IsPinned)
-                .OrderByDescending(m => m.CreatedUtc)
-                .Select(CloneMessage)
-                .ToList();
-        }
-    }
+    public IReadOnlyList<SlackMessage> GetPinnedMessages(string channelId) => ExecuteUnderLock(() =>
+        (IReadOnlyList<SlackMessage>)_state.Messages
+            .Where(m => m.ChannelId.Equals(channelId, StringComparison.OrdinalIgnoreCase) && m.IsPinned)
+            .OrderByDescending(m => m.CreatedUtc)
+            .Select(CloneMessage)
+            .ToList(),
+        mutating: false);
 
     public SlackMember SetPresence(string handle, PresenceStatus presence, string statusText = "")
     {
         string cleaned = handle.Trim().TrimStart('@');
-        lock (_gate)
+        return ExecuteUnderLock(() =>
         {
             var member = _state.Members.FirstOrDefault(m => m.Handle.Equals(cleaned, StringComparison.OrdinalIgnoreCase));
             if (member == null)
@@ -296,131 +443,123 @@ public sealed class SlackWorkspaceStore
                 StatusText = member.StatusText,
                 IsBot = member.IsBot
             };
-        }
+        }, mutating: true);
     }
 
-    public IReadOnlyList<SlackSearchHit> Search(string? query)
+    public IReadOnlyList<SlackSearchHit> Search(string? query) => ExecuteUnderLock(() =>
     {
-        lock (_gate)
+        var channelMap = _state.Channels.ToDictionary(c => c.Id, StringComparer.OrdinalIgnoreCase);
+        var replyCounts = _state.Messages
+            .Where(m => !string.IsNullOrEmpty(m.ParentMessageId))
+            .GroupBy(m => m.ParentMessageId!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+
+        var requiredTerms = new List<string>();
+        var excludedTerms = new List<string>();
+        string? inChannel = null;
+        string? fromAuthor = null;
+        bool needPin = false;
+        bool needAttachment = false;
+        bool needThread = false;
+
+        if (!string.IsNullOrWhiteSpace(query))
         {
-            var channelMap = _state.Channels.ToDictionary(c => c.Id, StringComparer.OrdinalIgnoreCase);
-            var replyCounts = _state.Messages
-                .Where(m => !string.IsNullOrEmpty(m.ParentMessageId))
-                .GroupBy(m => m.ParentMessageId!, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
-
-            var requiredTerms = new List<string>();
-            var excludedTerms = new List<string>();
-            string? inChannel = null;
-            string? fromAuthor = null;
-            bool needPin = false;
-            bool needAttachment = false;
-            bool needThread = false;
-
-            if (!string.IsNullOrWhiteSpace(query))
+            foreach (string rawToken in query.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
-                foreach (string rawToken in query.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    string token = rawToken.Trim();
-                    if (token.StartsWith("in:", StringComparison.OrdinalIgnoreCase))
-                        inChannel = token[3..].TrimStart('#', '@');
-                    else if (token.StartsWith("from:", StringComparison.OrdinalIgnoreCase))
-                        fromAuthor = token[5..].TrimStart('@');
-                    else if (token.Equals("has:pin", StringComparison.OrdinalIgnoreCase))
-                        needPin = true;
-                    else if (token.Equals("has:attachment", StringComparison.OrdinalIgnoreCase))
-                        needAttachment = true;
-                    else if (token.Equals("has:thread", StringComparison.OrdinalIgnoreCase))
-                        needThread = true;
-                    else if (token.StartsWith('!') && token.Length > 1)
-                        excludedTerms.Add(token[1..]);
-                    else
-                        requiredTerms.Add(token);
-                }
+                string token = rawToken.Trim();
+                if (token.StartsWith("in:", StringComparison.OrdinalIgnoreCase))
+                    inChannel = token[3..].TrimStart('#', '@');
+                else if (token.StartsWith("from:", StringComparison.OrdinalIgnoreCase))
+                    fromAuthor = token[5..].TrimStart('@');
+                else if (token.Equals("has:pin", StringComparison.OrdinalIgnoreCase))
+                    needPin = true;
+                else if (token.Equals("has:attachment", StringComparison.OrdinalIgnoreCase))
+                    needAttachment = true;
+                else if (token.Equals("has:thread", StringComparison.OrdinalIgnoreCase))
+                    needThread = true;
+                else if (token.StartsWith('!') && token.Length > 1)
+                    excludedTerms.Add(token[1..]);
+                else
+                    requiredTerms.Add(token);
             }
-
-            var hits = new List<SlackSearchHit>();
-            foreach (var msg in _state.Messages.OrderByDescending(m => m.CreatedUtc))
-            {
-                if (!channelMap.TryGetValue(msg.ChannelId, out var ch)) continue;
-                int replies = replyCounts.GetValueOrDefault(msg.Id, 0);
-
-                if (inChannel != null && !ch.Name.Equals(inChannel, StringComparison.OrdinalIgnoreCase)) continue;
-                if (fromAuthor != null && !msg.Author.Equals(fromAuthor, StringComparison.OrdinalIgnoreCase)) continue;
-                if (needPin && !msg.IsPinned) continue;
-                if (needAttachment && msg.Attachments.Count == 0) continue;
-                if (needThread && replies == 0) continue;
-
-                string haystack = msg.Text + " " + string.Join(' ', msg.Attachments.Select(a => a.FileName));
-                if (excludedTerms.Any(ex => haystack.Contains(ex, StringComparison.OrdinalIgnoreCase))) continue;
-                if (requiredTerms.Any(req => !haystack.Contains(req, StringComparison.OrdinalIgnoreCase))) continue;
-
-                hits.Add(new SlackSearchHit(CloneChannel(ch), CloneMessage(msg), replies));
-            }
-            return hits;
         }
-    }
 
-    public string ExportChannelMarkdown(string channelId)
-    {
-        lock (_gate)
+        var hits = new List<SlackSearchHit>();
+        foreach (var msg in _state.Messages.OrderByDescending(m => m.CreatedUtc))
         {
-            var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase))
-                ?? throw new InvalidOperationException($"Canale non trovato: {channelId}");
+            if (!channelMap.TryGetValue(msg.ChannelId, out var ch)) continue;
+            int replies = replyCounts.GetValueOrDefault(msg.Id, 0);
 
-            var sb = new StringBuilder();
-            sb.AppendLine($"# {ch.DisplayName}");
-            if (!string.IsNullOrWhiteSpace(ch.Topic))
-                sb.AppendLine($"*{ch.Topic}*");
-            sb.AppendLine();
+            if (inChannel != null && !ch.Name.Equals(inChannel, StringComparison.OrdinalIgnoreCase)) continue;
+            if (fromAuthor != null && !msg.Author.Equals(fromAuthor, StringComparison.OrdinalIgnoreCase)) continue;
+            if (needPin && !msg.IsPinned) continue;
+            if (needAttachment && msg.Attachments.Count == 0) continue;
+            if (needThread && replies == 0) continue;
 
-            var topMessages = _state.Messages
-                .Where(m => m.ChannelId.Equals(ch.Id, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(m.ParentMessageId))
-                .OrderBy(m => m.CreatedUtc)
+            string haystack = msg.Text + " " + string.Join(' ', msg.Attachments.Select(a => a.FileName));
+            if (excludedTerms.Any(ex => haystack.Contains(ex, StringComparison.OrdinalIgnoreCase))) continue;
+            if (requiredTerms.Any(req => !haystack.Contains(req, StringComparison.OrdinalIgnoreCase))) continue;
+
+            hits.Add(new SlackSearchHit(CloneChannel(ch), CloneMessage(msg), replies));
+        }
+        return (IReadOnlyList<SlackSearchHit>)hits;
+    }, mutating: false);
+
+    public string ExportChannelMarkdown(string channelId) => ExecuteUnderLock(() =>
+    {
+        var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException($"Canale non trovato: {channelId}");
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"# {ch.DisplayName}");
+        if (!string.IsNullOrWhiteSpace(ch.Topic))
+            sb.AppendLine($"*{ch.Topic}*");
+        sb.AppendLine();
+
+        var topMessages = _state.Messages
+            .Where(m => m.ChannelId.Equals(ch.Id, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(m.ParentMessageId))
+            .OrderBy(m => m.CreatedUtc)
+            .ToList();
+
+        foreach (var m in topMessages)
+        {
+            string pin = m.IsPinned ? " 📌" : "";
+            sb.AppendLine($"### @{m.Author} · {m.CreatedUtc.ToLocalTime():yyyy-MM-dd HH:mm}{pin}");
+            sb.AppendLine(m.Text);
+            if (m.Attachments.Count > 0)
+                sb.AppendLine($"- Allegati: {string.Join(", ", m.Attachments.Select(a => a.FileName))}");
+            if (m.Reactions.Count > 0)
+                sb.AppendLine($"- Reazioni: {string.Join("  ", m.Reactions.Select(kv => $"{kv.Key} {kv.Value.Count}"))}");
+
+            var replies = _state.Messages
+                .Where(r => string.Equals(r.ParentMessageId, m.Id, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(r => r.CreatedUtc)
                 .ToList();
-
-            foreach (var m in topMessages)
+            foreach (var r in replies)
             {
-                string pin = m.IsPinned ? " 📌" : "";
-                sb.AppendLine($"### @{m.Author} · {m.CreatedUtc.ToLocalTime():yyyy-MM-dd HH:mm}{pin}");
-                sb.AppendLine(m.Text);
-                if (m.Attachments.Count > 0)
-                    sb.AppendLine($"- Allegati: {string.Join(", ", m.Attachments.Select(a => a.FileName))}");
-                if (m.Reactions.Count > 0)
-                    sb.AppendLine($"- Reazioni: {string.Join("  ", m.Reactions.Select(kv => $"{kv.Key} {kv.Value.Count}"))}");
-
-                var replies = _state.Messages
-                    .Where(r => string.Equals(r.ParentMessageId, m.Id, StringComparison.OrdinalIgnoreCase))
-                    .OrderBy(r => r.CreatedUtc)
-                    .ToList();
-                foreach (var r in replies)
-                {
-                    sb.AppendLine($"  > **@{r.Author}** ({r.CreatedUtc.ToLocalTime():HH:mm}): {r.Text}");
-                }
-                sb.AppendLine();
+                sb.AppendLine($"  > **@{r.Author}** ({r.CreatedUtc.ToLocalTime():HH:mm}): {r.Text}");
             }
-
-            return sb.ToString();
+            sb.AppendLine();
         }
-    }
 
-    public SlackBridgeConfig GetBridgeConfig()
+        return sb.ToString();
+    }, mutating: false);
+
+    public SlackBridgeConfig GetBridgeConfig() => ExecuteUnderLock(() =>
     {
-        lock (_gate)
+        var b = _state.Bridge;
+        return new SlackBridgeConfig
         {
-            var b = _state.Bridge;
-            return new SlackBridgeConfig
-            {
-                BotTokenProtected = b.BotTokenProtected,
-                WebhookUrlProtected = b.WebhookUrlProtected,
-                BotTokenMasked = b.BotTokenMasked,
-                WebhookUrlMasked = b.WebhookUrlMasked,
-                DefaultRemoteChannelId = b.DefaultRemoteChannelId,
-                RemoteTeamName = b.RemoteTeamName,
-                AutoSyncOnOpen = b.AutoSyncOnOpen
-            };
-        }
-    }
+            BotTokenProtected = b.BotTokenProtected,
+            WebhookUrlProtected = b.WebhookUrlProtected,
+            BotTokenMasked = b.BotTokenMasked,
+            WebhookUrlMasked = b.WebhookUrlMasked,
+            DefaultRemoteChannelId = b.DefaultRemoteChannelId,
+            RemoteTeamName = b.RemoteTeamName,
+            RemoteWorkspaceId = b.RemoteWorkspaceId,
+            AutoSyncOnOpen = b.AutoSyncOnOpen
+        };
+    }, mutating: false);
 
     public void ConfigureBridge(
         string? botToken = null,
@@ -429,139 +568,280 @@ public sealed class SlackWorkspaceStore
         string? remoteTeamName = null,
         bool autoSyncOnOpen = false,
         bool clearBotToken = false,
-        bool clearWebhook = false)
+        bool clearWebhook = false,
+        string? remoteWorkspaceId = null) => ExecuteUnderLock(() =>
     {
-        lock (_gate)
+        if (clearBotToken)
         {
-            if (clearBotToken)
-            {
-                _state.Bridge.BotTokenProtected = null;
-                _state.Bridge.BotTokenMasked = null;
-            }
-            else if (!string.IsNullOrWhiteSpace(botToken))
-            {
-                string trimmed = botToken.Trim();
-                _state.Bridge.BotTokenProtected = DpapiSecretStore.Protect(trimmed);
-                _state.Bridge.BotTokenMasked = DpapiSecretStore.MaskSecret(trimmed);
-            }
-
-            if (clearWebhook)
-            {
-                _state.Bridge.WebhookUrlProtected = null;
-                _state.Bridge.WebhookUrlMasked = null;
-            }
-            else if (!string.IsNullOrWhiteSpace(webhookUrl))
-            {
-                string trimmed = webhookUrl.Trim();
-                SlackApiClient.ValidateWebhookUrl(trimmed, allowCustomEndpointsForTest: false);
-                _state.Bridge.WebhookUrlProtected = DpapiSecretStore.Protect(trimmed);
-                _state.Bridge.WebhookUrlMasked = DpapiSecretStore.MaskSecret(trimmed);
-            }
-
-            if (defaultRemoteChannelId != null)
-                _state.Bridge.DefaultRemoteChannelId = string.IsNullOrWhiteSpace(defaultRemoteChannelId) ? null : defaultRemoteChannelId.Trim();
-            if (remoteTeamName != null)
-                _state.Bridge.RemoteTeamName = string.IsNullOrWhiteSpace(remoteTeamName) ? null : remoteTeamName.Trim();
-            _state.Bridge.AutoSyncOnOpen = autoSyncOnOpen;
-
-            SaveUnsafe();
+            _state.Bridge.BotTokenProtected = null;
+            _state.Bridge.BotTokenMasked = null;
         }
-    }
-
-    public string? GetDecryptedBotToken()
-    {
-        lock (_gate)
+        else if (!string.IsNullOrWhiteSpace(botToken))
         {
-            if (string.IsNullOrWhiteSpace(_state.Bridge.BotTokenProtected)) return null;
-            return DpapiSecretStore.Unprotect(_state.Bridge.BotTokenProtected);
+            string trimmed = botToken.Trim();
+            _state.Bridge.BotTokenProtected = DpapiSecretStore.Protect(trimmed);
+            _state.Bridge.BotTokenMasked = DpapiSecretStore.MaskSecret(trimmed);
         }
-    }
 
-    public string? GetDecryptedWebhookUrl()
-    {
-        lock (_gate)
+        if (clearWebhook)
         {
-            if (string.IsNullOrWhiteSpace(_state.Bridge.WebhookUrlProtected)) return null;
-            return DpapiSecretStore.Unprotect(_state.Bridge.WebhookUrlProtected);
+            _state.Bridge.WebhookUrlProtected = null;
+            _state.Bridge.WebhookUrlMasked = null;
         }
-    }
+        else if (!string.IsNullOrWhiteSpace(webhookUrl))
+        {
+            string trimmed = webhookUrl.Trim();
+            SlackApiClient.ValidateWebhookUrl(trimmed, allowCustomEndpointsForTest: false);
+            _state.Bridge.WebhookUrlProtected = DpapiSecretStore.Protect(trimmed);
+            _state.Bridge.WebhookUrlMasked = DpapiSecretStore.MaskSecret(trimmed);
+        }
 
-    public int MergeRemoteMessages(string channelId, IEnumerable<RemoteSlackMessage> remoteMessages)
+        if (defaultRemoteChannelId != null)
+            _state.Bridge.DefaultRemoteChannelId = string.IsNullOrWhiteSpace(defaultRemoteChannelId) ? null : defaultRemoteChannelId.Trim();
+        if (remoteTeamName != null)
+            _state.Bridge.RemoteTeamName = string.IsNullOrWhiteSpace(remoteTeamName) ? null : remoteTeamName.Trim();
+        if (remoteWorkspaceId != null)
+            _state.Bridge.RemoteWorkspaceId = string.IsNullOrWhiteSpace(remoteWorkspaceId) ? null : remoteWorkspaceId.Trim();
+        _state.Bridge.AutoSyncOnOpen = autoSyncOnOpen;
+
+        SaveUnsafe();
+    }, mutating: true);
+
+    public string? GetDecryptedBotToken() => ExecuteUnderLock(() =>
     {
+        if (string.IsNullOrWhiteSpace(_state.Bridge.BotTokenProtected)) return null;
+        return DpapiSecretStore.Unprotect(_state.Bridge.BotTokenProtected);
+    }, mutating: false);
+
+    public string? GetDecryptedWebhookUrl() => ExecuteUnderLock(() =>
+    {
+        if (string.IsNullOrWhiteSpace(_state.Bridge.WebhookUrlProtected)) return null;
+        return DpapiSecretStore.Unprotect(_state.Bridge.WebhookUrlProtected);
+    }, mutating: false);
+
+    public int MergeRemoteMessages(string channelId, IEnumerable<RemoteSlackMessage> remoteMessages) =>
+        MergeRemoteMessagesDetailed(channelId, remoteMessages).AddedCount;
+
+    public (int AddedCount, int ReconciledCount) MergeRemoteMessagesDetailed(
+        string channelId,
+        IEnumerable<RemoteSlackMessage> remoteMessages,
+        string? remoteWorkspaceId = null,
+        string? remoteChannelId = null,
+        string? confirmedCursor = null,
+        bool? syncIncomplete = null) => ExecuteUnderLock(() =>
+    {
+        var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException($"Canale non trovato: {channelId}");
+
+        string effWs = (remoteWorkspaceId ?? ch.RemoteWorkspaceId ?? _state.Bridge.RemoteWorkspaceId ?? _state.Bridge.RemoteTeamName ?? "default").Trim();
+        string effCh = (remoteChannelId ?? ch.RemoteChannelId ?? ch.Id).Trim();
+
+        // Build composite unique key map: (workspace, remoteChannel, ts) -> local message ID
+        var existingByKey = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var m in _state.Messages)
+        {
+            if (string.IsNullOrWhiteSpace(m.RemoteTs)) continue;
+            string? key = m.GetCompositeRemoteKey(effWs, m.RemoteChannelId ?? (m.ChannelId.Equals(ch.Id, StringComparison.OrdinalIgnoreCase) ? effCh : m.ChannelId));
+            if (key != null && !existingByKey.ContainsKey(key))
+                existingByKey[key] = m.Id;
+        }
+
         int added = 0;
-        lock (_gate)
+        int reconciled = 0;
+        bool changed = false;
+
+        foreach (var rm in remoteMessages.OrderBy(r => r.CreatedUtc))
         {
-            var ch = _state.Channels.FirstOrDefault(c => c.Id.Equals(channelId, StringComparison.OrdinalIgnoreCase))
-                ?? throw new InvalidOperationException($"Canale non trovato: {channelId}");
+            if (string.IsNullOrWhiteSpace(rm.Ts)) continue;
+            string ts = rm.Ts.Trim();
+            string key = $"{effWs}|{effCh}|{ts}";
 
-            var existingTs = _state.Messages
-                .Where(m => m.ChannelId.Equals(ch.Id, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(m.RemoteTs))
-                .ToDictionary(m => m.RemoteTs!, m => m.Id, StringComparer.Ordinal);
+            if (existingByKey.ContainsKey(key))
+                continue;
 
-            foreach (var rm in remoteMessages.OrderBy(r => r.CreatedUtc))
+            // Reconcile Pending/Uncertain app-sent messages matching same remote channel, text and close timestamp
+            var pendingMatch = _state.Messages.FirstOrDefault(m =>
+                m.ChannelId.Equals(ch.Id, StringComparison.OrdinalIgnoreCase) &&
+                m.DeliveryState is MessageDeliveryState.Pending or MessageDeliveryState.Uncertain &&
+                string.IsNullOrWhiteSpace(m.RemoteTs) &&
+                string.Equals(m.RemoteChannelId ?? effCh, effCh, StringComparison.Ordinal) &&
+                string.Equals(m.Text.Trim(), rm.Text.Trim(), StringComparison.Ordinal) &&
+                Math.Abs((m.CreatedUtc - rm.CreatedUtc).TotalMinutes) <= 10);
+
+            if (pendingMatch != null)
             {
-                if (string.IsNullOrWhiteSpace(rm.Ts) || existingTs.ContainsKey(rm.Ts))
-                    continue;
-
-                string? parentLocalId = null;
-                if (!string.IsNullOrWhiteSpace(rm.ThreadTs) && rm.ThreadTs != rm.Ts)
-                    existingTs.TryGetValue(rm.ThreadTs, out parentLocalId);
-
-                var msg = new SlackMessage
-                {
-                    Id = $"msg_{Guid.NewGuid():N}"[..12],
-                    ChannelId = ch.Id,
-                    ParentMessageId = parentLocalId,
-                    Author = string.IsNullOrWhiteSpace(rm.User) ? "slack" : rm.User,
-                    Text = rm.Text,
-                    CreatedUtc = rm.CreatedUtc,
-                    Origin = "slack",
-                    RemoteTs = rm.Ts
-                };
-                _state.Messages.Add(msg);
-                existingTs[rm.Ts] = msg.Id;
-                added++;
+                pendingMatch.DeliveryState = MessageDeliveryState.Sent;
+                pendingMatch.Origin = "slack";
+                pendingMatch.RemoteTs = ts;
+                pendingMatch.RemoteChannelId = effCh;
+                pendingMatch.RemoteWorkspaceId = effWs;
+                pendingMatch.RemoteError = null;
+                existingByKey[key] = pendingMatch.Id;
+                reconciled++;
+                changed = true;
+                continue;
             }
 
-            if (added > 0)
-                SaveUnsafe();
+            string? parentLocalId = null;
+            if (!string.IsNullOrWhiteSpace(rm.ThreadTs) && rm.ThreadTs != rm.Ts)
+                existingByKey.TryGetValue($"{effWs}|{effCh}|{rm.ThreadTs.Trim()}", out parentLocalId);
+
+            var msg = new SlackMessage
+            {
+                Id = $"msg_{Guid.NewGuid():N}"[..12],
+                ChannelId = ch.Id,
+                ParentMessageId = parentLocalId,
+                Author = string.IsNullOrWhiteSpace(rm.User) ? "slack" : rm.User,
+                Text = rm.Text,
+                CreatedUtc = rm.CreatedUtc,
+                Origin = "slack",
+                RemoteTs = ts,
+                RemoteChannelId = effCh,
+                RemoteWorkspaceId = effWs,
+                DeliveryState = MessageDeliveryState.Sent
+            };
+            _state.Messages.Add(msg);
+            existingByKey[key] = msg.Id;
+            added++;
+            changed = true;
         }
-        return added;
+
+        if (syncIncomplete.HasValue)
+        {
+            ch.SyncCursor = confirmedCursor;
+            ch.LastSyncIncomplete = syncIncomplete.Value;
+            changed = true;
+        }
+
+        if (changed)
+            SaveUnsafe();
+
+        return (added, reconciled);
+    }, mutating: true);
+
+    private void ExecuteUnderLock(Action action, bool mutating, bool reloadFirst = true)
+    {
+        ExecuteUnderLock(() =>
+        {
+            action();
+            return true;
+        }, mutating, reloadFirst);
     }
 
-    private SlackWorkspaceState LoadOrCreate(bool seedIfEmpty)
+    private T ExecuteUnderLock<T>(Func<T> action, bool mutating, bool reloadFirst = true)
     {
-        if (File.Exists(WorkspacePath))
+        lock (_gate)
         {
+            using var mutex = new Mutex(false, _mutexName);
+            bool acquired = false;
             try
             {
-                string raw = File.ReadAllText(WorkspacePath, Encoding.UTF8);
-                var loaded = JsonSerializer.Deserialize<SlackWorkspaceState>(raw, JsonOptions);
-                if (loaded != null && loaded.Channels.Count > 0)
-                    return loaded;
-            }
-            catch
-            {
-                string bak = WorkspacePath + ".bak";
-                if (File.Exists(bak))
+                try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(15)); }
+                catch (AbandonedMutexException) { acquired = true; }
+
+                if (!acquired)
+                    throw new TimeoutException($"Timeout acquisizione lock cross-process per il workspace: {WorkspacePath}");
+
+                if (reloadFirst && File.Exists(WorkspacePath))
                 {
-                    try
-                    {
-                        string bakRaw = File.ReadAllText(bak, Encoding.UTF8);
-                        var recovered = JsonSerializer.Deserialize<SlackWorkspaceState>(bakRaw, JsonOptions);
-                        if (recovered != null && recovered.Channels.Count > 0)
-                            return recovered;
-                    }
-                    catch { }
+                    if (mutating || HasDiskChanged())
+                        _state = LoadExistingOrThrowUnsafe();
+                }
+
+                SlackWorkspaceState? rollbackSnapshot = mutating ? DeepCloneState(_state) : null;
+                try
+                {
+                    return action();
+                }
+                catch
+                {
+                    if (rollbackSnapshot != null)
+                        _state = rollbackSnapshot;
+                    throw;
+                }
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
                 }
             }
         }
+    }
+
+    private bool HasDiskChanged()
+    {
+        try
+        {
+            var fi = new FileInfo(WorkspacePath);
+            fi.Refresh();
+            if (!fi.Exists) return false;
+            var stamp = (fi.LastWriteTimeUtc, fi.Length);
+            return _lastDiskStamp is null || _lastDiskStamp.Value != stamp;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private SlackWorkspaceState LoadOrCreateUnsafe(bool seedIfEmpty)
+    {
+        if (File.Exists(WorkspacePath))
+            return LoadExistingOrThrowUnsafe();
 
         var state = seedIfEmpty ? CreateSeedState() : new SlackWorkspaceState();
-        Directory.CreateDirectory(Path.GetDirectoryName(WorkspacePath)!);
-        string json = JsonSerializer.Serialize(state, JsonOptions);
-        File.WriteAllText(WorkspacePath, json, Encoding.UTF8);
+        _state = state;
+        SaveUnsafe();
         return state;
+    }
+
+    private SlackWorkspaceState LoadExistingOrThrowUnsafe()
+    {
+        string? validBackup = null;
+        string bakPath = WorkspacePath + ".bak";
+        if (File.Exists(bakPath))
+        {
+            try
+            {
+                var bakParsed = JsonSerializer.Deserialize<SlackWorkspaceState>(File.ReadAllText(bakPath, Encoding.UTF8), JsonOptions);
+                if (bakParsed != null && bakParsed.Channels.Count > 0)
+                    validBackup = bakPath;
+            }
+            catch { }
+        }
+
+        try
+        {
+            var fi = new FileInfo(WorkspacePath);
+            fi.Refresh();
+            string raw = File.ReadAllText(WorkspacePath, Encoding.UTF8);
+            var loaded = JsonSerializer.Deserialize<SlackWorkspaceState>(raw, JsonOptions);
+            if (loaded == null || loaded.Channels.Count == 0)
+            {
+                throw new WorkspaceCorruptedException(
+                    WorkspacePath,
+                    validBackup,
+                    $"Il file workspace è vuoto o privo di canali validi: {WorkspacePath}. Nessuna sovrascrittura automatica eseguita.");
+            }
+            _lastDiskStamp = (fi.LastWriteTimeUtc, fi.Length);
+            return loaded;
+        }
+        catch (WorkspaceCorruptedException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new WorkspaceCorruptedException(
+                WorkspacePath,
+                validBackup,
+                validBackup != null
+                    ? $"Workspace JSON corrotto ({WorkspacePath}). Backup recuperabile disponibile: {validBackup}"
+                    : $"Workspace JSON corrotto o illeggibile ({WorkspacePath}). File preservato senza sovrascrittura.",
+                ex);
+        }
     }
 
     private static SlackWorkspaceState CreateSeedState()
@@ -598,7 +878,7 @@ public sealed class SlackWorkspaceStore
             Id = "msg_dev1",
             ChannelId = chDev.Id,
             Author = "norea-bot",
-            Text = "NOREA Suite v3.1.0 pubblicata. SlackREA gira su ramo isolato `feat/slackrea` in C# 14 / .NET 10 WinForms (zero Electron).",
+            Text = "NOREA Suite v3.2.0 pubblicata. SlackREA gira in C# 14 / .NET 10 WinForms (zero Electron).",
             CreatedUtc = now.AddMinutes(-6),
             Reactions = new(StringComparer.Ordinal) { ["✅"] = ["tu"] }
         };
@@ -632,15 +912,21 @@ public sealed class SlackWorkspaceStore
         Directory.CreateDirectory(dir);
         string tmp = WorkspacePath + $".{Guid.NewGuid():N}.tmp";
         string bak = WorkspacePath + ".bak";
-        string json = JsonSerializer.Serialize(_state, JsonOptions);
-        File.WriteAllText(tmp, json, Encoding.UTF8);
+        byte[] payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(_state, JsonOptions));
 
         try
         {
+            WriteAllBytesDurable(tmp, payload);
+            BeforeSaveReplaceForTest?.Invoke(tmp, WorkspacePath);
+
             if (File.Exists(WorkspacePath))
                 File.Replace(tmp, WorkspacePath, bak, ignoreMetadataErrors: true);
             else
                 File.Move(tmp, WorkspacePath);
+
+            var fi = new FileInfo(WorkspacePath);
+            fi.Refresh();
+            _lastDiskStamp = (fi.LastWriteTimeUtc, fi.Length);
         }
         finally
         {
@@ -649,6 +935,19 @@ public sealed class SlackWorkspaceStore
                 try { File.Delete(tmp); } catch { }
             }
         }
+    }
+
+    private static void WriteAllBytesDurable(string path, byte[] bytes)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough);
+        fs.Write(bytes, 0, bytes.Length);
+        fs.Flush(flushToDisk: true);
+    }
+
+    private static SlackWorkspaceState DeepCloneState(SlackWorkspaceState source)
+    {
+        string json = JsonSerializer.Serialize(source, JsonOptions);
+        return JsonSerializer.Deserialize<SlackWorkspaceState>(json, JsonOptions) ?? new SlackWorkspaceState();
     }
 
     private static string NormalizeChannelName(string name, ChannelKind kind)
@@ -676,6 +975,11 @@ public sealed class SlackWorkspaceStore
         Topic = c.Topic,
         IsArchived = c.IsArchived,
         RemoteChannelId = c.RemoteChannelId,
+        RemoteChannelName = c.RemoteChannelName,
+        RemoteWorkspaceId = c.RemoteWorkspaceId,
+        SyncCursor = c.SyncCursor,
+        LastSyncIncomplete = c.LastSyncIncomplete,
+        LastSyncedUtc = c.LastSyncedUtc,
         CreatedUtc = c.CreatedUtc
     };
 
@@ -691,6 +995,11 @@ public sealed class SlackWorkspaceStore
         IsPinned = m.IsPinned,
         Origin = m.Origin,
         RemoteTs = m.RemoteTs,
+        RemoteWorkspaceId = m.RemoteWorkspaceId,
+        RemoteChannelId = m.RemoteChannelId,
+        DeliveryState = m.DeliveryState,
+        RemoteError = m.RemoteError,
+        ClientMessageId = m.ClientMessageId,
         Attachments = m.Attachments.Select(a => new SlackAttachment
         {
             FileName = a.FileName,

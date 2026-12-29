@@ -114,6 +114,10 @@ public sealed class MainForm : Form
     internal NoreaFluentButton NewChannelButton => _btnNewChannel;
     internal NoreaFluentButton ThreadButton => _btnThread;
     internal NoreaFluentButton ExportButton => _btnExport;
+    internal CheckBox SendRemoteCheckBox => _chkSendRemote;
+    internal string StatusText => _statusLabel.Text;
+    internal Task<RemoteSendOutcome> SendRemoteFromComposerForTestAsync() => SendRemoteFromComposerAsync();
+    internal Task<RemoteSyncOutcome> SyncCurrentChannelForTestAsync() => SyncCurrentChannelAsync();
 
     private static string GetSuiteVersionTag() =>
         "v" + (typeof(MainForm).Assembly
@@ -444,31 +448,52 @@ public sealed class MainForm : Form
 
     private async Task PostFromComposerAsync()
     {
-        string text = _composerBox.Text.Trim();
-        if (!PostFromComposer(text)) return;
-        _composerBox.Clear();
+        if (!_chkSendRemote.Checked)
+        {
+            PostFromComposer();
+            return;
+        }
 
-        if (!_chkSendRemote.Checked) return;
-        var cfg = _store.GetBridgeConfig();
-        var ch = _channels.FirstOrDefault(c => c.Id == _selectedChannelId);
-        try
+        await SendRemoteFromComposerAsync();
+    }
+
+    private async Task<RemoteSendOutcome> SendRemoteFromComposerAsync()
+    {
+        string text = _composerBox.Text.Trim();
+        if (string.IsNullOrEmpty(text) && _pendingAttachments.Count == 0)
+            return new RemoteSendOutcome(false, MessageDeliveryState.Failed, null, "Il messaggio è vuoto.");
+        if (string.IsNullOrEmpty(_selectedChannelId))
+            return new RemoteSendOutcome(false, MessageDeliveryState.Failed, null, "Nessun canale selezionato.");
+
+        SetStatus("Verifica destinazione e invio a Slack in corso...");
+        var attachmentsCopy = _pendingAttachments.ToList();
+        var outcome = await SlackSyncCoordinator.SendRemoteAsync(
+            _store,
+            _apiClient,
+            _selectedChannelId,
+            text,
+            attachments: attachmentsCopy);
+
+        if (outcome.Confirmed)
         {
-            if (cfg.HasBotToken && !string.IsNullOrWhiteSpace(ch?.RemoteChannelId ?? cfg.DefaultRemoteChannelId))
-            {
-                string target = ch?.RemoteChannelId ?? cfg.DefaultRemoteChannelId!;
-                var res = await _apiClient.PostRemoteMessageAsync(_store.GetDecryptedBotToken()!, target, text);
-                SetStatus(res.Ok ? $"Inviato anche su Slack ({target})." : $"Errore bridge Slack: {res.Error}");
-            }
-            else if (cfg.HasWebhook)
-            {
-                var res = await _apiClient.SendWebhookAsync(_store.GetDecryptedWebhookUrl()!, text, "SlackREA");
-                SetStatus(res.Ok ? "Inviato via Slack Incoming Webhook." : $"Errore Webhook: {res.Error}");
-            }
+            _pendingAttachments.Clear();
+            _attachmentLabel.Text = "";
+            _composerBox.Clear();
+            RefreshMessages();
+            if (_channelMessages.Count > 0) _messageList.SelectedIndex = _channelMessages.Count - 1;
+            string tsInfo = outcome.Message?.RemoteTs ?? "";
+            SetStatus(outcome.ReconciledFromHistory
+                ? $"Confermato su Slack tramite riconciliazione (ts {tsInfo})."
+                : $"Inviato e confermato su Slack (ts {tsInfo}).");
         }
-        catch (Exception ex)
+        else
         {
-            SetStatus($"Salvato localmente; invio Slack non riuscito: {ex.Message}");
+            // Keep draft & destination intact in composer on error or uncertain outcome!
+            RefreshMessages();
+            string label = outcome.State == MessageDeliveryState.Uncertain ? "Esito incerto Slack" : "Invio Slack fallito";
+            SetStatus($"{label}: {SlackApiClient.SanitizeSecrets(outcome.Error)} — bozza conservata.");
         }
+        return outcome;
     }
 
     private void AttachFile()
@@ -670,34 +695,28 @@ public sealed class MainForm : Form
         RefreshBridgeControls();
     }
 
-    private async Task SyncCurrentChannelAsync()
+    private async Task<RemoteSyncOutcome> SyncCurrentChannelAsync()
     {
-        var token = _store.GetDecryptedBotToken();
-        var ch = _channels.FirstOrDefault(c => c.Id == _selectedChannelId);
-        string? remoteId = ch?.RemoteChannelId ?? _store.GetBridgeConfig().DefaultRemoteChannelId;
-        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(remoteId) || ch == null)
+        if (string.IsNullOrWhiteSpace(_selectedChannelId))
         {
-            SetStatus("Configura Bot Token e ID canale remoto nel Bridge Slack.");
-            return;
+            SetStatus("Nessun canale selezionato.");
+            return new RemoteSyncOutcome(false, 0, 0, 0, null, "Nessun canale selezionato.");
         }
 
-        try
+        SetStatus("Sincronizzazione paginata da Slack in corso...");
+        var outcome = await SlackSyncCoordinator.SyncChannelHistoryAsync(_store, _apiClient, _selectedChannelId);
+        _channels = _store.GetChannels().ToList();
+        RefreshMessages();
+
+        if (outcome.Complete)
         {
-            SetStatus("Sincronizzazione da Slack in corso...");
-            var res = await _apiClient.FetchRemoteHistoryAsync(token, remoteId, 50);
-            if (!res.Ok)
-            {
-                SetStatus($"Errore sync Slack: {res.Error}");
-                return;
-            }
-            int added = _store.MergeRemoteMessages(ch.Id, res.Messages);
-            RefreshMessages();
-            SetStatus($"Sincronizzazione completata: {added} nuovi messaggi.");
+            SetStatus($"Sincronizzazione completata ({outcome.PagesFetched} pagine): {outcome.AddedCount} nuovi, {outcome.ReconciledCount} riconciliati.");
         }
-        catch (Exception ex)
+        else
         {
-            SetStatus($"Errore rete sync: {ex.Message}");
+            SetStatus($"Sincronizzazione incompleta ({outcome.PagesFetched} pagine salvate, {outcome.AddedCount} nuovi): {SlackApiClient.SanitizeSecrets(outcome.Error)}");
         }
+        return outcome;
     }
 
     private void ExportCurrentChannel()
@@ -981,10 +1000,18 @@ public sealed class MainForm : Form
 
         int tx = x + S(42);
         int tw = Math.Max(100, e.Bounds.Width - tx - S(8));
+        string deliveryBadge = m.DeliveryState switch
+        {
+            MessageDeliveryState.Pending => "  ·  ⏳ In attesa",
+            MessageDeliveryState.Sent => "  ·  ✓ Slack",
+            MessageDeliveryState.Failed => "  ·  ⚠ Fallito",
+            MessageDeliveryState.Uncertain => "  ·  ❓ Esito incerto",
+            _ => m.Origin == "slack" ? "  ·  Slack" : ""
+        };
         string meta = $"@{m.Author}   {m.CreatedUtc.ToLocalTime():HH:mm}"
             + (m.EditedUtc != null ? "  (modificato)" : "")
             + (m.IsPinned ? "  ·  📌 Fissato" : "")
-            + (m.Origin == "slack" ? "  ·  Slack" : "");
+            + deliveryBadge;
         TextRenderer.DrawText(g, meta, _boldFont, new Rectangle(tx, y - S(1), tw, S(19)), _palette.TextPrimary, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
         var bodyRect = new Rectangle(tx, y + S(20), tw, e.Bounds.Bottom - (y + S(24)));

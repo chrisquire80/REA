@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace SlackREA;
 
@@ -12,6 +13,9 @@ namespace SlackREA;
 public sealed class SlackApiClient
 {
     private const string DefaultApiBase = "https://slack.com/api/";
+    private static readonly Regex SlackTokenRegex = new(@"\bxox[a-zA-Z]-[A-Za-z0-9\-_]+\b", RegexOptions.Compiled);
+    private static readonly Regex SlackWebhookRegex = new(@"https://hooks\.slack\.com/services/[^\s""']+", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
     private readonly HttpClient _http;
     private readonly bool _allowCustomEndpointsForTest;
     private readonly string _apiBase;
@@ -23,6 +27,20 @@ public sealed class SlackApiClient
         _apiBase = allowCustomEndpointsForTest && !string.IsNullOrWhiteSpace(apiBaseUrl)
             ? (apiBaseUrl.EndsWith('/') ? apiBaseUrl : apiBaseUrl + "/")
             : DefaultApiBase;
+    }
+
+    public static string SanitizeSecrets(string? text, params string?[] explicitSecrets)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        string sanitized = text;
+        foreach (string? secret in explicitSecrets)
+        {
+            if (!string.IsNullOrEmpty(secret))
+                sanitized = sanitized.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
+        }
+        sanitized = SlackTokenRegex.Replace(sanitized, "[REDACTED_TOKEN]");
+        sanitized = SlackWebhookRegex.Replace(sanitized, "[REDACTED_WEBHOOK]");
+        return sanitized;
     }
 
     public static void ValidateWebhookUrl(string webhookUrl, bool allowCustomEndpointsForTest = false)
@@ -54,7 +72,7 @@ public sealed class SlackApiClient
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            return new SlackApiPostResult(false, null, null, $"HTTP {(int)resp.StatusCode}: {body}");
+            return new SlackApiPostResult(false, null, null, SanitizeSecrets($"HTTP {(int)resp.StatusCode}: {body}", webhookUrl));
         return new SlackApiPostResult(true, null, null, null);
     }
 
@@ -64,9 +82,10 @@ public sealed class SlackApiClient
         var root = doc.RootElement;
         bool ok = root.TryGetProperty("ok", out var okProp) && okProp.GetBoolean();
         string? team = root.TryGetProperty("team", out var t) ? t.GetString() : null;
+        string? teamId = root.TryGetProperty("team_id", out var tid) ? tid.GetString() : null;
         string? user = root.TryGetProperty("user", out var u) ? u.GetString() : null;
-        string? err = root.TryGetProperty("error", out var e) ? e.GetString() : null;
-        return new SlackAuthTestResult(ok, team, user, err);
+        string? err = root.TryGetProperty("error", out var e) ? SanitizeSecrets(e.GetString(), botToken) : null;
+        return new SlackAuthTestResult(ok, team, user, err, teamId);
     }
 
     public async Task<(bool Ok, IReadOnlyList<RemoteSlackChannel> Channels, string? Error)> ListRemoteChannelsAsync(
@@ -81,7 +100,7 @@ public sealed class SlackApiClient
 
         var root = doc.RootElement;
         if (!root.TryGetProperty("ok", out var okProp) || !okProp.GetBoolean())
-            return (false, [], root.TryGetProperty("error", out var e) ? e.GetString() : "unknown_error");
+            return (false, [], root.TryGetProperty("error", out var e) ? SanitizeSecrets(e.GetString(), botToken) : "unknown_error");
 
         var list = new List<RemoteSlackChannel>();
         if (root.TryGetProperty("channels", out var arr) && arr.ValueKind == JsonValueKind.Array)
@@ -101,21 +120,57 @@ public sealed class SlackApiClient
         return (true, list, null);
     }
 
-    public async Task<(bool Ok, IReadOnlyList<RemoteSlackMessage> Messages, string? Error)> FetchRemoteHistoryAsync(
+    public async Task<RemoteChannelInfoResult> GetRemoteChannelInfoAsync(
         string botToken,
         string remoteChannelId,
-        int limit = 50,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(remoteChannelId))
-            return (false, [], "missing_channel_id");
+            return new RemoteChannelInfoResult(false, null, null, null, "missing_channel_id");
 
-        string url = $"conversations.history?channel={Uri.EscapeDataString(remoteChannelId)}&limit={Math.Clamp(limit, 1, 200)}";
-        using var doc = await GetApiAsync(botToken, url, ct).ConfigureAwait(false);
+        using var doc = await GetApiAsync(
+            botToken,
+            $"conversations.info?channel={Uri.EscapeDataString(remoteChannelId)}",
+            ct).ConfigureAwait(false);
 
         var root = doc.RootElement;
         if (!root.TryGetProperty("ok", out var okProp) || !okProp.GetBoolean())
-            return (false, [], root.TryGetProperty("error", out var e) ? e.GetString() : "unknown_error");
+            return new RemoteChannelInfoResult(false, null, null, null,
+                root.TryGetProperty("error", out var e) ? SanitizeSecrets(e.GetString(), botToken) : "unknown_error");
+
+        if (!root.TryGetProperty("channel", out var chObj) || chObj.ValueKind != JsonValueKind.Object)
+            return new RemoteChannelInfoResult(false, null, null, null, "missing_channel_info");
+
+        string? id = chObj.TryGetProperty("id", out var idP) ? idP.GetString() : null;
+        string? name = chObj.TryGetProperty("name", out var nP) ? nP.GetString() : null;
+        string? wsId = chObj.TryGetProperty("context_team_id", out var wsP) ? wsP.GetString() : null;
+        return new RemoteChannelInfoResult(true, id, name, wsId, null);
+    }
+
+    public async Task<RemoteHistoryPageResult> FetchRemoteHistoryPageAsync(
+        string botToken,
+        string remoteChannelId,
+        int limit = 100,
+        string? cursor = null,
+        string? oldestTs = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(remoteChannelId))
+            return new RemoteHistoryPageResult(false, [], null, false, "missing_channel_id");
+
+        var sb = new StringBuilder();
+        sb.Append($"conversations.history?channel={Uri.EscapeDataString(remoteChannelId)}&limit={Math.Clamp(limit, 1, 200)}");
+        if (!string.IsNullOrWhiteSpace(cursor))
+            sb.Append($"&cursor={Uri.EscapeDataString(cursor)}");
+        if (!string.IsNullOrWhiteSpace(oldestTs))
+            sb.Append($"&oldest={Uri.EscapeDataString(oldestTs)}");
+
+        using var doc = await GetApiAsync(botToken, sb.ToString(), ct).ConfigureAwait(false);
+
+        var root = doc.RootElement;
+        if (!root.TryGetProperty("ok", out var okProp) || !okProp.GetBoolean())
+            return new RemoteHistoryPageResult(false, [], null, false,
+                root.TryGetProperty("error", out var e) ? SanitizeSecrets(e.GetString(), botToken) : "unknown_error");
 
         var list = new List<RemoteSlackMessage>();
         if (root.TryGetProperty("messages", out var arr) && arr.ValueKind == JsonValueKind.Array)
@@ -130,7 +185,29 @@ public sealed class SlackApiClient
                 list.Add(new RemoteSlackMessage(ts, user, text, createdUtc, threadTs));
             }
         }
-        return (true, list, null);
+
+        bool hasMore = root.TryGetProperty("has_more", out var hmP) && hmP.ValueKind == JsonValueKind.True;
+        string? nextCursor = null;
+        if (root.TryGetProperty("response_metadata", out var meta) &&
+            meta.ValueKind == JsonValueKind.Object &&
+            meta.TryGetProperty("next_cursor", out var ncP))
+        {
+            string? nc = ncP.GetString();
+            if (!string.IsNullOrWhiteSpace(nc))
+                nextCursor = nc;
+        }
+        hasMore = hasMore && !string.IsNullOrWhiteSpace(nextCursor);
+        return new RemoteHistoryPageResult(true, list, nextCursor, hasMore, null);
+    }
+
+    public async Task<(bool Ok, IReadOnlyList<RemoteSlackMessage> Messages, string? Error)> FetchRemoteHistoryAsync(
+        string botToken,
+        string remoteChannelId,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        var page = await FetchRemoteHistoryPageAsync(botToken, remoteChannelId, limit, ct: ct).ConfigureAwait(false);
+        return (page.Ok, page.Messages, page.Error);
     }
 
     public async Task<SlackApiPostResult> PostRemoteMessageAsync(
@@ -156,7 +233,11 @@ public sealed class SlackApiClient
         bool ok = root.TryGetProperty("ok", out var okProp) && okProp.GetBoolean();
         string? ts = root.TryGetProperty("ts", out var tsP) ? tsP.GetString() : null;
         string? ch = root.TryGetProperty("channel", out var chP) ? chP.GetString() : remoteChannelId;
-        string? err = root.TryGetProperty("error", out var eP) ? eP.GetString() : null;
+        string? err = root.TryGetProperty("error", out var eP) ? SanitizeSecrets(eP.GetString(), botToken) : null;
+
+        if (ok && string.IsNullOrWhiteSpace(ts))
+            return new SlackApiPostResult(false, null, ch, "missing_remote_ts");
+
         return new SlackApiPostResult(ok, ts, ch, err);
     }
 
@@ -167,7 +248,7 @@ public sealed class SlackApiClient
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new HttpRequestException($"Slack API HTTP {(int)resp.StatusCode}: {body}");
+            throw new HttpRequestException(SanitizeSecrets($"Slack API HTTP {(int)resp.StatusCode}: {body}", botToken));
         return JsonDocument.Parse(body);
     }
 
@@ -181,7 +262,7 @@ public sealed class SlackApiClient
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new HttpRequestException($"Slack API HTTP {(int)resp.StatusCode}: {body}");
+            throw new HttpRequestException(SanitizeSecrets($"Slack API HTTP {(int)resp.StatusCode}: {body}", botToken));
         return JsonDocument.Parse(body);
     }
 
