@@ -1024,6 +1024,18 @@ internal sealed class MainForm : Form
             SetStatus("Non connesso.");
             return false;
         }
+        try
+        {
+            DownloadPathGuard.ValidateDownloadRequest(entries, _localDirectory);
+        }
+        catch (Exception ex)
+        {
+            AddLog(LogLevel.Error, $"Download bloccato per percorso non sicuro: {ex.Message}");
+            SetStatus("Percorso download non sicuro.");
+            if (!SuppressMessageBoxes)
+                MessageBox.Show(this, ex.Message, "Download SFTP bloccato", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
         long totalBytes = entries.Sum(e => e.IsDirectory ? 0L : e.Length);
         string label = entries.Length == 1 ? entries[0].Name : $"{entries.Length} elementi";
         var item = new TransferQueueItem
@@ -1089,7 +1101,10 @@ internal sealed class MainForm : Form
             if (item.Direction == TransferDirection.Upload)
                 await _session.UploadAsync(item.LocalPaths, item.RemoteDirectory, OnProgress, cts.Token).ConfigureAwait(false);
             else
+            {
+                DownloadPathGuard.ValidateDownloadRequest(item.RemoteEntries, item.LocalDirectory);
                 await _session.DownloadAsync(item.RemoteEntries, item.LocalDirectory, OnProgress, cts.Token).ConfigureAwait(false);
+            }
 
             item.State = TransferItemState.Completed;
             item.Detail = "Completato";

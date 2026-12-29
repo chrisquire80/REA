@@ -10,6 +10,7 @@ public sealed class SftpSessionService : IDisposable
     private PrivateKeyFile? _privateKeyFile;
 
     internal Action<string>? BeforeRemoteRenameForTest { get; set; }
+    internal Action<string, string>? BeforeDownloadPromoteForTest { get; set; }
 
     public bool IsConnected => _client?.IsConnected == true;
     public string? ServerVersion => _client?.ConnectionInfo.ServerVersion;
@@ -52,8 +53,9 @@ public sealed class SftpSessionService : IDisposable
     public Task<IReadOnlyList<RemoteFileEntry>> ListDirectoryAsync(string path) => Task.Run<IReadOnlyList<RemoteFileEntry>>(() =>
     {
         var client = RequireClient();
-        return client.ListDirectory(NormalizeRemote(path))
-            .Where(item => item.Name is not "." and not "..")
+        string parentNorm = NormalizeRemote(path);
+        return client.ListDirectory(parentNorm)
+            .Where(item => DownloadPathGuard.IsProtocolSafeEntryName(item.Name) && IsDirectRemoteChild(parentNorm, item.FullName))
             .Select(item => new RemoteFileEntry(item.Name, item.FullName, item.Attributes.IsDirectory,
                 item.Attributes.Size > long.MaxValue ? long.MaxValue : (long)item.Attributes.Size, item.LastWriteTime))
             .OrderByDescending(item => item.IsDirectory)
@@ -87,13 +89,22 @@ public sealed class SftpSessionService : IDisposable
     {
         var client = RequireClient();
         ct.ThrowIfCancellationRequested();
-        string targetDirectory = Path.GetFullPath(localDirectory);
-        Directory.CreateDirectory(targetDirectory);
-        foreach (var entry in entries)
+        var list = entries.ToList();
+        var root = DownloadPathGuard.ResolveAuthorizedRoot(localDirectory);
+
+        // Pre-validate every requested entry BEFORE starting any download or creating subdirectories.
+        var validated = new List<(RemoteFileEntry Entry, string LocalTarget)>(list.Count);
+        foreach (var entry in list)
         {
             ct.ThrowIfCancellationRequested();
-            string destination = Path.Combine(targetDirectory, entry.Name);
-            DownloadPath(client, entry.FullPath, destination, progress, ct);
+            string destination = DownloadPathGuard.ResolveSafeDestination(root, root.FullPath, entry.Name);
+            validated.Add((entry, destination));
+        }
+
+        foreach (var (entry, destination) in validated)
+        {
+            ct.ThrowIfCancellationRequested();
+            DownloadPath(client, entry.FullPath, root, destination, progress, ct, BeforeDownloadPromoteForTest);
         }
     }, ct);
 
@@ -208,33 +219,70 @@ public sealed class SftpSessionService : IDisposable
         }
     }
 
-    private static void DownloadPath(SftpClient client, string remotePath, string localPath, Action<string, ulong>? progress, CancellationToken ct)
+    private static void DownloadPath(
+        SftpClient client,
+        string remotePath,
+        AuthorizedDownloadRoot root,
+        string localPath,
+        Action<string, ulong>? progress,
+        CancellationToken ct,
+        Action<string, string>? beforePromote)
     {
         ct.ThrowIfCancellationRequested();
+        DownloadPathGuard.VerifyPathChainSafe(root, localPath, allowEqualToRoot: false);
+
         var attributes = client.GetAttributes(remotePath);
+        if (attributes.IsSymbolicLink)
+            throw new InvalidDataException($"Collegamento simbolico remoto SFTP bloccato: {remotePath}");
+
         if (attributes.IsDirectory)
         {
-            Directory.CreateDirectory(localPath);
-            foreach (var child in client.ListDirectory(remotePath).Where(item => item.Name is not "." and not ".."))
+            string parentRemoteNorm = NormalizeRemote(remotePath);
+            var children = client.ListDirectory(parentRemoteNorm)
+                .Where(item => item.Name is not "." and not "..")
+                .ToList();
+
+            // Pre-validate EVERY child (both remote containment and local safe name/path) BEFORE creating localPath or downloading anything.
+            var validatedChildren = new List<(string RemoteFullPath, string LocalTarget)>(children.Count);
+            foreach (var child in children)
             {
                 ct.ThrowIfCancellationRequested();
-                DownloadPath(client, child.FullName, Path.Combine(localPath, child.Name), progress, ct);
+                if (!IsDirectRemoteChild(parentRemoteNorm, child.FullName))
+                    throw new InvalidDataException($"Voce remota SFTP fuori dalla cartella padre ('{child.FullName}' fuori da '{parentRemoteNorm}').");
+                string childLocal = DownloadPathGuard.ResolveSafeDestination(root, localPath, child.Name);
+                validatedChildren.Add((child.FullName, childLocal));
+            }
+
+            DownloadPathGuard.EnsureSafeDirectory(root, localPath);
+            foreach (var (childRemote, childLocal) in validatedChildren)
+            {
+                ct.ThrowIfCancellationRequested();
+                DownloadPath(client, childRemote, root, childLocal, progress, ct, beforePromote);
             }
             return;
         }
 
-        if (File.Exists(localPath))
+        if (DownloadPathGuard.PathExistsOrIsReparsePoint(localPath))
+        {
+            if (DownloadPathGuard.IsReparsePoint(localPath))
+                throw new InvalidDataException($"Destinazione locale è un link/junction: {localPath}");
             throw new IOException($"Il file locale esiste già e non è stato sovrascritto: {localPath}");
-        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        }
+
+        string parentDir = Path.GetDirectoryName(localPath)
+            ?? throw new InvalidDataException($"Cartella genitore non valida per: {localPath}");
+        DownloadPathGuard.EnsureSafeDirectory(root, parentDir);
 
         string fileName = Path.GetFileName(localPath);
-        string stagingPath = $"{localPath}.norea-{Guid.NewGuid():N}.part";
+        string stagingPath = DownloadPathGuard.CreateSafeStagingPath(root, localPath);
+        bool createdStaging = false;
         bool committed = false;
         try
         {
             using (var remote = client.OpenRead(remotePath))
             using (var output = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 64, FileOptions.SequentialScan))
             {
+                createdStaging = true;
                 byte[] buffer = new byte[64 * 1024];
                 ulong total = 0;
                 int read;
@@ -249,6 +297,9 @@ public sealed class SftpSessionService : IDisposable
             }
 
             ct.ThrowIfCancellationRequested();
+            beforePromote?.Invoke(stagingPath, localPath);
+            DownloadPathGuard.VerifySafeBeforePromote(root, stagingPath, localPath);
+
             try
             {
                 File.Move(stagingPath, localPath, overwrite: false);
@@ -261,7 +312,7 @@ public sealed class SftpSessionService : IDisposable
         }
         finally
         {
-            if (!committed && File.Exists(stagingPath))
+            if (!committed && createdStaging && File.Exists(stagingPath) && !DownloadPathGuard.IsReparsePoint(stagingPath))
             {
                 try { File.Delete(stagingPath); } catch { }
             }
@@ -295,6 +346,27 @@ public sealed class SftpSessionService : IDisposable
         foreach (var child in client.ListDirectory(path).Where(item => item.Name is not "." and not ".."))
             DeletePath(client, child.FullName, child.Attributes.IsDirectory);
         client.DeleteDirectory(path);
+    }
+
+    private static bool IsDirectRemoteChild(string parentNormalized, string childFullName)
+    {
+        if (string.IsNullOrWhiteSpace(childFullName))
+            return false;
+        string raw = childFullName.Replace('\\', '/');
+        if (raw.Contains("/../", StringComparison.Ordinal) || raw.EndsWith("/..", StringComparison.Ordinal) ||
+            raw.Contains("/./", StringComparison.Ordinal) || raw.EndsWith("/.", StringComparison.Ordinal))
+            return false;
+
+        string childNorm = NormalizeRemote(childFullName);
+        if (string.Equals(childNorm, parentNormalized, StringComparison.Ordinal))
+            return false;
+        string parentPrefix = parentNormalized == "/" ? "/" : parentNormalized + "/";
+        if (!childNorm.StartsWith(parentPrefix, StringComparison.Ordinal))
+            return false;
+
+        // Must be a DIRECT child (no extra '/' inside the relative segment)
+        string relative = childNorm[parentPrefix.Length..];
+        return relative.Length > 0 && !relative.Contains('/');
     }
 
     public static string NormalizeRemote(string path)
