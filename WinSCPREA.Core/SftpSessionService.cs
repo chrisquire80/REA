@@ -274,47 +274,41 @@ public sealed class SftpSessionService : IDisposable
         DownloadPathGuard.EnsureSafeDirectory(root, parentDir);
 
         string fileName = Path.GetFileName(localPath);
-        string stagingPath = DownloadPathGuard.CreateSafeStagingPath(root, localPath);
-        bool createdStaging = false;
+        // Pin EVERY directory from root to parentDir without FILE_SHARE_DELETE so no junction/rename swap can occur mid-transfer!
+        using var pinnedParent = DownloadPathGuard.PinDirectoryChain(root, parentDir);
+        var stagingHandle = DownloadPathGuard.OpenPinnedStagingFile(root, pinnedParent, fileName, out string stagingPath);
         bool committed = false;
-        try
+        using (var output = new FileStream(stagingHandle, FileAccess.Write, 64 * 1024, isAsync: false))
         {
-            using (var remote = client.OpenRead(remotePath))
-            using (var output = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 64, FileOptions.SequentialScan))
-            {
-                createdStaging = true;
-                byte[] buffer = new byte[64 * 1024];
-                ulong total = 0;
-                int read;
-                while ((read = remote.Read(buffer, 0, buffer.Length)) > 0)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    output.Write(buffer, 0, read);
-                    total += (ulong)read;
-                    progress?.Invoke(fileName, total);
-                }
-                output.Flush();
-            }
-
-            ct.ThrowIfCancellationRequested();
-            beforePromote?.Invoke(stagingPath, localPath);
-            DownloadPathGuard.VerifySafeBeforePromote(root, stagingPath, localPath);
-
             try
             {
-                File.Move(stagingPath, localPath, overwrite: false);
+                using (var remote = client.OpenRead(remotePath))
+                {
+                    byte[] buffer = new byte[64 * 1024];
+                    ulong total = 0;
+                    int read;
+                    while ((read = remote.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        output.Write(buffer, 0, read);
+                        total += (ulong)read;
+                        progress?.Invoke(fileName, total);
+                    }
+                    output.Flush(flushToDisk: true);
+                }
+
+                ct.ThrowIfCancellationRequested();
+                beforePromote?.Invoke(stagingPath, localPath);
+
+                // Atomic handle-relative rename (ReplaceIfExists = false) while parent & staging handles remain pinned!
+                DownloadPathGuard.PromotePinnedStagingHandle(root, pinnedParent, stagingHandle, fileName, localPath);
                 committed = true;
             }
-            catch (IOException) when (File.Exists(localPath))
+            finally
             {
-                throw new IOException($"Il file locale esiste già e non è stato sovrascritto: {localPath}");
-            }
-        }
-        finally
-        {
-            if (!committed && createdStaging && File.Exists(stagingPath) && !DownloadPathGuard.IsReparsePoint(stagingPath))
-            {
-                try { File.Delete(stagingPath); } catch { }
+                // Delete strictly by open exclusive handle (FileDispositionInfo), NEVER by path!
+                if (!committed)
+                    DownloadPathGuard.MarkHandleDeleteOnClose(stagingHandle);
             }
         }
     }

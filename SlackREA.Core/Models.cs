@@ -126,7 +126,7 @@ public sealed record SlackSearchHit(SlackChannel Channel, SlackMessage Message, 
 
 public sealed record RemoteSlackChannel(string Id, string Name, bool IsPrivate, string Topic);
 
-public sealed record RemoteSlackMessage(string Ts, string User, string Text, DateTime CreatedUtc, string? ThreadTs = null);
+public sealed record RemoteSlackMessage(string Ts, string User, string Text, DateTime CreatedUtc, string? ThreadTs = null, string? ClientMessageId = null);
 
 public sealed record SlackAuthTestResult(bool Ok, string? Team, string? User, string? Error, string? TeamId = null);
 

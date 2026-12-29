@@ -119,7 +119,7 @@ public static class SlackSyncCoordinator
 
         try
         {
-            var res = await api.PostRemoteMessageAsync(token, targetRemoteId, trimmedText, threadTs, ct).ConfigureAwait(false);
+            var res = await api.PostRemoteMessageAsync(token, targetRemoteId, trimmedText, threadTs, pending.ClientMessageId, ct).ConfigureAwait(false);
             if (res.Ok && !string.IsNullOrWhiteSpace(res.Ts))
             {
                 string confirmedChannel = string.IsNullOrWhiteSpace(res.ChannelId) ? targetRemoteId : res.ChannelId.Trim();
@@ -174,11 +174,27 @@ public static class SlackSyncCoordinator
                 return new RemoteSendOutcome(false, MessageDeliveryState.Uncertain, msg, $"Esito incerto (riconciliazione non riuscita: {err})");
             }
 
-            // Match by text and timestamp proximity (within 10 minutes of local creation)
+            // STRICT reconciliation: match EXCLUSIVELY by unique ClientMessageId (never by text/time heuristics!).
+            if (string.IsNullOrWhiteSpace(msg.ClientMessageId))
+            {
+                return new RemoteSendOutcome(
+                    false,
+                    MessageDeliveryState.Uncertain,
+                    msg,
+                    "Esito incerto: identificativo univoco del messaggio mancante, impossibile riconciliare automaticamente.");
+            }
+
+            string targetClientId = msg.ClientMessageId.Trim();
+            var existingClaimedTs = store.GetChannelMessages(msg.ChannelId)
+                .Where(m => !string.IsNullOrWhiteSpace(m.RemoteTs) && !string.Equals(m.Id, msg.Id, StringComparison.OrdinalIgnoreCase))
+                .Select(m => m.RemoteTs!.Trim())
+                .ToHashSet(StringComparer.Ordinal);
+
             var match = page.Messages
                 .Where(rm => !string.IsNullOrWhiteSpace(rm.Ts) &&
-                             string.Equals(rm.Text.Trim(), msg.Text.Trim(), StringComparison.Ordinal) &&
-                             Math.Abs((rm.CreatedUtc - msg.CreatedUtc).TotalMinutes) <= 10)
+                             !existingClaimedTs.Contains(rm.Ts.Trim()) &&
+                             !string.IsNullOrWhiteSpace(rm.ClientMessageId) &&
+                             string.Equals(rm.ClientMessageId.Trim(), targetClientId, StringComparison.Ordinal))
                 .OrderByDescending(rm => rm.CreatedUtc)
                 .FirstOrDefault();
 
@@ -192,7 +208,7 @@ public static class SlackSyncCoordinator
                 false,
                 MessageDeliveryState.Uncertain,
                 msg,
-                "Esito incerto: messaggio non ancora confermato nello storico remoto. Verifica prima di ritentare.");
+                "Esito incerto: nessuna corrispondenza univoca (client_msg_id) trovata nello storico remoto. Verifica prima di ritentare.");
         }
         catch (Exception ex)
         {

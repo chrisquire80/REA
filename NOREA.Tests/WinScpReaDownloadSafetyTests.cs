@@ -709,4 +709,60 @@ if __name__ == "__main__":
             try { Directory.Delete(temp, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task Download_PinnedHandles_PreventConcurrentParentOrStagingSwapDuringTransfer()
+    {
+        using var fx = new LocalSftpFixture();
+        string remoteSub = Path.Combine(fx.RemoteRoot, "pinned_sub");
+        Directory.CreateDirectory(remoteSub);
+        File.WriteAllText(Path.Combine(remoteSub, "payload.bin"), "HANDLE-PINNED-SAFE-CONTENT");
+
+        string localSub = Path.Combine(fx.LocalDownloadDir, "pinned_sub");
+        string localSubMoved = Path.Combine(fx.LocalDownloadDir, "pinned_sub_swapped");
+        bool parentSwapBlocked = false;
+        bool stagingDeleteBlocked = false;
+
+        using var sftp = await fx.ConnectAsync();
+        try
+        {
+            sftp.BeforeDownloadPromoteForTest = (stagingPath, _) =>
+            {
+                // 1. Attempt to rename/swap the parent directory while download holds its handle
+                try
+                {
+                    Directory.Move(localSub, localSubMoved);
+                }
+                catch (IOException)
+                {
+                    parentSwapBlocked = true;
+                }
+
+                // 2. Attempt to delete/replace the staging .part file while download holds its handle
+                try
+                {
+                    File.Delete(stagingPath);
+                }
+                catch (IOException)
+                {
+                    stagingDeleteBlocked = true;
+                }
+
+                throw new OperationCanceledException("Abort after verifying handle pins");
+            };
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                sftp.DownloadAsync([new RemoteFileEntry("pinned_sub", "/pinned_sub", true, 0, DateTime.UtcNow)], fx.LocalDownloadDir));
+        }
+        finally
+        {
+            sftp.BeforeDownloadPromoteForTest = null;
+        }
+
+        Assert.True(parentSwapBlocked, "La directory genitore pinnata deve bloccare rinomina/sostituzione concorrente.");
+        Assert.True(stagingDeleteBlocked, "Il file di staging .part pinnato deve bloccare eliminazione/sostituzione concorrente.");
+        Assert.False(Directory.Exists(localSubMoved));
+        Assert.Empty(Directory.GetFiles(fx.LocalDownloadDir, "*.part", SearchOption.AllDirectories));
+        fx.AssertSentinelIntact();
+    }
 }
