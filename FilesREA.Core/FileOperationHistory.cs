@@ -19,7 +19,11 @@ public sealed record FileOperationStep(
     long? TargetSizeBytes = null,
     DateTime? TargetLastWriteUtc = null,
     string? TargetSha256 = null,
-    string? SourceSha256 = null);
+    string? SourceSha256 = null,
+    uint? TargetVolumeSerial = null,
+    ulong? TargetFileIndex = null,
+    uint? SourceVolumeSerial = null,
+    ulong? SourceFileIndex = null);
 
 public sealed record FileOperationRecord(
     FileOperationKind Kind,
@@ -31,11 +35,16 @@ public sealed record UndoResult(
     bool Success,
     string Message,
     int RevertedCount,
-    IReadOnlyList<string>? RecoveryNotes = null);
+    IReadOnlyList<string>? RecoveryNotes = null,
+    IReadOnlyList<FileOperationOutcome>? SucceededSteps = null,
+    IReadOnlyList<FileOperationOutcome>? FailedSteps = null,
+    IReadOnlyList<FileOperationOutcome>? CancelledSteps = null,
+    bool IsPartial = false);
 
 /// <summary>
 /// Cronologia in memoria delle operazioni reversibili su file e cartelle (fino a 50 voci).
-/// Include controlli su collisioni, file modificati nel frattempo e note di recupero se il rollback fallisce.
+/// Include controlli su collisioni, identità fisica, hash SHA-256 obbligatorio per gli Undo distruttivi,
+/// gestione esiti parziali e note di recupero se il rollback fallisce.
 /// </summary>
 public sealed class FileOperationHistory
 {
@@ -50,6 +59,124 @@ public sealed class FileOperationHistory
     public string? PeekDescription() =>
         _stack.Count > 0 ? _stack[^1].Description : null;
 
+    public bool CanSafelyUndoNext(out string? blockReason)
+    {
+        blockReason = null;
+        if (_stack.Count == 0)
+        {
+            blockReason = "Nessuna operazione da annullare.";
+            return false;
+        }
+
+        var rec = _stack[^1];
+        if (rec.Kind == FileOperationKind.Copy)
+        {
+            foreach (var s in rec.Steps)
+            {
+                if (string.IsNullOrEmpty(s.TargetSha256) || string.IsNullOrEmpty(s.SourceSha256))
+                {
+                    blockReason = $"Undo distruttivo disabilitato: hash SHA-256 mancante per '{Path.GetFileName(s.TargetPath)}'.";
+                    return false;
+                }
+            }
+        }
+        else if (rec.Kind == FileOperationKind.CreateFile)
+        {
+            foreach (var s in rec.Steps)
+            {
+                if (string.IsNullOrEmpty(s.TargetSha256))
+                {
+                    blockReason = $"Undo distruttivo disabilitato: hash SHA-256 mancante per '{Path.GetFileName(s.TargetPath)}'.";
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public static FileOperationStep CreateVerifiedCopyStep(string sourcePath, string targetPath)
+    {
+        string fullSrc = Path.GetFullPath(sourcePath);
+        string fullDst = Path.GetFullPath(targetPath);
+
+        long? dstSize = null;
+        DateTime? dstMtime = null;
+        if (File.Exists(fullDst))
+        {
+            var fi = new FileInfo(fullDst);
+            dstSize = fi.Length;
+            dstMtime = fi.LastWriteTimeUtc;
+        }
+
+        string? dstHash = null;
+        string? srcHash = null;
+        try { dstHash = ComputeContentSha256(fullDst); } catch { dstHash = null; }
+        try { srcHash = ComputeContentSha256(fullSrc); } catch { srcHash = null; }
+
+        uint? dstVol = null;
+        ulong? dstIdx = null;
+        if (FileIdentityHelper.TryGetPhysicalIdentity(fullDst, out var dId, followLinks: false))
+        {
+            dstVol = dId.VolumeSerialNumber;
+            dstIdx = dId.FileIndex;
+        }
+
+        uint? srcVol = null;
+        ulong? srcIdx = null;
+        if (FileIdentityHelper.TryGetPhysicalIdentity(fullSrc, out var sId, followLinks: false))
+        {
+            srcVol = sId.VolumeSerialNumber;
+            srcIdx = sId.FileIndex;
+        }
+
+        return new FileOperationStep(
+            fullSrc,
+            fullDst,
+            dstSize,
+            dstMtime,
+            dstHash,
+            srcHash,
+            dstVol,
+            dstIdx,
+            srcVol,
+            srcIdx);
+    }
+
+    public static FileOperationStep CreateVerifiedCreateFileStep(string targetPath)
+    {
+        string fullDst = Path.GetFullPath(targetPath);
+        long? dstSize = null;
+        DateTime? dstMtime = null;
+        if (File.Exists(fullDst))
+        {
+            var fi = new FileInfo(fullDst);
+            dstSize = fi.Length;
+            dstMtime = fi.LastWriteTimeUtc;
+        }
+
+        string? dstHash = null;
+        try { dstHash = ComputeContentSha256(fullDst); } catch { dstHash = null; }
+
+        uint? dstVol = null;
+        ulong? dstIdx = null;
+        if (FileIdentityHelper.TryGetPhysicalIdentity(fullDst, out var dId, followLinks: false))
+        {
+            dstVol = dId.VolumeSerialNumber;
+            dstIdx = dId.FileIndex;
+        }
+
+        return new FileOperationStep(
+            "",
+            fullDst,
+            dstSize,
+            dstMtime,
+            dstHash,
+            null,
+            dstVol,
+            dstIdx);
+    }
+
     public void Record(FileOperationRecord record)
     {
         ArgumentNullException.ThrowIfNull(record);
@@ -62,26 +189,33 @@ public sealed class FileOperationHistory
 
     public void Clear() => _stack.Clear();
 
-    public UndoResult UndoLast(FileTagStore? tagStore = null)
+    public UndoResult UndoLast(FileTagStore? tagStore = null, CancellationToken ct = default)
     {
         if (_stack.Count == 0)
             return new UndoResult(false, "Nessuna operazione da annullare.", 0);
 
-        var rec = _stack[^1];
+        int topIdx = _stack.Count - 1;
+        var rec = _stack[topIdx];
         try
         {
-            UndoResult result = rec.Kind switch
+            (UndoResult result, List<FileOperationStep>? remainingSteps) = rec.Kind switch
             {
-                FileOperationKind.Rename or FileOperationKind.BulkRename => UndoRenames(rec, tagStore),
-                FileOperationKind.Move => UndoMoves(rec, tagStore),
-                FileOperationKind.Copy => UndoCopies(rec),
-                FileOperationKind.CreateFolder => UndoCreateFolders(rec),
-                FileOperationKind.CreateFile => UndoCreateFiles(rec),
-                _ => new UndoResult(false, $"Tipo operazione non supportato: {rec.Kind}", 0)
+                FileOperationKind.Rename or FileOperationKind.BulkRename => (UndoRenames(rec, tagStore), null),
+                FileOperationKind.Move => UndoMoves(rec, tagStore, ct),
+                FileOperationKind.Copy => UndoCopies(rec, ct),
+                FileOperationKind.CreateFolder => UndoCreateFolders(rec, ct),
+                FileOperationKind.CreateFile => UndoCreateFiles(rec, ct),
+                _ => (new UndoResult(false, $"Tipo operazione non supportato: {rec.Kind}", 0), null)
             };
 
             if (result.Success)
-                _stack.RemoveAt(_stack.Count - 1);
+            {
+                _stack.RemoveAt(topIdx);
+            }
+            else if (result.IsPartial && remainingSteps is { Count: > 0 })
+            {
+                _stack[topIdx] = rec with { Steps = remainingSteps };
+            }
 
             return result;
         }
@@ -178,31 +312,61 @@ public sealed class FileOperationHistory
         return new UndoResult(true, $"Annullato: {rec.Description}", tempMoves.Count);
     }
 
-    private static UndoResult UndoMoves(FileOperationRecord rec, FileTagStore? tagStore)
+    private static (UndoResult Result, List<FileOperationStep>? Remaining) UndoMoves(
+        FileOperationRecord rec,
+        FileTagStore? tagStore,
+        CancellationToken ct)
     {
-        int reverted = 0;
+        var succeeded = new List<FileOperationOutcome>();
+        var failed = new List<FileOperationOutcome>();
+        var cancelled = new List<FileOperationOutcome>();
+        var remaining = new List<FileOperationStep>();
+
         for (int i = rec.Steps.Count - 1; i >= 0; i--)
         {
             var s = rec.Steps[i];
+            if (ct.IsCancellationRequested)
+            {
+                cancelled.Add(new FileOperationOutcome(s.SourcePath, s.TargetPath, FileStepStatus.Cancelled, "Operazione annullata dall'utente."));
+                remaining.Add(s);
+                continue;
+            }
+
             string src = Path.GetFullPath(s.SourcePath);
             string dst = Path.GetFullPath(s.TargetPath);
             if (!File.Exists(dst) && !Directory.Exists(dst))
-                return new UndoResult(false, $"Elemento spostato non trovato: {Path.GetFileName(dst)}", reverted);
+            {
+                failed.Add(new FileOperationOutcome(src, dst, FileStepStatus.Failed, $"Elemento spostato non trovato: {Path.GetFileName(dst)}"));
+                remaining.Add(s);
+                continue;
+            }
             if ((File.Exists(src) || Directory.Exists(src)) && !string.Equals(src, dst, StringComparison.OrdinalIgnoreCase))
-                return new UndoResult(false, $"Impossibile ripristinare '{Path.GetFileName(src)}': percorso già occupato.", reverted);
+            {
+                failed.Add(new FileOperationOutcome(src, dst, FileStepStatus.Failed, $"Percorso originale già occupato: {Path.GetFileName(src)}"));
+                remaining.Add(s);
+                continue;
+            }
 
-            string? parent = Path.GetDirectoryName(src);
-            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            try
+            {
+                string? parent = Path.GetDirectoryName(src);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
 
-            bool isDir = Directory.Exists(dst);
-            MovePath(dst, src, isDir);
-            tagStore?.UpdateMovedPath(dst, src);
-            reverted++;
+                bool isDir = Directory.Exists(dst);
+                MovePath(dst, src, isDir);
+                tagStore?.UpdateMovedPath(dst, src);
+                succeeded.Add(new FileOperationOutcome(src, dst, FileStepStatus.Succeeded));
+            }
+            catch (Exception ex)
+            {
+                failed.Add(new FileOperationOutcome(src, dst, FileStepStatus.Failed, ex.Message));
+                remaining.Add(s);
+            }
         }
-        return new UndoResult(true, $"Annullato: {rec.Description}", reverted);
-    }
 
-    private const string EmptyFileSha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        remaining.Reverse();
+        return BuildBatchUndoResult(rec.Description, succeeded, failed, cancelled, remaining);
+    }
 
     public static string ComputeContentSha256(string path)
     {
@@ -220,6 +384,9 @@ public sealed class FileOperationHistory
 
         foreach (var (entryFull, rel) in entries)
         {
+            if (FileIdentityHelper.IsReparsePoint(entryFull))
+                throw new InvalidOperationException($"Collegamento o junction non supportato nel calcolo SHA-256: {entryFull}");
+
             if (Directory.Exists(entryFull))
             {
                 hasher.AppendData(Encoding.UTF8.GetBytes($"D|{rel}\n"));
@@ -234,96 +401,356 @@ public sealed class FileOperationHistory
         return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
     }
 
-    private static UndoResult UndoCopies(FileOperationRecord rec)
+    private static (UndoResult Result, List<FileOperationStep>? Remaining) UndoCopies(
+        FileOperationRecord rec,
+        CancellationToken ct)
     {
-        // Pre-check EVERY copied target AND its surviving source via SHA-256 before deleting anything
-        foreach (var s in rec.Steps)
-        {
-            string copied = Path.GetFullPath(s.TargetPath);
-            bool targetExists = File.Exists(copied) || Directory.Exists(copied);
-            if (!targetExists) continue;
+        var succeeded = new List<FileOperationOutcome>();
+        var failed = new List<FileOperationOutcome>();
+        var cancelled = new List<FileOperationOutcome>();
+        var remaining = new List<FileOperationStep>();
 
-            if (File.Exists(copied) && IsFileModifiedSince(copied, s.TargetSizeBytes, s.TargetLastWriteUtc))
-                return new UndoResult(false, $"File copiato modificato nel frattempo — annullamento bloccato per evitare perdita dati: {Path.GetFileName(copied)}", 0);
-
-            if (!string.IsNullOrEmpty(s.TargetSha256))
-            {
-                string liveTargetHash = ComputeContentSha256(copied);
-                if (!string.Equals(liveTargetHash, s.TargetSha256, StringComparison.OrdinalIgnoreCase))
-                    return new UndoResult(false, $"Contenuto della copia modificato (SHA-256 diverso) — annullamento bloccato: {Path.GetFileName(copied)}", 0);
-            }
-
-            if (!string.IsNullOrWhiteSpace(s.SourcePath))
-            {
-                string source = Path.GetFullPath(s.SourcePath);
-                if (!File.Exists(source) && !Directory.Exists(source))
-                    return new UndoResult(false, $"Copia originale superstite mancante — impossibile annullare la copia di '{Path.GetFileName(copied)}'.", 0);
-
-                string? expectedSurvivorHash = s.SourceSha256 ?? s.TargetSha256;
-                if (!string.IsNullOrEmpty(expectedSurvivorHash))
-                {
-                    string liveSurvivorHash = ComputeContentSha256(source);
-                    if (!string.Equals(liveSurvivorHash, expectedSurvivorHash, StringComparison.OrdinalIgnoreCase))
-                        return new UndoResult(false, $"Copia originale superstite modificata (SHA-256 diverso) — annullamento bloccato: {Path.GetFileName(source)}", 0);
-                }
-            }
-        }
-
-        int reverted = 0;
-        for (int i = rec.Steps.Count - 1; i >= 0; i--)
-        {
-            string copied = Path.GetFullPath(rec.Steps[i].TargetPath);
-            if (Directory.Exists(copied))
-            {
-                Directory.Delete(copied, recursive: true);
-                reverted++;
-            }
-            else if (File.Exists(copied))
-            {
-                File.Delete(copied);
-                reverted++;
-            }
-        }
-        return new UndoResult(true, $"Annullato: {rec.Description}", reverted);
-    }
-
-    private static UndoResult UndoCreateFolders(FileOperationRecord rec)
-    {
-        int reverted = 0;
-        for (int i = rec.Steps.Count - 1; i >= 0; i--)
-        {
-            string dir = Path.GetFullPath(rec.Steps[i].TargetPath);
-            if (!Directory.Exists(dir)) continue;
-            if (Directory.EnumerateFileSystemEntries(dir).Any())
-                return new UndoResult(false, $"Impossibile rimuovere '{Path.GetFileName(dir)}': la cartella non è vuota.", reverted);
-
-            Directory.Delete(dir, recursive: false);
-            reverted++;
-        }
-        return new UndoResult(true, $"Annullato: {rec.Description}", reverted);
-    }
-
-    private static UndoResult UndoCreateFiles(FileOperationRecord rec)
-    {
-        int reverted = 0;
         for (int i = rec.Steps.Count - 1; i >= 0; i--)
         {
             var s = rec.Steps[i];
+            if (ct.IsCancellationRequested)
+            {
+                cancelled.Add(new FileOperationOutcome(s.SourcePath, s.TargetPath, FileStepStatus.Cancelled, "Operazione annullata dall'utente."));
+                remaining.Add(s);
+                continue;
+            }
+
+            string copied = Path.GetFullPath(s.TargetPath);
+            bool targetIsDir = Directory.Exists(copied);
+            bool targetIsFile = File.Exists(copied);
+            if (!targetIsDir && !targetIsFile)
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, copied, FileStepStatus.Failed, $"Elemento copiato non più presente: {Path.GetFileName(copied)}"));
+                remaining.Add(s);
+                continue;
+            }
+
+            // Destructive Undo requires verifiable SHA-256 hashes — NEVER delete blindly!
+            if (string.IsNullOrEmpty(s.TargetSha256))
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, copied, FileStepStatus.Failed,
+                    $"Undo distruttivo disabilitato: hash SHA-256 mancante per '{Path.GetFileName(copied)}'."));
+                remaining.Add(s);
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(s.SourcePath))
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, copied, FileStepStatus.Failed,
+                    $"Undo distruttivo disabilitato: percorso sorgente superstite non registrato per '{Path.GetFileName(copied)}'."));
+                remaining.Add(s);
+                continue;
+            }
+
+            string source = Path.GetFullPath(s.SourcePath);
+            if (string.IsNullOrEmpty(s.SourceSha256))
+            {
+                failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                    $"Undo distruttivo disabilitato: hash SHA-256 della copia originale mancante per '{Path.GetFileName(source)}'."));
+                remaining.Add(s);
+                continue;
+            }
+
+            if (FileIdentityHelper.IsReparsePoint(copied))
+            {
+                failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                    $"Elemento copiato è un link simbolico/junction — annullamento bloccato: {Path.GetFileName(copied)}"));
+                remaining.Add(s);
+                continue;
+            }
+
+            if (!File.Exists(source) && !Directory.Exists(source))
+            {
+                failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                    $"Copia originale superstite mancante — impossibile annullare la copia di '{Path.GetFileName(copied)}'."));
+                remaining.Add(s);
+                continue;
+            }
+
+            if (FileIdentityHelper.IsReparsePoint(source))
+            {
+                failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                    $"Copia originale è un link simbolico/junction — annullamento bloccato: {Path.GetFileName(source)}"));
+                remaining.Add(s);
+                continue;
+            }
+
+            // Physical identity verification for files (blocks hard links & swapped files)
+            if (targetIsFile)
+            {
+                if (!FileIdentityHelper.TryGetPhysicalIdentity(copied, out var targetId, followLinks: false))
+                {
+                    failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                        $"Impossibile verificare l'identità fisica della copia '{Path.GetFileName(copied)}'."));
+                    remaining.Add(s);
+                    continue;
+                }
+                if (s.TargetVolumeSerial.HasValue && s.TargetFileIndex.HasValue &&
+                    (targetId.VolumeSerialNumber != s.TargetVolumeSerial.Value || targetId.FileIndex != s.TargetFileIndex.Value))
+                {
+                    failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                        $"Identità fisica della copia cambiata dopo l'operazione — annullamento bloccato: {Path.GetFileName(copied)}"));
+                    remaining.Add(s);
+                    continue;
+                }
+
+                if (!FileIdentityHelper.TryGetPhysicalIdentity(source, out var sourceId, followLinks: false))
+                {
+                    failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                        $"Impossibile verificare l'identità fisica del file superstite '{Path.GetFileName(source)}'."));
+                    remaining.Add(s);
+                    continue;
+                }
+                if (targetId.MatchesSameFile(sourceId))
+                {
+                    failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                        $"Copia e sorgente puntano allo stesso file fisico (hard link) — annullamento bloccato: {Path.GetFileName(copied)}"));
+                    remaining.Add(s);
+                    continue;
+                }
+                if (s.SourceVolumeSerial.HasValue && s.SourceFileIndex.HasValue &&
+                    (sourceId.VolumeSerialNumber != s.SourceVolumeSerial.Value || sourceId.FileIndex != s.SourceFileIndex.Value))
+                {
+                    failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                        $"Identità fisica della copia superstite cambiata — annullamento bloccato: {Path.GetFileName(source)}"));
+                    remaining.Add(s);
+                    continue;
+                }
+
+                if (IsFileModifiedSince(copied, s.TargetSizeBytes, s.TargetLastWriteUtc))
+                {
+                    failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                        $"File copiato modificato nel frattempo — annullamento bloccato per evitare perdita dati: {Path.GetFileName(copied)}"));
+                    remaining.Add(s);
+                    continue;
+                }
+            }
+
+            try
+            {
+                string liveTargetHash = ComputeContentSha256(copied);
+                if (!string.Equals(liveTargetHash, s.TargetSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                        $"Contenuto della copia modificato (SHA-256 diverso) — annullamento bloccato: {Path.GetFileName(copied)}"));
+                    remaining.Add(s);
+                    continue;
+                }
+
+                string liveSurvivorHash = ComputeContentSha256(source);
+                if (!string.Equals(liveSurvivorHash, s.SourceSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed,
+                        $"Copia originale superstite modificata (SHA-256 diverso) — annullamento bloccato: {Path.GetFileName(source)}"));
+                    remaining.Add(s);
+                    continue;
+                }
+
+                if (targetIsDir)
+                    Directory.Delete(copied, recursive: true);
+                else
+                    File.Delete(copied);
+
+                succeeded.Add(new FileOperationOutcome(source, copied, FileStepStatus.Succeeded));
+            }
+            catch (Exception ex)
+            {
+                failed.Add(new FileOperationOutcome(source, copied, FileStepStatus.Failed, ex.Message));
+                remaining.Add(s);
+            }
+        }
+
+        remaining.Reverse();
+        return BuildBatchUndoResult(rec.Description, succeeded, failed, cancelled, remaining);
+    }
+
+    private static (UndoResult Result, List<FileOperationStep>? Remaining) UndoCreateFolders(
+        FileOperationRecord rec,
+        CancellationToken ct)
+    {
+        var succeeded = new List<FileOperationOutcome>();
+        var failed = new List<FileOperationOutcome>();
+        var cancelled = new List<FileOperationOutcome>();
+        var remaining = new List<FileOperationStep>();
+
+        for (int i = rec.Steps.Count - 1; i >= 0; i--)
+        {
+            var s = rec.Steps[i];
+            if (ct.IsCancellationRequested)
+            {
+                cancelled.Add(new FileOperationOutcome(s.SourcePath, s.TargetPath, FileStepStatus.Cancelled, "Operazione annullata dall'utente."));
+                remaining.Add(s);
+                continue;
+            }
+
+            string dir = Path.GetFullPath(s.TargetPath);
+            if (!Directory.Exists(dir)) continue;
+
+            if (FileIdentityHelper.IsReparsePoint(dir))
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, dir, FileStepStatus.Failed,
+                    $"Cartella è una junction/link simbolico — rimozione bloccata: {Path.GetFileName(dir)}"));
+                remaining.Add(s);
+                continue;
+            }
+
+            if (Directory.EnumerateFileSystemEntries(dir).Any())
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, dir, FileStepStatus.Failed,
+                    $"Impossibile rimuovere '{Path.GetFileName(dir)}': la cartella non è vuota."));
+                remaining.Add(s);
+                continue;
+            }
+
+            try
+            {
+                Directory.Delete(dir, recursive: false);
+                succeeded.Add(new FileOperationOutcome(s.SourcePath, dir, FileStepStatus.Succeeded));
+            }
+            catch (Exception ex)
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, dir, FileStepStatus.Failed, ex.Message));
+                remaining.Add(s);
+            }
+        }
+
+        remaining.Reverse();
+        return BuildBatchUndoResult(rec.Description, succeeded, failed, cancelled, remaining);
+    }
+
+    private static (UndoResult Result, List<FileOperationStep>? Remaining) UndoCreateFiles(
+        FileOperationRecord rec,
+        CancellationToken ct)
+    {
+        var succeeded = new List<FileOperationOutcome>();
+        var failed = new List<FileOperationOutcome>();
+        var cancelled = new List<FileOperationOutcome>();
+        var remaining = new List<FileOperationStep>();
+
+        for (int i = rec.Steps.Count - 1; i >= 0; i--)
+        {
+            var s = rec.Steps[i];
+            if (ct.IsCancellationRequested)
+            {
+                cancelled.Add(new FileOperationOutcome(s.SourcePath, s.TargetPath, FileStepStatus.Cancelled, "Operazione annullata dall'utente."));
+                remaining.Add(s);
+                continue;
+            }
+
             string file = Path.GetFullPath(s.TargetPath);
             if (!File.Exists(file)) continue;
+
+            if (string.IsNullOrEmpty(s.TargetSha256))
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, file, FileStepStatus.Failed,
+                    $"Undo distruttivo disabilitato: hash SHA-256 mancante per '{Path.GetFileName(file)}'."));
+                remaining.Add(s);
+                continue;
+            }
+
+            if (FileIdentityHelper.IsReparsePoint(file))
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, file, FileStepStatus.Failed,
+                    $"Il file è un link simbolico/reparse point — annullamento bloccato: {Path.GetFileName(file)}"));
+                remaining.Add(s);
+                continue;
+            }
+
+            if (!FileIdentityHelper.TryGetPhysicalIdentity(file, out var fileId, followLinks: false))
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, file, FileStepStatus.Failed,
+                    $"Impossibile verificare l'identità fisica di '{Path.GetFileName(file)}'."));
+                remaining.Add(s);
+                continue;
+            }
+
+            if (s.TargetVolumeSerial.HasValue && s.TargetFileIndex.HasValue &&
+                (fileId.VolumeSerialNumber != s.TargetVolumeSerial.Value || fileId.FileIndex != s.TargetFileIndex.Value))
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, file, FileStepStatus.Failed,
+                    $"Identità fisica cambiata dopo la creazione — annullamento bloccato: {Path.GetFileName(file)}"));
+                remaining.Add(s);
+                continue;
+            }
+
             var fi = new FileInfo(file);
-            if (fi.Length > 0 || IsFileModifiedSince(file, s.TargetSizeBytes, s.TargetLastWriteUtc))
-                return new UndoResult(false, $"Impossibile rimuovere '{fi.Name}': il file è stato modificato.", reverted);
+            if (IsFileModifiedSince(file, s.TargetSizeBytes, s.TargetLastWriteUtc))
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, file, FileStepStatus.Failed,
+                    $"Impossibile rimuovere '{fi.Name}': il file è stato modificato."));
+                remaining.Add(s);
+                continue;
+            }
 
-            string expectedHash = string.IsNullOrEmpty(s.TargetSha256) ? EmptyFileSha256 : s.TargetSha256;
-            string liveHash = FileExplorerService.ComputeSha256(file);
-            if (!string.Equals(liveHash, expectedHash, StringComparison.OrdinalIgnoreCase))
-                return new UndoResult(false, $"Impossibile rimuovere '{fi.Name}': contenuto modificato (SHA-256 diverso).", reverted);
+            try
+            {
+                string liveHash = FileExplorerService.ComputeSha256(file);
+                if (!string.Equals(liveHash, s.TargetSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    failed.Add(new FileOperationOutcome(s.SourcePath, file, FileStepStatus.Failed,
+                        $"Impossibile rimuovere '{fi.Name}': contenuto modificato (SHA-256 diverso)."));
+                    remaining.Add(s);
+                    continue;
+                }
 
-            File.Delete(file);
-            reverted++;
+                File.Delete(file);
+                succeeded.Add(new FileOperationOutcome(s.SourcePath, file, FileStepStatus.Succeeded));
+            }
+            catch (Exception ex)
+            {
+                failed.Add(new FileOperationOutcome(s.SourcePath, file, FileStepStatus.Failed, ex.Message));
+                remaining.Add(s);
+            }
         }
-        return new UndoResult(true, $"Annullato: {rec.Description}", reverted);
+
+        remaining.Reverse();
+        return BuildBatchUndoResult(rec.Description, succeeded, failed, cancelled, remaining);
+    }
+
+    private static (UndoResult Result, List<FileOperationStep>? Remaining) BuildBatchUndoResult(
+        string description,
+        List<FileOperationOutcome> succeeded,
+        List<FileOperationOutcome> failed,
+        List<FileOperationOutcome> cancelled,
+        List<FileOperationStep> remaining)
+    {
+        bool hasRemaining = remaining.Count > 0;
+        bool isPartial = succeeded.Count > 0 && hasRemaining;
+
+        if (!hasRemaining)
+        {
+            return (new UndoResult(
+                true,
+                $"Annullato: {description}",
+                succeeded.Count,
+                null,
+                succeeded,
+                failed,
+                cancelled,
+                false), null);
+        }
+
+        string? firstReason = failed.FirstOrDefault()?.Reason ?? cancelled.FirstOrDefault()?.Reason;
+        string cancelledPart = cancelled.Count > 0 ? $", {cancelled.Count} annullati" : "";
+        string reasonSuffix = string.IsNullOrWhiteSpace(firstReason) ? "" : $" — {firstReason}";
+        string msg = isPartial
+            ? $"Annullamento parziale: {succeeded.Count} ripristinati, {failed.Count} bloccati/falliti{cancelledPart}{reasonSuffix}"
+            : firstReason ?? $"Annullamento bloccato: 0 ripristinati, {failed.Count} bloccati/falliti{cancelledPart}.";
+
+        return (new UndoResult(
+            false,
+            msg,
+            succeeded.Count,
+            null,
+            succeeded,
+            failed,
+            cancelled,
+            isPartial), remaining);
     }
 
     private static bool IsFileModifiedSince(string filePath, long? expectedSize, DateTime? expectedLastWriteUtc)

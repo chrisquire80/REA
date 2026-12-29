@@ -612,12 +612,23 @@ internal sealed class ExplorerPaneControl : UserControl
         if (MessageBox.Show(this, msg, "Conferma eliminazione", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
             return;
 
+        var succeeded = new List<FileOperationOutcome>();
+        var failed = new List<FileOperationOutcome>();
         foreach (var item in items)
         {
-            try { FileExplorerService.DeleteEntry(item.FullPath); }
-            catch (Exception ex) { StatusMessage?.Invoke(this, $"Errore eliminazione {item.Name}: {ex.Message}"); }
+            try
+            {
+                FileExplorerService.DeleteEntry(item.FullPath);
+                succeeded.Add(new FileOperationOutcome(item.FullPath, item.FullPath, FileStepStatus.Succeeded));
+            }
+            catch (Exception ex)
+            {
+                failed.Add(new FileOperationOutcome(item.FullPath, item.FullPath, FileStepStatus.Failed, $"{item.Name}: {ex.Message}"));
+            }
         }
         Reload();
+        var batch = new BatchOperationResult("Eliminazione", succeeded, failed, []);
+        StatusMessage?.Invoke(this, batch.FormatStatusSummary());
     }
 
     public void CompressSelectedToZip()
@@ -655,9 +666,33 @@ internal sealed class ExplorerPaneControl : UserControl
         string destDir = Path.Combine(Path.GetDirectoryName(item.FullPath)!, Path.GetFileNameWithoutExtension(item.Name));
         try
         {
-            FileExplorerService.ExtractZip(item.FullPath, destDir);
+            FileExplorerService.ExtractZip(item.FullPath, destDir, overwriteExisting: false);
             Reload();
             StatusMessage?.Invoke(this, $"Estratto in {Path.GetFileName(destDir)}");
+        }
+        catch (ZipOverwriteRequiredException owEx)
+        {
+            var confirm = MessageBox.Show(
+                this,
+                $"{owEx.Message}\n\nVuoi sovrascrivere i file esistenti in '{Path.GetFileName(destDir)}'?",
+                "Conferma sovrascrittura ZIP",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes)
+            {
+                StatusMessage?.Invoke(this, "Estrazione annullata: nessun file preesistente modificato.");
+                return;
+            }
+            try
+            {
+                FileExplorerService.ExtractZip(item.FullPath, destDir, overwriteExisting: true);
+                Reload();
+                StatusMessage?.Invoke(this, $"Estratto in {Path.GetFileName(destDir)} (con sovrascrittura confermata)");
+            }
+            catch (Exception retryEx)
+            {
+                MessageBox.Show(this, retryEx.Message, "Errore estrazione ZIP", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
         catch (Exception ex)
         {
@@ -984,18 +1019,55 @@ internal sealed class ExplorerPaneControl : UserControl
         using var dlg = new FolderBrowserDialog { Description = "Seleziona cartella di estrazione", UseDescriptionForTitle = true };
         if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(dlg.SelectedPath)) return;
 
-        int ok = 0;
+        var succeeded = new List<FileOperationOutcome>();
+        var failed = new List<FileOperationOutcome>();
+        var cancelled = new List<FileOperationOutcome>();
         foreach (var item in items)
         {
             if (item.ArchiveSourcePath == null) continue;
             try
             {
-                FileExplorerService.ExtractZipEntry(item.ArchiveSourcePath, item.ArchiveInternalPath ?? "", dlg.SelectedPath);
-                ok++;
+                string outPath = FileExplorerService.ExtractZipEntry(
+                    item.ArchiveSourcePath,
+                    item.ArchiveInternalPath ?? "",
+                    dlg.SelectedPath,
+                    overwriteExisting: false);
+                succeeded.Add(new FileOperationOutcome(item.FullPath, outPath, FileStepStatus.Succeeded));
             }
-            catch (Exception ex) { StatusMessage?.Invoke(this, $"Errore estrazione {item.Name}: {ex.Message}"); }
+            catch (ZipOverwriteRequiredException owEx)
+            {
+                var confirm = MessageBox.Show(
+                    this,
+                    $"{owEx.Message}\n\nVuoi sovrascrivere '{item.Name}'?",
+                    "Conferma sovrascrittura",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (confirm != DialogResult.Yes)
+                {
+                    cancelled.Add(new FileOperationOutcome(item.FullPath, dlg.SelectedPath, FileStepStatus.Cancelled, "Sovrascrittura rifiutata dall'utente."));
+                    continue;
+                }
+                try
+                {
+                    string outPath = FileExplorerService.ExtractZipEntry(
+                        item.ArchiveSourcePath,
+                        item.ArchiveInternalPath ?? "",
+                        dlg.SelectedPath,
+                        overwriteExisting: true);
+                    succeeded.Add(new FileOperationOutcome(item.FullPath, outPath, FileStepStatus.Succeeded));
+                }
+                catch (Exception retryEx)
+                {
+                    failed.Add(new FileOperationOutcome(item.FullPath, dlg.SelectedPath, FileStepStatus.Failed, $"{item.Name}: {retryEx.Message}"));
+                }
+            }
+            catch (Exception ex)
+            {
+                failed.Add(new FileOperationOutcome(item.FullPath, dlg.SelectedPath, FileStepStatus.Failed, $"{item.Name}: {ex.Message}"));
+            }
         }
-        StatusMessage?.Invoke(this, $"Estratti {ok} elementi in {dlg.SelectedPath}");
+        var batch = new BatchOperationResult("Estrazione ZIP", succeeded, failed, cancelled);
+        StatusMessage?.Invoke(this, batch.FormatStatusSummary(dlg.SelectedPath));
     }
 
     private void ExtractWholeZipToFolder(string zipPath)
@@ -1004,8 +1076,31 @@ internal sealed class ExplorerPaneControl : UserControl
         if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(dlg.SelectedPath)) return;
         try
         {
-            FileExplorerService.ExtractZip(zipPath, dlg.SelectedPath);
+            FileExplorerService.ExtractZip(zipPath, dlg.SelectedPath, overwriteExisting: false);
             StatusMessage?.Invoke(this, $"Archivio estratto in {dlg.SelectedPath}");
+        }
+        catch (ZipOverwriteRequiredException owEx)
+        {
+            var confirm = MessageBox.Show(
+                this,
+                $"{owEx.Message}\n\nVuoi sovrascrivere i file esistenti in '{dlg.SelectedPath}'?",
+                "Conferma sovrascrittura ZIP",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes)
+            {
+                StatusMessage?.Invoke(this, "Estrazione annullata: nessun file preesistente modificato.");
+                return;
+            }
+            try
+            {
+                FileExplorerService.ExtractZip(zipPath, dlg.SelectedPath, overwriteExisting: true);
+                StatusMessage?.Invoke(this, $"Archivio estratto in {dlg.SelectedPath} (con sovrascrittura confermata)");
+            }
+            catch (Exception retryEx)
+            {
+                MessageBox.Show(this, retryEx.Message, "Errore estrazione ZIP", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
         catch (Exception ex)
         {

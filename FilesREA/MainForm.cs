@@ -474,7 +474,7 @@ internal sealed class MainForm : Form
     {
         var result = _history.UndoLast(_tagStore);
         _statusMain.Text = result.Message;
-        if (result.Success)
+        if (result.Success || result.RevertedCount > 0)
         {
             foreach (var t in _tabs)
             {
@@ -611,24 +611,79 @@ internal sealed class MainForm : Form
             return;
         }
 
+        ExecutePaneTransfer(source, target, items, move, allowPromptOverwrite: true);
+    }
+
+    internal BatchOperationResult ExecutePaneTransfer(
+        ExplorerPaneControl source,
+        ExplorerPaneControl target,
+        List<FileSystemEntry> items,
+        bool move,
+        bool overwriteZip = false,
+        bool allowPromptOverwrite = false)
+    {
+        var succeeded = new List<FileOperationOutcome>();
+        var failed = new List<FileOperationOutcome>();
+        var cancelled = new List<FileOperationOutcome>();
+
         if (items.Any(i => i.IsVirtualArchiveEntry))
         {
-            int extracted = 0;
             foreach (var item in items.Where(i => i.IsVirtualArchiveEntry && i.ArchiveSourcePath != null))
             {
                 try
                 {
-                    FileExplorerService.ExtractZipEntry(item.ArchiveSourcePath!, item.ArchiveInternalPath ?? "", target.CurrentPath);
-                    extracted++;
+                    string outPath = FileExplorerService.ExtractZipEntry(
+                        item.ArchiveSourcePath!,
+                        item.ArchiveInternalPath ?? "",
+                        target.CurrentPath,
+                        overwriteExisting: overwriteZip);
+                    succeeded.Add(new FileOperationOutcome(item.FullPath, outPath, FileStepStatus.Succeeded));
+                }
+                catch (ZipOverwriteRequiredException owEx)
+                {
+                    if (allowPromptOverwrite)
+                    {
+                        var confirm = MessageBox.Show(
+                            this,
+                            $"{owEx.Message}\n\nVuoi sovrascrivere '{item.Name}'?",
+                            "Conferma sovrascrittura",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Warning);
+                        if (confirm == DialogResult.Yes)
+                        {
+                            try
+                            {
+                                string outPath = FileExplorerService.ExtractZipEntry(
+                                    item.ArchiveSourcePath!,
+                                    item.ArchiveInternalPath ?? "",
+                                    target.CurrentPath,
+                                    overwriteExisting: true);
+                                succeeded.Add(new FileOperationOutcome(item.FullPath, outPath, FileStepStatus.Succeeded));
+                                continue;
+                            }
+                            catch (Exception retryEx)
+                            {
+                                failed.Add(new FileOperationOutcome(item.FullPath, target.CurrentPath, FileStepStatus.Failed, retryEx.Message));
+                                continue;
+                            }
+                        }
+                        cancelled.Add(new FileOperationOutcome(item.FullPath, target.CurrentPath, FileStepStatus.Cancelled, "Sovrascrittura rifiutata dall'utente."));
+                    }
+                    else
+                    {
+                        failed.Add(new FileOperationOutcome(item.FullPath, target.CurrentPath, FileStepStatus.Failed, owEx.Message));
+                    }
                 }
                 catch (Exception ex)
                 {
-                    _statusMain.Text = $"Errore estrazione {item.Name}: {ex.Message}";
+                    failed.Add(new FileOperationOutcome(item.FullPath, target.CurrentPath, FileStepStatus.Failed, ex.Message));
                 }
             }
+
             target.Reload();
-            _statusMain.Text = $"Estratti {extracted} elementi dallo ZIP in {target.CurrentPath}";
-            return;
+            var zipBatch = new BatchOperationResult("Estrazione ZIP", succeeded, failed, cancelled);
+            _statusMain.Text = zipBatch.FormatStatusSummary(target.CurrentPath);
+            return zipBatch;
         }
 
         var steps = new List<FileOperationStep>();
@@ -639,30 +694,15 @@ internal sealed class MainForm : Form
                 string destPath = move
                     ? FileExplorerService.MoveEntry(item.FullPath, target.CurrentPath, _tagStore)
                     : FileExplorerService.CopyEntry(item.FullPath, target.CurrentPath);
-                long? destSize = null;
-                DateTime? destMtime = null;
-                string? destHash = null;
-                string? srcHash = null;
-                if (!move)
-                {
-                    if (File.Exists(destPath))
-                    {
-                        var fi = new FileInfo(destPath);
-                        destSize = fi.Length;
-                        destMtime = fi.LastWriteTimeUtc;
-                    }
-                    try
-                    {
-                        destHash = FileOperationHistory.ComputeContentSha256(destPath);
-                        srcHash = FileOperationHistory.ComputeContentSha256(item.FullPath);
-                    }
-                    catch { }
-                }
-                steps.Add(new FileOperationStep(item.FullPath, destPath, destSize, destMtime, destHash, srcHash));
+                var step = move
+                    ? new FileOperationStep(item.FullPath, destPath)
+                    : FileOperationHistory.CreateVerifiedCopyStep(item.FullPath, destPath);
+                steps.Add(step);
+                succeeded.Add(new FileOperationOutcome(item.FullPath, destPath, FileStepStatus.Succeeded));
             }
             catch (Exception ex)
             {
-                _statusMain.Text = $"Errore trasferimento {item.Name}: {ex.Message}";
+                failed.Add(new FileOperationOutcome(item.FullPath, target.CurrentPath, FileStepStatus.Failed, $"{item.Name}: {ex.Message}"));
             }
         }
 
@@ -677,9 +717,9 @@ internal sealed class MainForm : Form
 
         source.Reload();
         target.Reload();
-        _statusMain.Text = move
-            ? $"Spostati {steps.Count} elementi in {target.CurrentPath}"
-            : $"Copiati {steps.Count} elementi in {target.CurrentPath}";
+        var batch = new BatchOperationResult(move ? "Spostamento" : "Copia", succeeded, failed, cancelled);
+        _statusMain.Text = batch.FormatStatusSummary(target.CurrentPath);
+        return batch;
     }
 
     internal void UpdatePreview(FileSystemEntry? entry)
