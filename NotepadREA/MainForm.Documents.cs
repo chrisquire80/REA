@@ -3,6 +3,21 @@ using ScintillaNET;
 
 namespace NotepadREA;
 
+public enum RenameConflictResolution
+{
+    Cancel,
+    ReloadFromDisk,
+    SaveSeparateCopy,
+    OpenDiff
+}
+
+public sealed record RenameDocumentResult(
+    bool Success,
+    string? NewPath,
+    string? ErrorMessage,
+    bool ExternalConflict = false,
+    RenameConflictResolution Resolution = RenameConflictResolution.Cancel);
+
 public sealed partial class MainForm
 {
     /// <summary>Elabora argomenti CLI o comandi ricevuti tramite IPC/NamedPipe.</summary>
@@ -383,15 +398,146 @@ public sealed partial class MainForm
         if (doc is null) return;
         if (doc.FilePath is null) { SaveAs(doc); return; }
         var newName = Prompt("Rinomina", "Nuovo nome file:", Path.GetFileName(doc.FilePath));
-        if (string.IsNullOrWhiteSpace(newName) || newName == Path.GetFileName(doc.FilePath)) return;
-        var target = Path.Combine(Path.GetDirectoryName(doc.FilePath)!, newName);
+        if (string.IsNullOrWhiteSpace(newName) || string.Equals(newName.Trim(), Path.GetFileName(doc.FilePath), StringComparison.Ordinal)) return;
+        RenameDocument(doc, newName);
+    }
+
+    internal RenameDocumentResult RenameDocument(Document? doc, string newName)
+    {
+        if (doc is null)
+            return new RenameDocumentResult(false, null, "Nessun documento selezionato.");
+        if (doc.FilePath is null)
+            return new RenameDocumentResult(false, null, "Il documento non è ancora salvato su disco.");
+        if (!EditorFileSession.IsValidFileName(newName))
+        {
+            const string msg = "Nome file non valido.";
+            if (!SuppressMessageBoxes)
+                MessageBox.Show(this, msg, "Rinomina non valida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return new RenameDocumentResult(false, null, msg);
+        }
+
+        string cleanName = newName.Trim();
         try
         {
-            File.Move(doc.FilePath, target);
-            doc.SaveTo(target, CurrentTheme, _settings.FontName, _settings.FontSize);
+            string newPath = doc.RenameTo(cleanName, CurrentTheme, _settings.FontName, _settings.FontSize);
             ApplyViewSettings(doc);
+            _settings.AddRecent(newPath);
+            if (doc == Current) AttachMinimap();
+            UpdateTitle();
+            _strip.Invalidate();
+
+            // Keep recovery snapshot and session path coherent with the confirmed new path
+            if (doc.IsModified)
+            {
+                doc.DirtySinceBackup = true;
+                SnapshotNow(synchronous: true);
+            }
+            else if (SnapshotActive)
+            {
+                StoreSession(includeBackups: true);
+            }
+
+            return new RenameDocumentResult(true, newPath, null);
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Errore", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (ExternalFileChangedException ex)
+        {
+            var resolution = RenameConflictResolverForTest?.Invoke(doc, cleanName)
+                ?? (SuppressMessageBoxes ? RenameConflictResolution.Cancel : PromptRenameConflict(doc, cleanName));
+
+            switch (resolution)
+            {
+                case RenameConflictResolution.ReloadFromDisk:
+                    if (doc.FilePath is not null && File.Exists(doc.FilePath))
+                    {
+                        doc.Reload(CurrentTheme, _settings.FontName, _settings.FontSize);
+                        ApplyViewSettings(doc);
+                        DeleteBackup(doc);
+                        UpdateTitle();
+                        _strip.Invalidate();
+                    }
+                    break;
+                case RenameConflictResolution.SaveSeparateCopy:
+                    SaveSeparateCopy(doc);
+                    break;
+                case RenameConflictResolution.OpenDiff:
+                    if (doc.FilePath is not null && File.Exists(doc.FilePath))
+                    {
+                        string bufferTmp = Path.Combine(Path.GetTempPath(), $"NotepadREA_diff_{Guid.NewGuid():N}{Path.GetExtension(doc.FilePath)}");
+                        File.WriteAllBytes(bufferTmp, TextCodec.Encode(doc.Editor.Text, doc.Encoding));
+                        var diff = new DiffForm(Docs.ToList(), doc, CurrentTheme);
+                        diff.FormClosed += (_, _) => { try { if (File.Exists(bufferTmp)) File.Delete(bufferTmp); } catch { } };
+                        diff.LoadFiles(doc.FilePath, bufferTmp);
+                        diff.Show(this);
+                    }
+                    break;
+            }
+
+            return new RenameDocumentResult(false, null, ex.Message, ExternalConflict: true, Resolution: resolution);
+        }
+        catch (Exception ex) when (ex is RenameTargetExistsException or UnauthorizedAccessException or IOException or ArgumentException)
+        {
+            if (!SuppressMessageBoxes)
+                MessageBox.Show(this, ex.Message, "Errore rinomina", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return new RenameDocumentResult(false, null, ex.Message);
+        }
+    }
+
+    RenameConflictResolution PromptRenameConflict(Document doc, string targetName)
+    {
+        var reloadBtn = new TaskDialogCommandLinkButton("Ricarica dal disco", "Scarta le modifiche in memoria e carica la versione aggiornata su disco.");
+        var copyBtn = new TaskDialogCommandLinkButton("Salva copia separata...", "Conserva il contenuto dell'editor in un nuovo file senza toccare il file esistente.");
+        var diffBtn = new TaskDialogCommandLinkButton("Confronta (Diff)", "Apri il confronto tra il file su disco e la versione nell'editor.");
+        var cancelBtn = TaskDialogButton.Cancel;
+
+        var page = new TaskDialogPage
+        {
+            Caption = "Conflitto di rinomina",
+            Heading = "Il file è stato modificato da un altro programma",
+            Text = $"Impossibile rinominare \"{doc.FilePath}\" in \"{targetName}\" senza rischiare di sovrascrivere modifiche esterne.\n\nScegli come procedere:",
+            Icon = TaskDialogIcon.Warning,
+            Buttons = { reloadBtn, copyBtn, diffBtn, cancelBtn },
+            DefaultButton = cancelBtn
+        };
+
+        var clicked = TaskDialog.ShowDialog(this, page);
+        if (clicked == reloadBtn) return RenameConflictResolution.ReloadFromDisk;
+        if (clicked == copyBtn) return RenameConflictResolution.SaveSeparateCopy;
+        if (clicked == diffBtn) return RenameConflictResolution.OpenDiff;
+        return RenameConflictResolution.Cancel;
+    }
+
+    void SaveSeparateCopy(Document doc)
+    {
+        string? dest = SeparateCopyTargetForTest;
+        if (string.IsNullOrWhiteSpace(dest) && !SuppressMessageBoxes)
+        {
+            using var dlg = new SaveFileDialog
+            {
+                FileName = Path.GetFileNameWithoutExtension(doc.DisplayName) + "_copia" + Path.GetExtension(doc.DisplayName),
+                InitialDirectory = doc.FilePath is { } p ? Path.GetDirectoryName(p) : null,
+                Filter = "Tutti i file (*.*)|*.*|File di testo (*.txt)|*.txt",
+            };
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            dest = dlg.FileName;
+        }
+        if (string.IsNullOrWhiteSpace(dest)) return;
+
+        string fullDest = Path.GetFullPath(dest);
+        if (doc.FilePath != null && string.Equals(fullDest, Path.GetFullPath(doc.FilePath), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("La copia separata deve avere un percorso diverso dal file originale.");
+
+        string? dir = Path.GetDirectoryName(fullDest);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = fullDest + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllBytes(tmp, TextCodec.Encode(doc.Editor.Text, doc.Encoding));
+            File.Move(tmp, fullDest, overwrite: false);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
     }
 
     void ReloadCurrent()

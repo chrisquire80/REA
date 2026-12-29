@@ -48,6 +48,8 @@ public sealed partial class MainForm : Form
     // Internal test/diagnostics hooks
     internal bool? HighContrastOverride { get; set; }
     internal bool SuppressMessageBoxes { get; set; }
+    internal Func<Document, string, RenameConflictResolution>? RenameConflictResolverForTest { get; set; }
+    internal string? SeparateCopyTargetForTest { get; set; }
     internal Theme EffectiveTheme => (HighContrastOverride ?? SystemInformation.HighContrast) ? Theme.HighContrast : Theme.ByName(_settings.ThemeName);
     internal Document? CurrentDocument => Current;
     internal IReadOnlyList<Document> OpenDocuments => _strip.Documents;
