@@ -16,10 +16,29 @@ public sealed record ZipExtractionLimits(
 }
 
 /// <summary>
+/// Eccezione sollevata quando l'estrazione ZIP rileva collisioni con file preesistenti senza consenso esplicito.
+/// </summary>
+public sealed class ZipOverwriteRequiredException : IOException
+{
+    public IReadOnlyList<string> ConflictingPaths { get; }
+
+    public ZipOverwriteRequiredException(IReadOnlyList<string> conflictingPaths)
+        : base($"Estrazione bloccata: {conflictingPaths.Count} file esistono già nella destinazione e non verranno sovrascritti senza conferma esplicita.")
+    {
+        ConflictingPaths = conflictingPaths;
+    }
+}
+
+/// <summary>
 /// Motore di navigazione e gestione filesystem per FilesREA.
 /// </summary>
 public static class FileExplorerService
 {
+    internal static Action<string>? BeforeZipEntryWriteForTest { get; set; }
+    internal static Action<string, string>? BeforeZipSwapForTest { get; set; }
+    internal static Action<string>? BeforeExtractEntryForTest { get; set; }
+    internal static Action<string, string>? BeforeExtractPromoteForTest { get; set; }
+    internal static Action<string, string>? BeforePromoteFileForTest { get; set; }
     private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".ico", ".webp"
@@ -320,36 +339,77 @@ public static class FileExplorerService
 
     public static string CopyEntry(string sourcePath, string destinationDirectory, bool overwrite = false)
     {
-        string name = Path.GetFileName(sourcePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        string destPath = Path.Combine(destinationDirectory, name);
-        if (!overwrite && (File.Exists(destPath) || Directory.Exists(destPath)))
-            destPath = MakeUniquePath(destPath);
+        string fullSrc = Path.GetFullPath(sourcePath);
+        string fullDestDir = Path.GetFullPath(destinationDirectory);
+        if (!Directory.Exists(fullDestDir))
+            throw new DirectoryNotFoundException($"Cartella di destinazione non trovata: {fullDestDir}");
 
-        if (Directory.Exists(sourcePath))
-            CopyDirectoryRecursive(sourcePath, destPath);
-        else if (File.Exists(sourcePath))
-            File.Copy(sourcePath, destPath, overwrite);
+        string name = Path.GetFileName(fullSrc.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        if (string.IsNullOrEmpty(name))
+            throw new InvalidOperationException("Percorso sorgente non valido.");
+
+        string destPath = Path.Combine(fullDestDir, name);
+
+        if (Directory.Exists(fullSrc))
+        {
+            string canonicalSrc = FileIdentityHelper.ResolveCanonicalPath(fullSrc);
+            if (FileIdentityHelper.IsSameOrSubpath(fullDestDir, canonicalSrc))
+                throw new InvalidOperationException("Impossibile copiare una cartella dentro sé stessa o una propria sottocartella (inclusi junction e collegamenti simbolici).");
+
+            if (!overwrite && (File.Exists(destPath) || Directory.Exists(destPath)))
+                destPath = MakeUniquePath(destPath);
+
+            if (FileIdentityHelper.IsSameOrSubpath(destPath, canonicalSrc))
+                throw new InvalidOperationException("Impossibile copiare una cartella dentro sé stessa o una propria sottocartella (inclusi junction e collegamenti simbolici).");
+
+            CopyDirectoryRecursive(fullSrc, destPath);
+        }
+        else if (File.Exists(fullSrc))
+        {
+            if (!overwrite && (File.Exists(destPath) || Directory.Exists(destPath)))
+                destPath = MakeUniquePath(destPath);
+
+            if (File.Exists(destPath))
+            {
+                string canonicalSrc = FileIdentityHelper.ResolveCanonicalPath(fullSrc);
+                string canonicalDst = FileIdentityHelper.ResolveCanonicalPath(destPath);
+                if (string.Equals(canonicalSrc, canonicalDst, StringComparison.OrdinalIgnoreCase) ||
+                    FileIdentityHelper.HaveSamePhysicalIdentity(fullSrc, destPath, followLinks: true))
+                {
+                    throw new InvalidOperationException("Impossibile sovrascrivere un file con sé stesso (o un alias/hard link dello stesso file).");
+                }
+            }
+
+            File.Copy(fullSrc, destPath, overwrite);
+        }
         else
+        {
             throw new FileNotFoundException("Elemento sorgente non trovato.", sourcePath);
+        }
 
         return destPath;
     }
 
     public static string MoveEntry(string sourcePath, string destinationDirectory, FileTagStore? tagStore = null)
     {
-        string name = Path.GetFileName(sourcePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        string destPath = Path.Combine(destinationDirectory, name);
+        string fullSrc = Path.GetFullPath(sourcePath);
+        string fullDestDir = Path.GetFullPath(destinationDirectory);
+        if (Directory.Exists(fullSrc) && FileIdentityHelper.IsSameOrSubpath(fullDestDir, fullSrc))
+            throw new InvalidOperationException("Impossibile spostare una cartella dentro sé stessa o una propria sottocartella (inclusi junction e collegamenti simbolici).");
+
+        string name = Path.GetFileName(fullSrc.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        string destPath = Path.Combine(fullDestDir, name);
         if (File.Exists(destPath) || Directory.Exists(destPath))
             destPath = MakeUniquePath(destPath);
 
-        if (Directory.Exists(sourcePath))
-            Directory.Move(sourcePath, destPath);
-        else if (File.Exists(sourcePath))
-            File.Move(sourcePath, destPath);
+        if (Directory.Exists(fullSrc))
+            Directory.Move(fullSrc, destPath);
+        else if (File.Exists(fullSrc))
+            File.Move(fullSrc, destPath);
         else
             throw new FileNotFoundException("Elemento sorgente non trovato.", sourcePath);
 
-        tagStore?.UpdateMovedPath(sourcePath, destPath);
+        tagStore?.UpdateMovedPath(fullSrc, destPath);
         return destPath;
     }
 
@@ -361,63 +421,148 @@ public static class FileExplorerService
             File.Delete(fullPath);
     }
 
-    public static string CompressToZip(IEnumerable<string> sourcePaths, string zipFilePath)
-    {
-        string fullZip = Path.GetFullPath(zipFilePath);
-        if (File.Exists(fullZip)) File.Delete(fullZip);
+    public static string CompressToZip(IEnumerable<string> sourcePaths, string zipFilePath) =>
+        CompressToZip(sourcePaths, zipFilePath, CancellationToken.None);
 
-        using var archive = ZipFile.Open(fullZip, ZipArchiveMode.Create);
-        foreach (string src in sourcePaths)
+    public static string CompressToZip(IEnumerable<string> sourcePaths, string zipFilePath, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(sourcePaths);
+        var sources = sourcePaths.Where(s => !string.IsNullOrWhiteSpace(s)).Select(Path.GetFullPath).ToList();
+        if (sources.Count == 0)
+            throw new ArgumentException("Nessun elemento selezionato per la compressione.", nameof(sourcePaths));
+
+        string fullZip = Path.GetFullPath(zipFilePath);
+        string destDir = Path.GetDirectoryName(fullZip)
+            ?? throw new InvalidOperationException("Cartella di destinazione ZIP non valida.");
+        Directory.CreateDirectory(destDir);
+
+        // Pre-validate every source and build the exact entry list BEFORE creating any temp archive or touching fullZip.
+        var entriesToWrite = new List<(string SourceFile, string EntryName)>();
+        foreach (string src in sources)
         {
+            ct.ThrowIfCancellationRequested();
             if (File.Exists(src))
             {
-                archive.CreateEntryFromFile(src, Path.GetFileName(src), CompressionLevel.Optimal);
+                if (FileIdentityHelper.IsReparsePoint(src))
+                    throw new InvalidOperationException($"Collegamento simbolico non consentito nella compressione: {src}");
+                if (string.Equals(src, fullZip, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                entriesToWrite.Add((src, Path.GetFileName(src)));
             }
             else if (Directory.Exists(src))
             {
+                string canonicalRoot = FileIdentityHelper.ResolveCanonicalPath(src);
+                ValidateSourceTreeNoUnsafeLinks(src, canonicalRoot);
+
                 string rootName = Path.GetFileName(src.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-                foreach (string file in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
+                foreach (string file in EnumerateSafeFilesNoReparse(src, fullZip))
                 {
+                    ct.ThrowIfCancellationRequested();
                     string rel = Path.GetRelativePath(src, file);
-                    archive.CreateEntryFromFile(file, Path.Combine(rootName, rel), CompressionLevel.Optimal);
+                    entriesToWrite.Add((file, Path.Combine(rootName, rel)));
                 }
             }
+            else
+            {
+                throw new FileNotFoundException($"Elemento sorgente non trovato per compressione ZIP: {src}", src);
+            }
         }
-        return fullZip;
+
+        string tempZip = Path.Combine(destDir, $".{Path.GetFileName(fullZip)}.norea_tmp_{Guid.NewGuid():N}.zip");
+        string? backupZip = null;
+        try
+        {
+            using (var archive = ZipFile.Open(tempZip, ZipArchiveMode.Create))
+            {
+                foreach (var (sourceFile, entryName) in entriesToWrite)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    BeforeZipEntryWriteForTest?.Invoke(entryName);
+                    archive.CreateEntryFromFile(sourceFile, entryName, CompressionLevel.Optimal);
+                }
+            }
+
+            // Verify archive completeness and CRC readability BEFORE swapping over any existing archive.
+            using (var verify = ZipFile.OpenRead(tempZip))
+            {
+                if (verify.Entries.Count != entriesToWrite.Count)
+                    throw new InvalidDataException($"Verifica archivio temporaneo fallita: attese {entriesToWrite.Count} voci, trovate {verify.Entries.Count}.");
+
+                byte[] verifyBuf = new byte[65536];
+                foreach (var entry in verify.Entries)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    using var stream = entry.Open();
+                    while (stream.Read(verifyBuf, 0, verifyBuf.Length) > 0) { }
+                }
+            }
+
+            ct.ThrowIfCancellationRequested();
+            BeforeZipSwapForTest?.Invoke(tempZip, fullZip);
+
+            if (File.Exists(fullZip))
+            {
+                backupZip = Path.Combine(destDir, $".{Path.GetFileName(fullZip)}.norea_bak_{Guid.NewGuid():N}.zip");
+                File.Replace(tempZip, fullZip, backupZip, ignoreMetadataErrors: true);
+                try { File.Delete(backupZip); } catch { }
+            }
+            else
+            {
+                File.Move(tempZip, fullZip);
+            }
+
+            return fullZip;
+        }
+        catch
+        {
+            try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+            throw;
+        }
     }
 
-    public static string ExtractZip(string zipFilePath, string destinationDirectory, ZipExtractionLimits? limits = null)
+    public static string ExtractZip(
+        string zipFilePath,
+        string destinationDirectory,
+        ZipExtractionLimits? limits = null,
+        bool overwriteExisting = false,
+        CancellationToken ct = default)
     {
         var effLimits = limits ?? ZipExtractionLimits.Default;
+        string fullZip = Path.GetFullPath(zipFilePath);
         string fullDest = Path.GetFullPath(destinationDirectory);
         string fullDestWithSep = fullDest.EndsWith(Path.DirectorySeparatorChar)
             ? fullDest
             : fullDest + Path.DirectorySeparatorChar;
-        Directory.CreateDirectory(fullDest);
-        EnsureNoReparsePointInPath(fullDest, fullDest);
 
-        int entryCount = 0;
-        long totalBytes = 0;
+        if (Directory.Exists(fullDest) || File.Exists(fullDest))
+            EnsureNoReparsePointInPath(fullDest, fullDest);
 
-        using var archive = ZipFile.OpenRead(zipFilePath);
+        // Phase 1: Validate ALL entries & check for collisions before writing ANYTHING to destination.
+        var plan = new List<(ZipArchiveEntry Entry, string RelativePath, string FinalPath, bool IsDirectory)>();
+        var conflicts = new List<string>();
+
+        using var archive = ZipFile.OpenRead(fullZip);
+        if (archive.Entries.Count > effLimits.MaxEntries)
+            throw new InvalidDataException($"Limite voci ZIP superato ({effLimits.MaxEntries}).");
+
         foreach (var entry in archive.Entries)
         {
-            entryCount++;
-            if (entryCount > effLimits.MaxEntries)
-                throw new InvalidDataException($"Limite voci ZIP superato ({effLimits.MaxEntries}).");
-
+            ct.ThrowIfCancellationRequested();
             ValidateZipEntrySecurity(entry, fullDest, fullDestWithSep, out string targetPath);
 
-            if (string.IsNullOrEmpty(entry.Name))
-            {
-                Directory.CreateDirectory(targetPath);
-                EnsureNoReparsePointInPath(fullDest, targetPath);
-            }
-            else
-            {
-                ExtractEntryStreamSafely(entry, fullDest, targetPath, effLimits, ref totalBytes);
-            }
+            bool isDir = string.IsNullOrEmpty(entry.Name);
+            string rel = Path.GetRelativePath(fullDest, targetPath);
+            if (!isDir && (File.Exists(targetPath) || Directory.Exists(targetPath)))
+                conflicts.Add(targetPath);
+
+            plan.Add((entry, rel, targetPath, isDir));
         }
+
+        if (!overwriteExisting && conflicts.Count > 0)
+            throw new ZipOverwriteRequiredException(conflicts);
+
+        // Phase 2 & 3: Extract to isolated staging directory, verify, then promote with backup & rollback.
+        ExecuteStagedExtraction(fullDest, plan, effLimits, overwriteExisting, ct);
         return fullDest;
     }
 
@@ -609,7 +754,13 @@ public static class FileExplorerService
         return ms.ToArray();
     }
 
-    public static string ExtractZipEntry(string zipFilePath, string internalEntryPath, string destinationDirectory, ZipExtractionLimits? limits = null)
+    public static string ExtractZipEntry(
+        string zipFilePath,
+        string internalEntryPath,
+        string destinationDirectory,
+        ZipExtractionLimits? limits = null,
+        bool overwriteExisting = false,
+        CancellationToken ct = default)
     {
         var effLimits = limits ?? ZipExtractionLimits.Default;
         string fullZip = Path.GetFullPath(zipFilePath);
@@ -620,11 +771,8 @@ public static class FileExplorerService
         string fullDestWithSep = fullDest.EndsWith(Path.DirectorySeparatorChar)
             ? fullDest
             : fullDest + Path.DirectorySeparatorChar;
-        Directory.CreateDirectory(fullDest);
-        EnsureNoReparsePointInPath(fullDest, fullDest);
-
-        long totalBytes = 0;
-        int entryCount = 0;
+        if (Directory.Exists(fullDest) || File.Exists(fullDest))
+            EnsureNoReparsePointInPath(fullDest, fullDest);
 
         using var archive = ZipFile.OpenRead(fullZip);
         var exactFile = FindZipEntry(archive, normPath);
@@ -638,18 +786,29 @@ public static class FileExplorerService
             string targetPath = Path.GetFullPath(Path.Combine(fullDest, exactFile.Name));
             if (!targetPath.StartsWith(fullDestWithSep, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"Percorso ZIP non sicuro bloccato: {exactFile.FullName}");
+            EnsureNoReparsePointInPath(fullDest, targetPath);
 
-            ExtractEntryStreamSafely(exactFile, fullDest, targetPath, effLimits, ref totalBytes);
+            if (!overwriteExisting && (File.Exists(targetPath) || Directory.Exists(targetPath)))
+                throw new ZipOverwriteRequiredException([targetPath]);
+
+            var singlePlan = new List<(ZipArchiveEntry Entry, string RelativePath, string FinalPath, bool IsDirectory)>
+            {
+                (exactFile, Path.GetRelativePath(fullDest, targetPath), targetPath, false)
+            };
+            ExecuteStagedExtraction(fullDest, singlePlan, effLimits, overwriteExisting, ct);
             return targetPath;
         }
 
         string prefix = string.IsNullOrEmpty(normPath) ? "" : normPath + "/";
         string baseFolderName = string.IsNullOrEmpty(normPath) ? "" : Path.GetFileName(normPath);
         string outRoot = string.IsNullOrEmpty(baseFolderName) ? fullDest : Path.Combine(fullDest, baseFolderName);
-        int extracted = 0;
+        var plan = new List<(ZipArchiveEntry Entry, string RelativePath, string FinalPath, bool IsDirectory)>();
+        var conflicts = new List<string>();
+        int entryCount = 0;
 
         foreach (var entry in archive.Entries)
         {
+            ct.ThrowIfCancellationRequested();
             if (!ZipVirtualPath.TryNormalizeInternalPath(entry.FullName, out string entryNorm) || string.IsNullOrEmpty(entryNorm))
                 continue;
             if (!string.IsNullOrEmpty(prefix) && !entryNorm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
@@ -671,22 +830,197 @@ public static class FileExplorerService
             if (!targetPath.Equals(fullDest, StringComparison.OrdinalIgnoreCase) &&
                 !targetPath.StartsWith(fullDestWithSep, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"Percorso ZIP non sicuro bloccato: {entry.FullName}");
+            EnsureNoReparsePointInPath(fullDest, targetPath);
 
-            if (string.IsNullOrEmpty(entry.Name))
-            {
-                Directory.CreateDirectory(targetPath);
-                EnsureNoReparsePointInPath(fullDest, targetPath);
-            }
-            else
-            {
-                ExtractEntryStreamSafely(entry, fullDest, targetPath, effLimits, ref totalBytes);
-                extracted++;
-            }
+            bool isDir = string.IsNullOrEmpty(entry.Name);
+            if (!isDir && (File.Exists(targetPath) || Directory.Exists(targetPath)))
+                conflicts.Add(targetPath);
+
+            plan.Add((entry, Path.GetRelativePath(fullDest, targetPath), targetPath, isDir));
         }
 
-        if (extracted == 0 && !Directory.Exists(outRoot))
+        if (plan.Count == 0 && !Directory.Exists(outRoot))
             throw new FileNotFoundException($"Voce non trovata nello ZIP: {normPath}");
+
+        if (!overwriteExisting && conflicts.Count > 0)
+            throw new ZipOverwriteRequiredException(conflicts);
+
+        ExecuteStagedExtraction(fullDest, plan, effLimits, overwriteExisting, ct);
         return outRoot;
+    }
+
+    private static void ExecuteStagedExtraction(
+        string fullDest,
+        List<(ZipArchiveEntry Entry, string RelativePath, string FinalPath, bool IsDirectory)> plan,
+        ZipExtractionLimits limits,
+        bool overwriteExisting,
+        CancellationToken ct)
+    {
+        bool destExisted = Directory.Exists(fullDest);
+        Directory.CreateDirectory(fullDest);
+        EnsureNoReparsePointInPath(fullDest, fullDest);
+
+        string stagingDir = Path.Combine(fullDest, $".norea_extract_stage_{Guid.NewGuid():N}");
+        string backupDir = Path.Combine(fullDest, $".norea_extract_bak_{Guid.NewGuid():N}");
+        var createdDirs = new List<string>();
+        var promoted = new List<(string FinalPath, string? BackupPath, bool CreatedNew)>();
+        var expectedStagedFiles = new List<(string StagedPath, string FinalPath)>();
+        long totalBytes = 0;
+
+        try
+        {
+            Directory.CreateDirectory(stagingDir);
+
+            // Phase 2: Extract every entry into isolated staging directory.
+            foreach (var (entry, rel, finalPath, isDir) in plan)
+            {
+                ct.ThrowIfCancellationRequested();
+                BeforeExtractEntryForTest?.Invoke(entry.FullName);
+                string stagedPath = Path.GetFullPath(Path.Combine(stagingDir, rel));
+                string stageWithSep = stagingDir.EndsWith(Path.DirectorySeparatorChar)
+                    ? stagingDir
+                    : stagingDir + Path.DirectorySeparatorChar;
+                if (!stagedPath.Equals(stagingDir, StringComparison.OrdinalIgnoreCase) &&
+                    !stagedPath.StartsWith(stageWithSep, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"Percorso di staging ZIP non sicuro: {entry.FullName}");
+
+                if (isDir)
+                {
+                    Directory.CreateDirectory(stagedPath);
+                }
+                else
+                {
+                    ExtractEntryStreamSafely(entry, stagingDir, stagedPath, limits, ref totalBytes);
+                    expectedStagedFiles.Add((stagedPath, finalPath));
+                }
+            }
+
+            // Verify every staged file is present before promoting anything.
+            foreach (var (stagedPath, _) in expectedStagedFiles)
+            {
+                if (!File.Exists(stagedPath))
+                    throw new InvalidDataException($"Verifica staging ZIP fallita: file mancante '{Path.GetFileName(stagedPath)}'.");
+            }
+
+            ct.ThrowIfCancellationRequested();
+            BeforeExtractPromoteForTest?.Invoke(stagingDir, fullDest);
+
+            // Re-validate absence of reparse points on all final targets (TOCTOU defense).
+            foreach (var (_, _, finalPath, _) in plan)
+                EnsureNoReparsePointInPath(fullDest, finalPath);
+
+            // Ensure target directories exist (tracking newly created directories for rollback).
+            foreach (var (_, _, finalPath, isDir) in plan)
+            {
+                string? dirToCreate = isDir ? finalPath : Path.GetDirectoryName(finalPath);
+                if (!string.IsNullOrEmpty(dirToCreate))
+                    TrackCreateDirectory(fullDest, dirToCreate, createdDirs);
+            }
+
+            // Phase 3: Promote staged files into destination with reversible backups for any overwritten files.
+            foreach (var (stagedPath, finalPath) in expectedStagedFiles)
+            {
+                ct.ThrowIfCancellationRequested();
+                BeforePromoteFileForTest?.Invoke(stagedPath, finalPath);
+
+                string? parent = Path.GetDirectoryName(finalPath);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    TrackCreateDirectory(fullDest, parent, createdDirs);
+                    EnsureNoReparsePointInPath(fullDest, parent);
+                }
+                EnsureNoReparsePointInPath(fullDest, finalPath);
+
+                if (File.Exists(finalPath) || Directory.Exists(finalPath))
+                {
+                    if (!overwriteExisting)
+                        throw new ZipOverwriteRequiredException([finalPath]);
+                    if (Directory.Exists(finalPath))
+                        throw new IOException($"Collisione file/cartella durante estrazione ZIP: {finalPath}");
+
+                    Directory.CreateDirectory(backupDir);
+                    string bakPath = Path.Combine(backupDir, Guid.NewGuid().ToString("N") + ".bak");
+                    File.Move(finalPath, bakPath);
+                    promoted.Add((finalPath, bakPath, false));
+                    File.Move(stagedPath, finalPath);
+                }
+                else
+                {
+                    File.Move(stagedPath, finalPath);
+                    promoted.Add((finalPath, null, true));
+                }
+            }
+        }
+        catch
+        {
+            // Roll back all promoted files in reverse order so pre-existing sentinels are preserved intact.
+            for (int i = promoted.Count - 1; i >= 0; i--)
+            {
+                var (finalPath, backupPath, createdNew) = promoted[i];
+                try
+                {
+                    if (File.Exists(finalPath))
+                        File.Delete(finalPath);
+                }
+                catch { }
+
+                if (!createdNew && !string.IsNullOrEmpty(backupPath) && File.Exists(backupPath))
+                {
+                    try { File.Move(backupPath, finalPath); } catch { }
+                }
+            }
+
+            for (int i = createdDirs.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    if (Directory.Exists(createdDirs[i]) && !Directory.EnumerateFileSystemEntries(createdDirs[i]).Any())
+                        Directory.Delete(createdDirs[i], recursive: false);
+                }
+                catch { }
+            }
+
+            throw;
+        }
+        finally
+        {
+            try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { }
+            try { if (Directory.Exists(backupDir) && !Directory.EnumerateFileSystemEntries(backupDir).Any()) Directory.Delete(backupDir, recursive: false); } catch { }
+            try
+            {
+                if (!destExisted && Directory.Exists(fullDest) && !Directory.EnumerateFileSystemEntries(fullDest).Any())
+                    Directory.Delete(fullDest, recursive: false);
+            }
+            catch { }
+        }
+    }
+
+    private static void TrackCreateDirectory(string rootDest, string targetDir, List<string> createdDirs)
+    {
+        string fullRoot = Path.GetFullPath(rootDest).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string current = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var toCreate = new Stack<string>();
+
+        while (!string.IsNullOrEmpty(current) && !Directory.Exists(current))
+        {
+            toCreate.Push(current);
+            if (string.Equals(current, fullRoot, StringComparison.OrdinalIgnoreCase))
+                break;
+            string? parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                break;
+            current = parent;
+        }
+
+        while (toCreate.Count > 0)
+        {
+            string dir = toCreate.Pop();
+            if (!Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+                createdDirs.Add(dir);
+            }
+        }
     }
 
     private static bool IsUnixSymlink(ZipArchiveEntry entry)
@@ -717,6 +1051,9 @@ public static class FileExplorerService
             throw new InvalidDataException($"Percorso ZIP non sicuro bloccato: {entry.FullName}");
 
         EnsureNoReparsePointInPath(fullDest, targetPath);
+
+        if (!FileIdentityHelper.IsSameOrSubpath(targetPath, fullDest))
+            throw new InvalidDataException($"Percorso canonico ZIP esterno alla destinazione bloccato: {entry.FullName}");
     }
 
     private static void EnsureNoReparsePointInPath(string rootDest, string targetPath)
@@ -916,11 +1253,107 @@ public static class FileExplorerService
 
     private static void CopyDirectoryRecursive(string sourceDir, string destDir)
     {
+        string canonicalRoot = FileIdentityHelper.ResolveCanonicalPath(sourceDir);
+        string canonicalDest = FileIdentityHelper.ResolveCanonicalPath(destDir);
+        if (FileIdentityHelper.IsSameOrSubpath(canonicalDest, canonicalRoot))
+            throw new InvalidOperationException("Impossibile copiare una cartella dentro sé stessa o una propria sottocartella (inclusi junction e collegamenti simbolici).");
+
+        // Pre-validate entire source tree BEFORE creating destDir or copying anything.
+        ValidateSourceTreeNoUnsafeLinks(sourceDir, canonicalRoot);
+
+        var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CopyDirectoryRecursiveCore(sourceDir, destDir, canonicalRoot, visitedDirs);
+    }
+
+    private static void ValidateSourceTreeNoUnsafeLinks(string dirPath, string canonicalRoot)
+    {
+        var di = new DirectoryInfo(dirPath);
+        if ((di.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException($"Collegamento o junction non consentito durante la copia ricorsiva: {di.FullName}");
+
+        foreach (var entry in di.EnumerateFileSystemInfos())
+        {
+            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                if (!FileIdentityHelper.TryResolveLinkTargetCanonical(entry.FullName, out string target))
+                    throw new InvalidOperationException($"Collegamento o junction non risolvibile bloccato: {entry.FullName}");
+
+                if (!FileIdentityHelper.IsSameOrSubpath(target, canonicalRoot))
+                    throw new InvalidOperationException($"Collegamento o junction non consentito fuori dal perimetro sorgente: {entry.FullName}");
+
+                throw new InvalidOperationException($"Collegamento o junction non seguito automaticamente durante la copia ricorsiva: {entry.FullName}");
+            }
+
+            if (entry is DirectoryInfo subDir)
+                ValidateSourceTreeNoUnsafeLinks(subDir.FullName, canonicalRoot);
+        }
+    }
+
+    private static IEnumerable<string> EnumerateSafeFilesNoReparse(string rootDir, string excludeZipPath)
+    {
+        var stack = new Stack<string>();
+        stack.Push(rootDir);
+        while (stack.Count > 0)
+        {
+            string current = stack.Pop();
+            var di = new DirectoryInfo(current);
+            if ((di.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException($"Collegamento o junction non consentito durante la compressione: {di.FullName}");
+
+            foreach (var entry in di.EnumerateFileSystemInfos())
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidOperationException($"Collegamento o junction non consentito durante la compressione: {entry.FullName}");
+
+                if (entry is DirectoryInfo sub)
+                {
+                    stack.Push(sub.FullName);
+                }
+                else
+                {
+                    string full = Path.GetFullPath(entry.FullName);
+                    if (string.Equals(full, excludeZipPath, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (entry.Name.Contains(".norea_tmp_", StringComparison.OrdinalIgnoreCase) ||
+                        entry.Name.Contains(".norea_bak_", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    yield return full;
+                }
+            }
+        }
+    }
+
+    private static void CopyDirectoryRecursiveCore(
+        string sourceDir,
+        string destDir,
+        string canonicalRoot,
+        HashSet<string> visitedDirs)
+    {
+        if (FileIdentityHelper.IsReparsePoint(sourceDir))
+            throw new InvalidOperationException($"Collegamento o junction non consentito durante la copia: {sourceDir}");
+
+        string canonicalCurrent = FileIdentityHelper.ResolveCanonicalPath(sourceDir);
+        if (!visitedDirs.Add(canonicalCurrent))
+            throw new InvalidOperationException($"Ciclo rilevato durante la copia ricorsiva: {sourceDir}");
+
+        if (FileIdentityHelper.IsSameOrSubpath(destDir, canonicalRoot))
+            throw new InvalidOperationException("Impossibile copiare una cartella dentro sé stessa o una propria sottocartella.");
+
         Directory.CreateDirectory(destDir);
+
         foreach (string file in Directory.GetFiles(sourceDir))
+        {
+            if (FileIdentityHelper.IsReparsePoint(file))
+                throw new InvalidOperationException($"Collegamento simbolico file non seguito durante la copia: {file}");
             File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), overwrite: true);
+        }
+
         foreach (string subDir in Directory.GetDirectories(sourceDir))
-            CopyDirectoryRecursive(subDir, Path.Combine(destDir, Path.GetFileName(subDir)));
+        {
+            if (FileIdentityHelper.IsReparsePoint(subDir))
+                throw new InvalidOperationException($"Collegamento o junction cartella non seguito durante la copia: {subDir}");
+            CopyDirectoryRecursiveCore(subDir, Path.Combine(destDir, Path.GetFileName(subDir)), canonicalRoot, visitedDirs);
+        }
     }
 
     private static Dictionary<string, string>? TryReadGitStatuses(string directoryPath)

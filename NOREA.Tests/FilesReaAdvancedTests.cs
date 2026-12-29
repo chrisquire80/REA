@@ -238,11 +238,15 @@ public sealed class FilesReaAdvancedTests : IDisposable
         Assert.True(Directory.Exists(nonEmpty));
         history.Clear();
 
-        // Copy -> undo deletes copy, preserves source
+        // Copy -> undo deletes copy, preserves source (requires verifiable SHA-256 & physical identity)
         string orig = Path.Combine(srcDir, "orig.txt");
         File.WriteAllText(orig, "originale");
         string copied = FileExplorerService.CopyEntry(orig, dstDir);
-        history.Record(new FileOperationRecord(FileOperationKind.Copy, "Copia", [new(orig, copied)], DateTime.UtcNow));
+        history.Record(new FileOperationRecord(
+            FileOperationKind.Copy,
+            "Copia",
+            [FileOperationHistory.CreateVerifiedCopyStep(orig, copied)],
+            DateTime.UtcNow));
         Assert.True(history.UndoLast().Success);
         Assert.True(File.Exists(orig));
         Assert.False(File.Exists(copied));
