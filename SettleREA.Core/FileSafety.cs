@@ -172,17 +172,20 @@ public sealed class ExternalNoteChangedException : IOException
     public string FilePath { get; }
     public string? BackupRecoveryPath { get; }
     public string? LocalRecoveryPath { get; }
+    public string? ConflictRecoveryPath { get; }
 
     public ExternalNoteChangedException(
         string filePath,
         string? message = null,
         string? backupRecoveryPath = null,
-        string? localRecoveryPath = null)
+        string? localRecoveryPath = null,
+        string? conflictRecoveryPath = null)
         : base(message ?? $"Il file '{Path.GetFileName(filePath)}' è stato modificato esternamente dopo l'apertura. Ricarica prima di salvare.")
     {
         FilePath = filePath;
         BackupRecoveryPath = backupRecoveryPath;
         LocalRecoveryPath = localRecoveryPath;
+        ConflictRecoveryPath = conflictRecoveryPath;
     }
 }
 
@@ -624,10 +627,11 @@ public static class SafeAtomicFileWriter
         string tempPath = $"{normalizedTarget}.{token}.tmp";
         string backupPath = $"{normalizedTarget}.{token}.bak";
         string localRecoveryPath = $"{normalizedTarget}.{token}.local.bak";
-        string rollbackDiscardPath = $"{normalizedTarget}.{token}.rollback.tmp";
+        string rollbackDiscardPath = $"{normalizedTarget}.{token}.rollback.bak";
         bool backupCreated = false;
         bool commitVerified = false;
         bool rollbackVerified = false;
+        bool deleteRollbackDiscard = false;
         bool backupKeepForRecovery = false;
 
         try
@@ -711,9 +715,42 @@ public static class SafeAtomicFileWriter
                             {
                                 rollbackVerified = true;
                                 backupCreated = false;
+
+                                bool discardMatchesLocal = false;
+                                try
+                                {
+                                    if (File.Exists(rollbackDiscardPath))
+                                    {
+                                        var discardSnap = NoteDiskSnapshot.Capture(rollbackDiscardPath);
+                                        discardMatchesLocal = discardSnap.Length == bytes.LongLength &&
+                                                              string.Equals(discardSnap.Sha256, expectedOutputSha, StringComparison.OrdinalIgnoreCase);
+                                    }
+                                }
+                                catch
+                                {
+                                    discardMatchesLocal = false;
+                                }
+
+                                if (discardMatchesLocal)
+                                {
+                                    deleteRollbackDiscard = true;
+                                    throw new ExternalNoteChangedException(
+                                        normalizedTarget,
+                                        $"Il file '{Path.GetFileName(normalizedTarget)}' è stato modificato esternamente durante il salvataggio. Modifica esterna ripristinata e verificata.");
+                                }
+
+                                // Una seconda modifica esterna è arrivata durante il rollback: conservala esplicitamente!
+                                string? savedLocal = TryWriteRecoveryCopy(localRecoveryPath, bytes, expectedOutputSha);
+                                string conflictPath = File.Exists(rollbackDiscardPath) ? rollbackDiscardPath : "";
                                 throw new ExternalNoteChangedException(
                                     normalizedTarget,
-                                    $"Il file '{Path.GetFileName(normalizedTarget)}' è stato modificato esternamente durante il salvataggio. Modifica esterna ripristinata e verificata.");
+                                    $"Conflitto concorrente durante il rollback di '{Path.GetFileName(normalizedTarget)}': " +
+                                    "una seconda modifica esterna è stata preservata" +
+                                    (conflictPath.Length > 0 ? $" in '{conflictPath}'" : "") +
+                                    (savedLocal is not null ? $"; copia locale in '{savedLocal}'." : "."),
+                                    backupRecoveryPath: null,
+                                    localRecoveryPath: savedLocal,
+                                    conflictRecoveryPath: conflictPath.Length > 0 ? conflictPath : null);
                             }
                         }
                         catch (ExternalNoteChangedException)
@@ -817,7 +854,8 @@ public static class SafeAtomicFileWriter
                 try { File.Delete(tempPath); } catch { }
             }
 
-            if (rollbackVerified && File.Exists(rollbackDiscardPath))
+            // Elimina rollbackDiscardPath soltanto se il suo SHA-256 coincide con quello della scrittura locale.
+            if (deleteRollbackDiscard && File.Exists(rollbackDiscardPath))
             {
                 try { File.Delete(rollbackDiscardPath); } catch { }
             }

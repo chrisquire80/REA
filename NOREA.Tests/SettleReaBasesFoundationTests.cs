@@ -607,6 +607,57 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
     }
 
     [Fact]
+    public void PreCommitToctouRollback_ConcurrentWriteDuringRollback_PreservesSecondExternalEditWithRecoveryPath()
+    {
+        string path = Path.Combine(_tempDir, "rollback-concurrent.md");
+        File.WriteAllText(path, "---\ntitle: RollbackRace\nstatus: Da fare\n---\n\nV1.\n");
+
+        var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+        var loaded = ws.GetNote("rollback-concurrent.md")!;
+
+        string ext1 = "---\ntitle: RollbackRace\nstatus: In corso\n---\n\nPrima modifica esterna TOCTOU.\n";
+        string ext2 = "---\ntitle: RollbackRace\nstatus: Completato\n---\n\nSeconda modifica esterna DURANTE rollback.\n";
+        string? ext1Sha = null;
+        string? ext2Sha = null;
+
+        SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = target =>
+        {
+            if (!string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) return;
+            File.WriteAllText(target, ext1);
+            ext1Sha = Sha256Hex(target);
+        };
+        SafeAtomicFileWriter.BeforeRollbackForTest = target =>
+        {
+            if (!string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) return;
+            File.WriteAllText(target, ext2);
+            ext2Sha = Sha256Hex(target);
+        };
+
+        try
+        {
+            var ex = Assert.Throws<ExternalNoteChangedException>(() =>
+                ws.CreateOrUpdateNote("RollbackRace", "Scrittura locale", existingFileName: "rollback-concurrent.md", expectedSnapshot: loaded.DiskSnapshot));
+
+            Assert.NotNull(ext1Sha);
+            Assert.NotNull(ext2Sha);
+            Assert.Equal(ext1Sha, Sha256Hex(path));
+            Assert.NotNull(ex.ConflictRecoveryPath);
+            Assert.True(File.Exists(ex.ConflictRecoveryPath));
+            Assert.Equal(ext2Sha, Sha256Hex(ex.ConflictRecoveryPath));
+            Assert.Contains(ex.ConflictRecoveryPath, ex.Message);
+            Assert.NotNull(ex.LocalRecoveryPath);
+            Assert.True(File.Exists(ex.LocalRecoveryPath));
+            Assert.Contains("Scrittura locale", File.ReadAllText(ex.LocalRecoveryPath));
+            Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+        }
+        finally
+        {
+            SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = null;
+            SafeAtomicFileWriter.BeforeRollbackForTest = null;
+        }
+    }
+
+    [Fact]
     public void InvalidSourceFolders_NeverFallbackToEntireWorkspace()
     {
         string validDir = Path.Combine(_tempDir, "Progetti");
