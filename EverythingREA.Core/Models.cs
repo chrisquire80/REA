@@ -54,6 +54,13 @@ public sealed class EverythingSettings
     public bool WatchFileSystem { get; set; } = true;
     public bool IncludeHidden { get; set; } = false;
 
+    // Ricerca nel contenuto (SQLite FTS5): disattivata e con cartelle vuote di default.
+    public bool ContentIndexingEnabled { get; set; } = false;
+    public List<string> ContentIndexedRoots { get; set; } = [];
+    public List<string> ContentExtensions { get; set; } = [".txt", ".md"];
+    public long ContentMaxFileBytes { get; set; } = 2L * 1024 * 1024;
+    public long ContentMaxIndexBytes { get; set; } = 256L * 1024 * 1024;
+
     public static string SettingsPath
     {
         get
@@ -76,6 +83,17 @@ public sealed class EverythingSettings
         }
     }
 
+    public static string ContentIndexPath
+    {
+        get
+        {
+            string? overridePath = Environment.GetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH");
+            return string.IsNullOrWhiteSpace(overridePath)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EverythingREA", "content-index.db")
+                : Path.GetFullPath(overridePath);
+        }
+    }
+
     public static EverythingSettings Load()
     {
         try
@@ -89,6 +107,14 @@ public sealed class EverythingSettings
                     loaded.ExcludedFolderNames ??= [];
                     if (loaded.IndexedRoots.Count == 0)
                         loaded.IndexedRoots = GetDefaultRoots();
+
+                    // ContentIndexedRoots resta intenzionalmente VUOTO finché l'utente non seleziona cartelle esplicite.
+                    loaded.ContentIndexedRoots = NormalizeRoots(loaded.ContentIndexedRoots);
+                    loaded.ContentExtensions = NormalizeExtensions(loaded.ContentExtensions);
+                    if (loaded.ContentMaxFileBytes < 1024)
+                        loaded.ContentMaxFileBytes = 2L * 1024 * 1024;
+                    if (loaded.ContentMaxIndexBytes < 64L * 1024)
+                        loaded.ContentMaxIndexBytes = 256L * 1024 * 1024;
                     return loaded;
                 }
             }
@@ -150,6 +176,25 @@ public sealed class EverythingSettings
             }
             catch { }
         }
+        return result;
+    }
+
+    public static List<string> NormalizeExtensions(IEnumerable<string>? extensions)
+    {
+        var result = new List<string>();
+        if (extensions is not null)
+        {
+            foreach (string raw in extensions)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string ext = raw.Trim().ToLowerInvariant();
+                if (!ext.StartsWith('.')) ext = "." + ext;
+                if (!result.Contains(ext, StringComparer.OrdinalIgnoreCase))
+                    result.Add(ext);
+            }
+        }
+        if (result.Count == 0)
+            result.AddRange([".txt", ".md"]);
         return result;
     }
 }

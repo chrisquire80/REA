@@ -7,4 +7,11 @@
     <AssemblyName>EverythingREA.Core</AssemblyName>
     <RootNamespace>EverythingREA</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="NOREA.Tests" />
+    <InternalsVisibleTo Include="NOREA.Benchmarks" />
+  </ItemGroup>
 </Project>

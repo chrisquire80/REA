@@ -93,3 +93,13 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 ```
+
+---
+
+## 6. Microsoft.Data.Sqlite, SQLitePCLRaw and SQLite
+
+EverythingREA.Core uses `Microsoft.Data.Sqlite` 10.0.16 (with transitive `SQLitePCLRaw.bundle_e_sqlite3` and native `e_sqlite3` with FTS5) for opt-in local full-text content indexing:
+
+- **Microsoft.Data.Sqlite**: Copyright (c) .NET Foundation and Contributors. Licensed under the MIT License (`https://github.com/dotnet/efcore/blob/main/LICENSE.txt`).
+- **SQLitePCLRaw.bundle_e_sqlite3**: Copyright (c) Eric Sink / SourceGear. Licensed under the Apache License 2.0 (`https://github.com/ericsink/SQLitePCL.raw/blob/master/LICENSE`).
+- **SQLite (`e_sqlite3`)**: Dedicated to the Public Domain (`https://www.sqlite.org/copyright.html`).

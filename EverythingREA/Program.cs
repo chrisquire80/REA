@@ -18,17 +18,32 @@ internal static class Program
             };
 
             string? exportDir = null;
+            string? exportContentDir = null;
+            string? contentQuery = null;
             var queryParts = new List<string>();
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i].Equals("--export-preview", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                     exportDir = args[++i];
+                else if (args[i].Equals("--export-content-preview", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    exportContentDir = args[++i];
+                else if (args[i].Equals("--query", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    contentQuery = args[++i];
                 else if (!args[i].StartsWith("--", StringComparison.Ordinal))
                     queryParts.Add(args[i]);
             }
 
             string initialQuery = string.Join(" ", queryParts);
             ApplicationConfiguration.Initialize();
+
+            if (!string.IsNullOrWhiteSpace(exportContentDir))
+            {
+                using var previewForm = new MainForm("", settingsOverride: null, autoIndexOnShow: false);
+                previewForm.Show();
+                Application.DoEvents();
+                previewForm.RunExportContentPreview(exportContentDir, contentQuery ?? initialQuery);
+                return;
+            }
 
             if (!string.IsNullOrWhiteSpace(exportDir))
             {

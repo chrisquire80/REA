@@ -26,15 +26,18 @@ public sealed class MainForm : Form
     private readonly EverythingSettings _settings;
     private readonly bool _autoIndexOnShow;
     private readonly FileIndexService _indexService = new();
+    private readonly ContentIndexService _contentIndexService;
     private readonly System.Windows.Forms.Timer _searchDebounce = new() { Interval = 75 };
     private readonly System.Windows.Forms.Timer _liveRefreshDebounce = new() { Interval = 400 };
     private readonly System.Windows.Forms.Timer _progressiveTimer = new() { Interval = 16 };
 
     private IReadOnlyList<FileIndexEntry> _results = [];
+    private IReadOnlyList<ContentSearchResult> _contentResults = [];
     private ListViewItem[]? _itemCache;
     private int _cacheStartIndex;
     private int _visibleLimit;
 
+    private SearchMode _searchMode = SearchMode.Name;
     private SortField _sortBy = SortField.Name;
     private bool _sortDescending;
     private QuickCategory _category = QuickCategory.All;
@@ -44,13 +47,17 @@ public sealed class MainForm : Form
     private bool _previewVisible = true;
     private bool _relayouting;
     private bool _isIndexing;
+    private bool _isContentIndexing;
     private bool _isSearching;
+    private bool _syncingContentCombos;
     private int _searchGeneration;
 
     private CancellationTokenSource? _indexCts;
+    private CancellationTokenSource? _contentIndexCts;
     private CancellationTokenSource? _searchCts;
     private Task? _activeSearchTask;
     private FileIndexEntry? _selectedEntry;
+    private ContentSearchResult? _selectedContentResult;
 
     // Header
     private readonly Panel _headerPanel = new() { Dock = DockStyle.Top };
@@ -80,11 +87,23 @@ public sealed class MainForm : Form
 
     // Filter card
     private readonly NoreaCardPanel _filterCard = new() { CornerRadius = 10 };
+    private readonly NoreaFluentButton _btnModeName = new() { Kind = NoreaButtonKind.Pill, Text = "Nome", IsActive = true, AccessibleName = "Modalità ricerca per nome (Alt+1)" };
+    private readonly NoreaFluentButton _btnModeContent = new() { Kind = NoreaButtonKind.Pill, Text = "Contenuto", IsActive = false, AccessibleName = "Modalità ricerca nel contenuto TXT/MD (Alt+2)" };
+    private readonly Panel _modeSeparator = new();
     private readonly Dictionary<QuickCategory, NoreaFluentButton> _categoryButtons = [];
     private readonly NoreaFluentButton _btnMatchCase = new() { Kind = NoreaButtonKind.Secondary, Text = "Maiuscole", AccessibleName = "Distinzione maiuscole e minuscole" };
     private readonly NoreaFluentButton _btnMatchPath = new() { Kind = NoreaButtonKind.Secondary, Text = "Percorso", AccessibleName = "Cerca anche nel percorso completo" };
     private readonly NoreaFluentButton _btnRegex = new() { Kind = NoreaButtonKind.Secondary, Text = "Regex", AccessibleName = "Usa espressioni regolari" };
     private readonly NoreaFluentButton _btnCancelSearch = new() { Kind = NoreaButtonKind.Danger, IconGlyph = "close", Text = "Annulla", Visible = false, AccessibleName = "Annulla ricerca in corso" };
+
+    // Content-mode filter controls
+    private readonly Label _lblContentFolder = new() { Text = "Cartella:", AutoSize = true, Visible = false, UseMnemonic = false };
+    private readonly ComboBox _contentFolderCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Visible = false, AccessibleName = "Filtra per cartella contenuto" };
+    private readonly Label _lblContentType = new() { Text = "Tipo:", AutoSize = true, Visible = false, UseMnemonic = false };
+    private readonly ComboBox _contentTypeCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Visible = false, AccessibleName = "Filtra per estensione contenuto" };
+    private readonly NoreaFluentButton _btnContentFolders = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Cartelle...", Visible = false, AccessibleName = "Configura cartelle indicizzate per contenuto" };
+    private readonly NoreaFluentButton _btnPauseContent = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "stop", Text = "Pausa", Visible = false, AccessibleName = "Metti in pausa o riprendi indicizzazione contenuto" };
+    private readonly NoreaFluentButton _btnCancelContent = new() { Kind = NoreaButtonKind.Danger, IconGlyph = "close", Text = "Annulla", Visible = false, AccessibleName = "Annulla indicizzazione contenuto" };
 
     // Results card
     private readonly NoreaCardPanel _resultsCard = new() { CornerRadius = 10 };
@@ -96,13 +115,15 @@ public sealed class MainForm : Form
     private readonly Label _lblPreviewTitle = new() { Text = "Anteprima rapida", AutoSize = true, UseMnemonic = false };
     private readonly PictureBox _previewImage = new() { SizeMode = PictureBoxSizeMode.Zoom, Visible = false, AccessibleName = "Anteprima immagine" };
     private readonly NoreaCardPanel _previewTextCard = new() { CornerRadius = 7 };
-    private readonly TextBox _previewText = new()
+    private readonly RichTextBox _previewText = new()
     {
         Multiline = true,
         ReadOnly = true,
-        ScrollBars = ScrollBars.Vertical,
+        ScrollBars = RichTextBoxScrollBars.Vertical,
         WordWrap = true,
         BorderStyle = BorderStyle.None,
+        DetectUrls = false,
+        HideSelection = false,
         AccessibleName = "Contenuto anteprima file"
     };
     private readonly Label _previewMeta = new() { AutoSize = false, UseMnemonic = false };
@@ -156,6 +177,17 @@ public sealed class MainForm : Form
     internal NoreaFluentButton ReindexButton => _btnReindex;
     internal NoreaFluentButton SettingsButton => _btnSettings;
     internal NoreaFluentButton ThemeButton => _btnTheme;
+    internal SearchMode CurrentSearchMode => _searchMode;
+    internal ContentIndexService ContentIndex => _contentIndexService;
+    internal IReadOnlyList<ContentSearchResult> CurrentContentResults => _contentResults;
+    internal RichTextBox PreviewRichTextBox => _previewText;
+    internal NoreaFluentButton ModeNameButton => _btnModeName;
+    internal NoreaFluentButton ModeContentButton => _btnModeContent;
+    internal NoreaFluentButton PauseContentButton => _btnPauseContent;
+    internal NoreaFluentButton CancelContentButton => _btnCancelContent;
+    internal ComboBox ContentFolderCombo => _contentFolderCombo;
+    internal ComboBox ContentTypeCombo => _contentTypeCombo;
+    internal bool IsContentIndexing => _isContentIndexing;
     internal NoreaFluentButton PreviewToggleButton => _btnPreview;
     internal ListView ResultsListView => _listView;
 
@@ -171,6 +203,7 @@ public sealed class MainForm : Form
         NoreaPalette? initialPalette = null)
     {
         _settings = settingsOverride ?? EverythingSettings.Load();
+        _contentIndexService = new ContentIndexService(initialSettings: _settings);
         _autoIndexOnShow = autoIndexOnShow;
         _basePalette = initialPalette ?? NoreaStyles.CurrentPalette;
         _palette = NoreaFluentChrome.ResolvePalette(_basePalette, HighContrastOverride);
@@ -233,11 +266,60 @@ public sealed class MainForm : Form
         if (_autoIndexOnShow)
             Shown += async (_, _) => await InitializeIndexAsync();
 
+        _contentIndexService.StatusChanged += status =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed || _searchMode != SearchMode.Content) return;
+                    UpdateContentStatusText(status);
+                });
+            }
+            catch { }
+        };
+
+        _contentIndexService.IndexChanged += _ =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed || _searchMode != SearchMode.Content || _isContentIndexing) return;
+                    Interlocked.Increment(ref _searchGeneration);
+                    SafeCancel(ref _searchCts);
+
+                    var st = _contentIndexService.CurrentStatus;
+                    if (st.IndexedFiles == 0)
+                    {
+                        ClearVisibleContentResults();
+                        UpdateContentStatusText(st);
+                        return;
+                    }
+
+                    if (_selectedEntry is not null)
+                    {
+                        var filter = new ContentPathFilter(_settings);
+                        string? owner = filter.FindOwningRoot(_selectedEntry.FullPath);
+                        if (owner is null || !filter.IsFileAllowed(_selectedEntry.FullPath, owner, out string? _skip))
+                            UpdatePreview(null);
+                    }
+
+                    _liveRefreshDebounce.Stop();
+                    _liveRefreshDebounce.Start();
+                });
+            }
+            catch { }
+        };
+
         FormClosing += (_, _) =>
         {
             CancelActiveOperations();
             _indexService.SaveCache();
             _indexService.Dispose();
+            _contentIndexService.Dispose();
         };
     }
 
@@ -277,15 +359,23 @@ public sealed class MainForm : Form
             }
         };
 
-        foreach (var b in new[] { _btnPreview, _btnSettings, _btnReindex, _btnTheme, _btnMatchCase, _btnMatchPath, _btnRegex, _btnCancelSearch, _btnOpen, _btnFolder, _btnCopyPath })
+        foreach (var b in new[] { _btnModeName, _btnModeContent, _btnPreview, _btnSettings, _btnReindex, _btnTheme, _btnMatchCase, _btnMatchPath, _btnRegex, _btnCancelSearch, _btnContentFolders, _btnPauseContent, _btnCancelContent, _btnOpen, _btnFolder, _btnCopyPath })
             b.Font = _btnFont;
 
         _btnPreview.Clicked += (_, _) => TogglePreview();
-        _btnSettings.Clicked += async (_, _) => await EditSettingsAsync();
+        _btnSettings.Clicked += async (_, _) => await EditSettingsAsync(_searchMode == SearchMode.Content ? 1 : 0);
         _btnReindex.Clicked += async (_, _) =>
         {
-            if (_isIndexing) CancelActiveOperations();
-            else await RebuildIndexAsync();
+            if (_searchMode == SearchMode.Content)
+            {
+                if (_isContentIndexing) CancelActiveOperations();
+                else await RebuildContentIndexAsync();
+            }
+            else
+            {
+                if (_isIndexing) CancelActiveOperations();
+                else await RebuildIndexAsync();
+            }
         };
         _btnTheme.Clicked += (_, _) =>
         {
@@ -297,6 +387,13 @@ public sealed class MainForm : Form
         _headerPanel.Controls.AddRange([_appIconBox, _brandLabel, _versionBadge, _searchBox, _btnPreview, _btnSettings, _btnReindex, _btnTheme]);
 
         // Filter bar
+        // Filter bar: Mode selector (Nome / Contenuto)
+        _btnModeName.Font = _pillFont;
+        _btnModeContent.Font = _pillFont;
+        _btnModeName.Clicked += (_, _) => SetSearchMode(SearchMode.Name);
+        _btnModeContent.Clicked += (_, _) => SetSearchMode(SearchMode.Content);
+        _filterCard.Controls.AddRange([_btnModeName, _btnModeContent, _modeSeparator]);
+
         (QuickCategory Cat, string Label)[] categories =
         [
             (QuickCategory.All, "Tutti"),
@@ -332,6 +429,29 @@ public sealed class MainForm : Form
         _btnMatchPath.Clicked += (_, _) => { _matchPath = !_matchPath; _btnMatchPath.IsActive = _matchPath; _ = ExecuteSearchAsync(); };
         _btnRegex.Clicked += (_, _) => { _useRegex = !_useRegex; _btnRegex.IsActive = _useRegex; _ = ExecuteSearchAsync(); };
         _filterCard.Controls.AddRange([_btnMatchCase, _btnMatchPath, _btnRegex, _btnCancelSearch]);
+
+        // Content filter controls
+        _lblContentFolder.Font = _metaFont;
+        _lblContentType.Font = _metaFont;
+        _contentFolderCombo.Font = _metaFont;
+        _contentTypeCombo.Font = _metaFont;
+        _contentTypeCombo.Items.AddRange(["Tutti (TXT, MD)", ".txt", ".md"]);
+        _contentTypeCombo.SelectedIndex = 0;
+        _contentFolderCombo.SelectedIndexChanged += (_, _) =>
+        {
+            if (_syncingContentCombos || _searchMode != SearchMode.Content) return;
+            _ = ExecuteSearchAsync();
+        };
+        _contentTypeCombo.SelectedIndexChanged += (_, _) =>
+        {
+            if (_syncingContentCombos || _searchMode != SearchMode.Content) return;
+            _ = ExecuteSearchAsync();
+        };
+        _btnContentFolders.Clicked += async (_, _) => await EditSettingsAsync(initialTab: 1);
+        _btnPauseContent.Clicked += (_, _) => ToggleContentPause();
+        _btnCancelContent.Clicked += (_, _) => CancelActiveOperations();
+        _filterCard.Controls.AddRange([_lblContentFolder, _contentFolderCombo, _lblContentType, _contentTypeCombo, _btnContentFolders, _btnPauseContent, _btnCancelContent]);
+        SyncContentFilterCombos();
 
         // Virtual ListView
         _listView.View = View.Details;
@@ -421,7 +541,17 @@ public sealed class MainForm : Form
         }
         if (ctrl && key == Keys.Oemcomma)
         {
-            _ = EditSettingsAsync();
+            _ = EditSettingsAsync(_searchMode == SearchMode.Content ? 1 : 0);
+            return true;
+        }
+        if (alt && key == Keys.D1)
+        {
+            SetSearchMode(SearchMode.Name);
+            return true;
+        }
+        if (alt && key == Keys.D2)
+        {
+            SetSearchMode(SearchMode.Content);
             return true;
         }
         if (alt && key == Keys.P)
@@ -431,7 +561,10 @@ public sealed class MainForm : Form
         }
         if (key == Keys.F5)
         {
-            _ = RebuildIndexAsync();
+            if (_searchMode == SearchMode.Content)
+                _ = RebuildContentIndexAsync();
+            else
+                _ = RebuildIndexAsync();
             return true;
         }
         if (key == Keys.Escape)
@@ -485,11 +618,25 @@ public sealed class MainForm : Form
 
         _bodyHost.BackColor = _palette.Bg;
         _filterCard.ApplyPalette(_palette, usePanelBg: true);
+        _btnModeName.ApplyPalette(_palette);
+        _btnModeContent.ApplyPalette(_palette);
+        _modeSeparator.BackColor = _palette.BorderStrong;
         UpdateCategoryButtons();
         _btnMatchCase.ApplyPalette(_palette);
         _btnMatchPath.ApplyPalette(_palette);
         _btnRegex.ApplyPalette(_palette);
         _btnCancelSearch.ApplyPalette(_palette);
+        _lblContentFolder.BackColor = _palette.PanelBg;
+        _lblContentFolder.ForeColor = _palette.TextSecondary;
+        _lblContentType.BackColor = _palette.PanelBg;
+        _lblContentType.ForeColor = _palette.TextSecondary;
+        _contentFolderCombo.BackColor = _palette.InputBg;
+        _contentFolderCombo.ForeColor = _palette.TextPrimary;
+        _contentTypeCombo.BackColor = _palette.InputBg;
+        _contentTypeCombo.ForeColor = _palette.TextPrimary;
+        _btnContentFolders.ApplyPalette(_palette);
+        _btnPauseContent.ApplyPalette(_palette);
+        _btnCancelContent.ApplyPalette(_palette);
 
         _resultsCard.ApplyPalette(_palette);
         _listView.BackColor = _palette.CardBg;
@@ -505,6 +652,19 @@ public sealed class MainForm : Form
         _previewText.BackColor = _palette.InputBg;
         _previewText.ForeColor = _palette.TextPrimary;
         NoreaFluentChrome.ApplyDarkScrollbars(_previewText, _palette.IsDark);
+        if (_previewText.TextLength > 0)
+        {
+            if (_searchMode == SearchMode.Content
+                && _selectedContentResult is { MatchedTerms.Count: > 0 } activeHit
+                && File.Exists(activeHit.Entry.FullPath))
+            {
+                RenderHighlightedContentPreview(activeHit.Entry.FullPath, activeHit.MatchedTerms);
+            }
+            else
+            {
+                ResetPreviewTextStyle();
+            }
+        }
         _previewMeta.BackColor = _palette.PanelBg;
         _previewMeta.ForeColor = _palette.TextMuted;
         _btnOpen.ApplyPalette(_palette);
@@ -593,23 +753,67 @@ public sealed class MainForm : Form
         int y = (_filterCard.Height - ph) / 2;
         int gap = S(5);
 
-        foreach (var kv in _categoryButtons)
-        {
-            var sz = TextRenderer.MeasureText(kv.Value.Text, _pillFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-            int w = Math.Max(S(50), sz.Width + S(20));
-            kv.Value.Bounds = new Rectangle(x, y, w, ph);
-            x += w + gap;
-        }
+        // Mode pills (always visible)
+        _btnModeName.Bounds = new Rectangle(x, y, S(62), ph); x += S(62) + S(4);
+        _btnModeContent.Bounds = new Rectangle(x, y, S(86), ph); x += S(86) + S(8);
+        _modeSeparator.Bounds = new Rectangle(x, y + S(4), 1, ph - S(8)); x += S(9);
 
-        int rx = _filterCard.Width - S(10);
-        if (_btnCancelSearch.Visible)
+        bool isContent = _searchMode == SearchMode.Content;
+        foreach (var kv in _categoryButtons)
+            kv.Value.Visible = !isContent;
+        _btnMatchCase.Visible = !isContent;
+        _btnMatchPath.Visible = !isContent;
+        _btnRegex.Visible = !isContent;
+
+        _lblContentFolder.Visible = isContent;
+        _contentFolderCombo.Visible = isContent;
+        _lblContentType.Visible = isContent;
+        _contentTypeCombo.Visible = isContent;
+        _btnContentFolders.Visible = isContent;
+        _btnPauseContent.Visible = isContent && _isContentIndexing;
+        _btnCancelContent.Visible = isContent && _isContentIndexing;
+
+        if (!isContent)
         {
-            _btnCancelSearch.Bounds = new Rectangle(rx - S(84), y, S(84), ph);
-            rx = _btnCancelSearch.Left - S(6);
+            foreach (var kv in _categoryButtons)
+            {
+                var sz = TextRenderer.MeasureText(kv.Value.Text, _pillFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                int w = Math.Max(S(50), sz.Width + S(20));
+                kv.Value.Bounds = new Rectangle(x, y, w, ph);
+                x += w + gap;
+            }
+
+            int rx = _filterCard.Width - S(10);
+            if (_btnCancelSearch.Visible)
+            {
+                _btnCancelSearch.Bounds = new Rectangle(rx - S(84), y, S(84), ph);
+                rx = _btnCancelSearch.Left - S(6);
+            }
+            _btnRegex.Bounds = new Rectangle(rx - S(68), y, S(68), ph); rx = _btnRegex.Left - gap;
+            _btnMatchPath.Bounds = new Rectangle(rx - S(76), y, S(76), ph); rx = _btnMatchPath.Left - gap;
+            _btnMatchCase.Bounds = new Rectangle(rx - S(86), y, S(86), ph);
         }
-        _btnRegex.Bounds = new Rectangle(rx - S(68), y, S(68), ph); rx = _btnRegex.Left - gap;
-        _btnMatchPath.Bounds = new Rectangle(rx - S(76), y, S(76), ph); rx = _btnMatchPath.Left - gap;
-        _btnMatchCase.Bounds = new Rectangle(rx - S(86), y, S(86), ph);
+        else
+        {
+            _btnCancelSearch.Visible = false;
+            _lblContentFolder.Location = new Point(x, (_filterCard.Height - _lblContentFolder.Height) / 2);
+            x = _lblContentFolder.Right + S(6);
+            int folderW = Math.Min(S(240), Math.Max(S(130), _filterCard.Width / 4));
+            _contentFolderCombo.Bounds = new Rectangle(x, (_filterCard.Height - _contentFolderCombo.PreferredHeight) / 2, folderW, _contentFolderCombo.PreferredHeight);
+            x = _contentFolderCombo.Right + S(12);
+
+            _lblContentType.Location = new Point(x, (_filterCard.Height - _lblContentType.Height) / 2);
+            x = _lblContentType.Right + S(6);
+            _contentTypeCombo.Bounds = new Rectangle(x, (_filterCard.Height - _contentTypeCombo.PreferredHeight) / 2, S(128), _contentTypeCombo.PreferredHeight);
+
+            int rx = _filterCard.Width - S(10);
+            _btnContentFolders.Bounds = new Rectangle(rx - S(102), y, S(102), ph); rx = _btnContentFolders.Left - gap;
+            if (_isContentIndexing)
+            {
+                _btnCancelContent.Bounds = new Rectangle(rx - S(84), y, S(84), ph); rx = _btnCancelContent.Left - gap;
+                _btnPauseContent.Bounds = new Rectangle(rx - S(88), y, S(88), ph);
+            }
+        }
     }
 
     private void LayoutPreviewCard()
@@ -634,7 +838,7 @@ public sealed class MainForm : Form
         _btnFolder.Bounds = new Rectangle(_btnOpen.Right + btnGap, btnY, bw, btnH);
         _btnCopyPath.Bounds = new Rectangle(_btnFolder.Right + btnGap, btnY, w - bw * 2 - btnGap * 2, btnH);
 
-        int metaH = S(96);
+        int metaH = S(112);
         _previewMeta.Bounds = new Rectangle(pad, btnY - S(8) - metaH, w, metaH);
 
         int textH = Math.Max(S(60), _previewMeta.Top - y - S(10));
@@ -653,7 +857,161 @@ public sealed class MainForm : Form
 
     private void UpdateRootsSummary()
     {
-        _rootsSummaryLabel.Text = $"Percorsi: {string.Join(" · ", _settings.IndexedRoots)}";
+        if (_searchMode == SearchMode.Content)
+        {
+            _rootsSummaryLabel.Text = _settings.ContentIndexedRoots.Count == 0
+                ? "Cartelle contenuto: nessuna selezionata"
+                : $"Contenuto: {string.Join(" · ", _settings.ContentIndexedRoots)}";
+        }
+        else
+        {
+            _rootsSummaryLabel.Text = $"Percorsi: {string.Join(" · ", _settings.IndexedRoots)}";
+        }
+    }
+
+    internal void SetSearchMode(SearchMode mode)
+    {
+        if (_searchMode == mode) return;
+        _searchMode = mode;
+        _btnModeName.IsActive = mode == SearchMode.Name;
+        _btnModeContent.IsActive = mode == SearchMode.Content;
+        _btnModeName.Invalidate();
+        _btnModeContent.Invalidate();
+
+        if (mode == SearchMode.Content)
+        {
+            _searchBox.PlaceholderText = "Cerca parole o \"frasi esatte\" nel contenuto (TXT, MD)...";
+            _listView.Columns[1].Text = "Estratto";
+            SyncContentFilterCombos();
+            UpdateContentStatusText(_contentIndexService.CurrentStatus);
+        }
+        else
+        {
+            _searchBox.PlaceholderText = "Cerca file e cartelle... (*.cs, ext:md;json, !obj, size:>1mb)";
+            _listView.Columns[1].Text = "Percorso";
+        }
+
+        LayoutFilterCard();
+        UpdateRootsSummary();
+        InvalidateItemCache();
+        _ = ExecuteSearchAsync();
+    }
+
+    private void SyncContentFilterCombos()
+    {
+        _syncingContentCombos = true;
+        try
+        {
+            string? prev = _contentFolderCombo.SelectedItem?.ToString();
+            _contentFolderCombo.Items.Clear();
+            _contentFolderCombo.Items.Add("Tutte le cartelle");
+            foreach (string root in _settings.ContentIndexedRoots)
+                _contentFolderCombo.Items.Add(root);
+            int idx = prev is not null ? _contentFolderCombo.Items.IndexOf(prev) : 0;
+            _contentFolderCombo.SelectedIndex = idx >= 0 ? idx : 0;
+        }
+        finally
+        {
+            _syncingContentCombos = false;
+        }
+    }
+
+    private void UpdateContentStatusText(ContentIndexStatus status)
+    {
+        if (_settings.ContentIndexedRoots.Count == 0 && status.IndexedFiles == 0)
+        {
+            _statusLabel.Text = "Nessuna cartella contenuto selezionata. Clicca «Cartelle...» per scegliere quali documenti TXT/MD indicizzare.";
+            return;
+        }
+
+        string baseText = status.State switch
+        {
+            ContentIndexState.Indexing => $"Indicizzazione contenuto: {status.IndexedFiles:N0} file…",
+            ContentIndexState.Paused => $"Indicizzazione contenuto in pausa ({status.IndexedFiles:N0} file).",
+            ContentIndexState.Cancelled => $"Indicizzazione interrotta ({status.IndexedFiles:N0} file — risultati parziali).",
+            ContentIndexState.Error => $"Errore indice contenuto: {status.ErrorMessage}",
+            _ => $"Indice contenuto: {status.IndexedFiles:N0} file TXT/MD · {SearchSession.FormatSize(status.IndexSizeBytes)}"
+        };
+        if (status.SkippedTooLarge > 0 && status.State != ContentIndexState.Error)
+            baseText += $" · {status.SkippedTooLarge} file > limite saltati";
+        if (status.IsIncomplete && !string.IsNullOrWhiteSpace(status.IncompleteReason) && status.State != ContentIndexState.Error)
+            baseText += $" · ⚠ {status.IncompleteReason}";
+        _statusLabel.Text = baseText;
+    }
+
+    private void ToggleContentPause()
+    {
+        if (!_isContentIndexing) return;
+        if (_contentIndexService.IsPaused)
+        {
+            _contentIndexService.Resume();
+            _btnPauseContent.Text = "Pausa";
+            _btnPauseContent.IconGlyph = "stop";
+        }
+        else
+        {
+            _contentIndexService.Pause();
+            _btnPauseContent.Text = "Riprendi";
+            _btnPauseContent.IconGlyph = "play";
+        }
+        _btnPauseContent.Invalidate();
+    }
+
+    internal async Task<ContentIndexStatus> RebuildContentIndexAsync()
+    {
+        SafeCancel(ref _contentIndexCts);
+        var cts = new CancellationTokenSource();
+        _contentIndexCts = cts;
+        var token = cts.Token;
+
+        await RunOnUiAsync(() =>
+        {
+            _isContentIndexing = true;
+            _btnPauseContent.Text = "Pausa";
+            _btnPauseContent.IconGlyph = "stop";
+            LayoutFilterCard();
+            _statusBar.Invalidate();
+        });
+
+        var progress = new Progress<ContentIndexStatus>(st =>
+        {
+            _ = RunOnUiAsync(() =>
+            {
+                if (_searchMode == SearchMode.Content)
+                    UpdateContentStatusText(st);
+            });
+        });
+
+        try
+        {
+            var result = await _contentIndexService.RebuildOrUpdateAsync(_settings, progress, token).ConfigureAwait(false);
+            Task? refreshTask = null;
+            await RunOnUiAsync(() =>
+            {
+                if (_searchMode == SearchMode.Content)
+                {
+                    UpdateContentStatusText(result);
+                    refreshTask = ExecuteSearchAsync();
+                }
+            }).ConfigureAwait(false);
+            if (refreshTask is not null)
+                await refreshTask.ConfigureAwait(false);
+            return result;
+        }
+        finally
+        {
+            await RunOnUiAsync(() =>
+            {
+                if (ReferenceEquals(_contentIndexCts, cts))
+                {
+                    _contentIndexCts = null;
+                    _isContentIndexing = false;
+                    LayoutFilterCard();
+                    _statusBar.Invalidate();
+                }
+            }).ConfigureAwait(false);
+            cts.Dispose();
+        }
     }
 
     internal void TogglePreview()
@@ -804,19 +1162,24 @@ public sealed class MainForm : Form
     {
         bool wasSearching = _isSearching || _searchCts is not null;
         bool wasIndexing = _isIndexing || _indexCts is not null;
+        bool wasContentIndexing = _isContentIndexing || _contentIndexCts is not null;
         _searchDebounce.Stop();
         _liveRefreshDebounce.Stop();
         _progressiveTimer.Stop();
         if (wasSearching)
             Interlocked.Increment(ref _searchGeneration);
         SafeCancel(ref _indexCts);
+        SafeCancel(ref _contentIndexCts);
         SafeCancel(ref _searchCts);
+        _contentIndexService.Resume();
         _isSearching = false;
         _btnCancelSearch.Visible = false;
-        if (wasSearching && wasIndexing)
+        if (wasSearching && (wasIndexing || wasContentIndexing))
             _statusLabel.Text = "Operazione annullata.";
         else if (wasSearching)
             _statusLabel.Text = "Ricerca annullata.";
+        else if (wasContentIndexing)
+            _statusLabel.Text = "Indicizzazione contenuto annullata (risultati parziali).";
         LayoutFilterCard();
         _statusBar.Invalidate();
     }
@@ -840,18 +1203,128 @@ public sealed class MainForm : Form
         var token = cts.Token;
 
         string query = _searchBox.Text;
+        var mode = _searchMode;
         var options = SearchSession.CreateOptions(_matchCase, _matchPath, _useRegex, _category);
         var sortBy = _sortBy;
         bool sortDesc = _sortDescending;
 
+        string? contentFolder = _contentFolderCombo.SelectedIndex > 0 ? _contentFolderCombo.SelectedItem?.ToString() : null;
+        string? contentExt = _contentTypeCombo.SelectedIndex switch
+        {
+            1 => ".txt",
+            2 => ".md",
+            _ => null
+        };
+        var contentOptions = new ContentSearchOptions(contentFolder, contentExt, 500);
+
         _isSearching = true;
-        _btnCancelSearch.Visible = true;
+        if (mode == SearchMode.Name) _btnCancelSearch.Visible = true;
         LayoutFilterCard();
         _statusBar.Invalidate();
 
-        var task = RunSearchCoreAsync(gen, query, options, sortBy, sortDesc, cts, token);
+        var task = mode == SearchMode.Content
+            ? RunContentSearchCoreAsync(gen, query, contentOptions, cts, token)
+            : RunSearchCoreAsync(gen, query, options, sortBy, sortDesc, cts, token);
         _activeSearchTask = task;
         return task;
+    }
+
+    private async Task RunContentSearchCoreAsync(
+        int gen,
+        string query,
+        ContentSearchOptions options,
+        CancellationTokenSource cts,
+        CancellationToken token)
+    {
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            var found = await Task.Run(() =>
+            {
+                token.ThrowIfCancellationRequested();
+                return _contentIndexService.Search(query, options, token);
+            }, token).ConfigureAwait(false);
+            sw.Stop();
+
+            await RunOnUiAsync(() =>
+            {
+                if (gen != _searchGeneration || token.IsCancellationRequested)
+                {
+                    Interlocked.Increment(ref _discardedStaleSearchCount);
+                    return;
+                }
+
+                _contentResults = found;
+                _results = found.Select(r => r.Entry).ToList();
+                InvalidateItemCache();
+                _visibleLimit = Math.Min(_results.Count, ProgressiveBatchSize);
+                _listView.VirtualListSize = _visibleLimit;
+                _listView.Invalidate();
+                LastSearchOutcome = SearchOutcome.Completed;
+
+                if (_selectedEntry is not null)
+                {
+                    var matchingFresh = found.FirstOrDefault(r =>
+                        string.Equals(r.Entry.FullPath, _selectedEntry.FullPath, StringComparison.OrdinalIgnoreCase));
+                    if (matchingFresh is null)
+                    {
+                        _selectedContentResult = null;
+                        _listView.SelectedIndices.Clear();
+                        UpdatePreview(null);
+                    }
+                    else
+                    {
+                        _selectedContentResult = matchingFresh;
+                        UpdatePreview(matchingFresh.Entry);
+                    }
+                }
+                else if (found.Count == 0 && _selectedContentResult is not null)
+                {
+                    _selectedContentResult = null;
+                    UpdatePreview(null);
+                }
+
+                var st = _contentIndexService.CurrentStatus;
+                if (string.IsNullOrWhiteSpace(query))
+                {
+                    UpdateContentStatusText(st);
+                }
+                else
+                {
+                    string msg = $"{found.Count:N0} documenti trovati nel contenuto ({st.IndexedFiles:N0} indicizzati) · {sw.ElapsedMilliseconds} ms";
+                    if (st.IsIncomplete && !string.IsNullOrWhiteSpace(st.IncompleteReason))
+                        msg += $" · ⚠ {st.IncompleteReason}";
+                    _statusLabel.Text = msg;
+                }
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Interlocked.Increment(ref _cancelledSearchCount);
+            await RunOnUiAsync(() =>
+            {
+                if (gen == _searchGeneration)
+                {
+                    LastSearchOutcome = SearchOutcome.Cancelled;
+                    _statusLabel.Text = "Ricerca annullata.";
+                }
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            await RunOnUiAsync(() =>
+            {
+                if (gen == _searchGeneration)
+                {
+                    _isSearching = false;
+                    LayoutFilterCard();
+                    _statusBar.Invalidate();
+                }
+                if (ReferenceEquals(_searchCts, cts))
+                    _searchCts = null;
+            }).ConfigureAwait(false);
+            cts.Dispose();
+        }
     }
 
     private async Task RunSearchCoreAsync(
@@ -961,13 +1434,16 @@ public sealed class MainForm : Form
         _cacheStartIndex = 0;
     }
 
-    private ListViewItem BuildListViewItem(FileIndexEntry entry)
+    private ListViewItem BuildListViewItem(int index, FileIndexEntry entry)
     {
         string name = entry.IsDirectory ? $"▸ {entry.Name}" : entry.Name;
+        string secondCol = _searchMode == SearchMode.Content && index >= 0 && index < _contentResults.Count
+            ? _contentResults[index].Snippet.Replace("\r", " ").Replace("\n", " ")
+            : entry.Directory;
         string sizeText = entry.IsDirectory ? "<DIR>" : SearchSession.FormatSize(entry.SizeBytes);
         string dateText = entry.ModifiedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
         string typeText = entry.IsDirectory ? "Cartella" : (string.IsNullOrEmpty(entry.Extension) ? "File" : entry.Extension.TrimStart('.').ToUpperInvariant());
-        return new ListViewItem([name, entry.Directory, sizeText, dateText, typeText]);
+        return new ListViewItem([name, secondCol, sizeText, dateText, typeText]);
     }
 
     private void OnCacheVirtualItems(object? sender, CacheVirtualItemsEventArgs e)
@@ -981,7 +1457,7 @@ public sealed class MainForm : Form
         _cacheStartIndex = start;
         _itemCache = new ListViewItem[len];
         for (int i = 0; i < len; i++)
-            _itemCache[i] = BuildListViewItem(_results[start + i]);
+            _itemCache[i] = BuildListViewItem(start + i, _results[start + i]);
     }
 
     private void OnRetrieveVirtualItem(object? sender, RetrieveVirtualItemEventArgs e)
@@ -998,7 +1474,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        e.Item = BuildListViewItem(_results[e.ItemIndex]);
+        e.Item = BuildListViewItem(e.ItemIndex, _results[e.ItemIndex]);
     }
 
     private void OnColumnClick(object? sender, ColumnClickEventArgs e)
@@ -1013,6 +1489,7 @@ public sealed class MainForm : Form
         _listView.SelectedIndices.Clear();
         _listView.SelectedIndices.Add(index);
         _listView.EnsureVisible(index);
+        _selectedContentResult = _searchMode == SearchMode.Content && index < _contentResults.Count ? _contentResults[index] : null;
         UpdatePreview(_results[index]);
         return true;
     }
@@ -1021,6 +1498,7 @@ public sealed class MainForm : Form
     {
         if (_listView.SelectedIndices.Count == 0) return null;
         int idx = _listView.SelectedIndices[0];
+        _selectedContentResult = _searchMode == SearchMode.Content && idx >= 0 && idx < _contentResults.Count ? _contentResults[idx] : null;
         return idx >= 0 && idx < _results.Count ? _results[idx] : null;
     }
 
@@ -1067,10 +1545,18 @@ public sealed class MainForm : Form
             }
             else if (PreviewTextExtensions.Contains(entry.Extension) && File.Exists(entry.FullPath))
             {
-                using var fs = new FileStream(entry.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                byte[] buffer = new byte[Math.Min(MaxPreviewTextBytes, (int)Math.Min(fs.Length, MaxPreviewTextBytes))];
-                int read = fs.Read(buffer, 0, buffer.Length);
-                _previewText.Text = Encoding.UTF8.GetString(buffer, 0, read).Replace("\n", "\r\n").Replace("\r\r\n", "\r\n");
+                if (_searchMode == SearchMode.Content && _selectedContentResult is { MatchedTerms.Count: > 0 } contentHit)
+                {
+                    RenderHighlightedContentPreview(entry.FullPath, contentHit.MatchedTerms);
+                }
+                else
+                {
+                    using var fs = new FileStream(entry.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    byte[] buffer = new byte[Math.Min(MaxPreviewTextBytes, (int)Math.Min(fs.Length, MaxPreviewTextBytes))];
+                    int read = fs.Read(buffer, 0, buffer.Length);
+                    _previewText.Text = ContentIndexService.DecodeTextPreservingUnicode(buffer.AsSpan(0, read)).Replace("\n", "\r\n").Replace("\r\r\n", "\r\n");
+                    ResetPreviewTextStyle();
+                }
             }
             else
             {
@@ -1083,6 +1569,92 @@ public sealed class MainForm : Form
         }
 
         LayoutPreviewCard();
+    }
+
+    private void ResetPreviewTextStyle()
+    {
+        _previewText.SelectAll();
+        _previewText.SelectionBackColor = _palette.InputBg;
+        _previewText.SelectionColor = _palette.TextPrimary;
+        _previewText.SelectionFont = _monoFont;
+        _previewText.Select(0, 0);
+    }
+
+    private void RenderHighlightedContentPreview(string fullPath, IReadOnlyList<string> terms)
+    {
+        var filter = new ContentPathFilter(_settings);
+        FileStream? fs;
+        string? skipReason;
+        try
+        {
+            if (!filter.TryOpenVerifiedReadStream(fullPath, out fs, out skipReason) || fs is null)
+            {
+                _previewText.Text = $"Anteprima bloccata: percorso fuori dal perimetro autorizzato o collegamento/junction non consentito ({skipReason ?? "non autorizzato"}).";
+                ResetPreviewTextStyle();
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _previewText.Text = $"Impossibile leggere l'anteprima (file bloccato o accesso negato): {ex.Message}";
+            ResetPreviewTextStyle();
+            return;
+        }
+
+        ContentPreviewSlice slice;
+        using (fs)
+        {
+            slice = ContentIndexService.BuildPreviewFromStream(fs, _settings.ContentMaxFileBytes, terms);
+        }
+
+        string fullText = slice.Text;
+        _previewText.Text = fullText;
+        ResetPreviewTextStyle();
+
+        var compareInfo = System.Globalization.CultureInfo.InvariantCulture.CompareInfo;
+        const System.Globalization.CompareOptions opts = System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.IgnoreNonSpace;
+        Color hlBg = _palette.IsDark ? Color.FromArgb(160, 110, 22) : Color.FromArgb(255, 224, 130);
+        Color hlFg = _palette.IsDark ? Color.White : Color.FromArgb(20, 20, 20);
+        using var boldFont = new Font(_monoFont, FontStyle.Bold);
+
+        int firstHit = -1;
+        int totalHits = 0;
+        foreach (string term in terms.Where(t => !string.IsNullOrWhiteSpace(t)).OrderByDescending(t => t.Length))
+        {
+            int idx = 0;
+            while (idx < fullText.Length)
+            {
+                int found = compareInfo.IndexOf(fullText, term, idx, opts);
+                if (found < 0) break;
+                int len = Math.Min(term.Length, fullText.Length - found);
+                _previewText.Select(found, len);
+                _previewText.SelectionBackColor = hlBg;
+                _previewText.SelectionColor = hlFg;
+                _previewText.SelectionFont = boldFont;
+                if (firstHit < 0 || found < firstHit) firstHit = found;
+                totalHits++;
+                idx = found + Math.Max(1, len);
+            }
+        }
+
+        if (firstHit >= 0)
+        {
+            _previewText.Select(firstHit, 0);
+            _previewText.ScrollToCaret();
+        }
+        else
+        {
+            _previewText.Select(0, 0);
+        }
+
+        if (totalHits > 0)
+        {
+            const string marker = "\nCorrispondenze evidenziate:";
+            int existing = _previewMeta.Text.IndexOf(marker, StringComparison.Ordinal);
+            string baseMeta = existing >= 0 ? _previewMeta.Text[..existing] : _previewMeta.Text;
+            string windowNote = slice.IsWindowed ? $" (finestra su {slice.TotalDocumentChars:N0} caratteri)" : "";
+            _previewMeta.Text = $"{baseMeta}{marker} {totalHits}{windowNote}";
+        }
     }
 
     private void OpenSelected()
@@ -1149,13 +1721,13 @@ public sealed class MainForm : Form
         }
     }
 
-    private async Task EditSettingsAsync()
+    private async Task EditSettingsAsync(int initialTab = 0)
     {
         float s = DeviceDpi / 96f;
         using var dialog = new Form
         {
-            Text = "Impostazioni e cartelle indicizzate — EverythingREA",
-            ClientSize = new Size((int)(640 * s), (int)(440 * s)),
+            Text = "Impostazioni — EverythingREA",
+            ClientSize = new Size((int)(660 * s), (int)(490 * s)),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
@@ -1166,94 +1738,26 @@ public sealed class MainForm : Form
         };
         dialog.HandleCreated += (_, _) => NoreaFluentChrome.ApplyWindows11Frame(dialog, _palette);
 
-        var lblRoots = new Label
+        var tabs = new TabControl
         {
-            Text = "Cartelle o dischi indicizzati (un percorso per riga):",
-            Location = new Point((int)(18 * s), (int)(16 * s)),
-            AutoSize = true,
-            ForeColor = _palette.TextSecondary,
-            BackColor = _palette.Bg
+            Bounds = new Rectangle((int)(14 * s), (int)(12 * s), (int)(632 * s), (int)(420 * s))
         };
-        var rootsCard = new NoreaCardPanel
-        {
-            CornerRadius = 6,
-            FillColor = _palette.InputBg,
-            BorderColor = _palette.BorderStrong,
-            Bounds = new Rectangle((int)(18 * s), (int)(40 * s), (int)(604 * s), (int)(130 * s))
-        };
-        var txtRoots = new TextBox
-        {
-            Multiline = true,
-            ScrollBars = ScrollBars.Vertical,
-            BorderStyle = BorderStyle.None,
-            Font = _monoFont,
-            BackColor = _palette.InputBg,
-            ForeColor = _palette.TextPrimary,
-            Text = string.Join(Environment.NewLine, _settings.IndexedRoots),
-            AccessibleName = "Cartelle indicizzate",
-            Bounds = new Rectangle((int)(8 * s), (int)(8 * s), rootsCard.Width - (int)(16 * s), rootsCard.Height - (int)(16 * s))
-        };
+
+        // Tab 1: Nome
+        var tabName = new TabPage("Ricerca per nome") { BackColor = _palette.Bg, ForeColor = _palette.TextPrimary };
+        var lblRoots = new Label { Text = "Cartelle o dischi indicizzati (un percorso per riga):", Location = new Point((int)(12 * s), (int)(12 * s)), AutoSize = true, ForeColor = _palette.TextSecondary, BackColor = _palette.Bg };
+        var rootsCard = new NoreaCardPanel { CornerRadius = 6, FillColor = _palette.InputBg, BorderColor = _palette.BorderStrong, Bounds = new Rectangle((int)(12 * s), (int)(36 * s), (int)(596 * s), (int)(122 * s)) };
+        var txtRoots = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, Font = _monoFont, BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary, Text = string.Join(Environment.NewLine, _settings.IndexedRoots), AccessibleName = "Cartelle indicizzate", Bounds = new Rectangle((int)(8 * s), (int)(8 * s), rootsCard.Width - (int)(16 * s), rootsCard.Height - (int)(16 * s)) };
         rootsCard.Controls.Add(txtRoots);
 
-        var lblExcl = new Label
-        {
-            Text = "Cartelle escluse (un nome per riga):",
-            Location = new Point((int)(18 * s), (int)(184 * s)),
-            AutoSize = true,
-            ForeColor = _palette.TextSecondary,
-            BackColor = _palette.Bg
-        };
-        var exclCard = new NoreaCardPanel
-        {
-            CornerRadius = 6,
-            FillColor = _palette.InputBg,
-            BorderColor = _palette.BorderStrong,
-            Bounds = new Rectangle((int)(18 * s), (int)(208 * s), (int)(604 * s), (int)(108 * s))
-        };
-        var txtExcl = new TextBox
-        {
-            Multiline = true,
-            ScrollBars = ScrollBars.Vertical,
-            BorderStyle = BorderStyle.None,
-            Font = _monoFont,
-            BackColor = _palette.InputBg,
-            ForeColor = _palette.TextPrimary,
-            Text = string.Join(Environment.NewLine, _settings.ExcludedFolderNames),
-            AccessibleName = "Nomi cartelle escluse",
-            Bounds = new Rectangle((int)(8 * s), (int)(8 * s), exclCard.Width - (int)(16 * s), exclCard.Height - (int)(16 * s))
-        };
+        var lblExcl = new Label { Text = "Cartelle escluse (un nome per riga):", Location = new Point((int)(12 * s), (int)(172 * s)), AutoSize = true, ForeColor = _palette.TextSecondary, BackColor = _palette.Bg };
+        var exclCard = new NoreaCardPanel { CornerRadius = 6, FillColor = _palette.InputBg, BorderColor = _palette.BorderStrong, Bounds = new Rectangle((int)(12 * s), (int)(196 * s), (int)(596 * s), (int)(98 * s)) };
+        var txtExcl = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, Font = _monoFont, BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary, Text = string.Join(Environment.NewLine, _settings.ExcludedFolderNames), AccessibleName = "Nomi cartelle escluse", Bounds = new Rectangle((int)(8 * s), (int)(8 * s), exclCard.Width - (int)(16 * s), exclCard.Height - (int)(16 * s)) };
         exclCard.Controls.Add(txtExcl);
 
-        var chkWatch = new CheckBox
-        {
-            Text = "Monitoraggio automatico modifiche filesystem (FileSystemWatcher)",
-            AutoSize = true,
-            Checked = _settings.WatchFileSystem,
-            ForeColor = _palette.TextPrimary,
-            BackColor = _palette.Bg,
-            Location = new Point((int)(18 * s), (int)(328 * s)),
-            AccessibleName = "Monitoraggio automatico modifiche filesystem"
-        };
-        var chkHidden = new CheckBox
-        {
-            Text = "Includi file e cartelle nascosti",
-            AutoSize = true,
-            Checked = _settings.IncludeHidden,
-            ForeColor = _palette.TextPrimary,
-            BackColor = _palette.Bg,
-            Location = new Point((int)(18 * s), (int)(354 * s)),
-            AccessibleName = "Includi file e cartelle nascosti"
-        };
-
-        var btnAddFolder = new NoreaFluentButton
-        {
-            Kind = NoreaButtonKind.Secondary,
-            IconGlyph = "folder",
-            Text = "Sfoglia...",
-            Font = _btnFont,
-            Bounds = new Rectangle((int)(18 * s), (int)(390 * s), (int)(110 * s), (int)(34 * s)),
-            AccessibleName = "Aggiungi cartella da sfogliare"
-        };
+        var chkWatch = new CheckBox { Text = "Monitoraggio automatico modifiche filesystem (FileSystemWatcher)", AutoSize = true, Checked = _settings.WatchFileSystem, ForeColor = _palette.TextPrimary, BackColor = _palette.Bg, Location = new Point((int)(12 * s), (int)(308 * s)) };
+        var chkHidden = new CheckBox { Text = "Includi file e cartelle nascosti", AutoSize = true, Checked = _settings.IncludeHidden, ForeColor = _palette.TextPrimary, BackColor = _palette.Bg, Location = new Point((int)(12 * s), (int)(334 * s)) };
+        var btnAddFolder = new NoreaFluentButton { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Sfoglia...", Font = _btnFont, Bounds = new Rectangle((int)(498 * s), (int)(334 * s), (int)(110 * s), (int)(30 * s)) };
         btnAddFolder.ApplyPalette(_palette);
         btnAddFolder.Clicked += (_, _) =>
         {
@@ -1261,50 +1765,169 @@ public sealed class MainForm : Form
             if (fbd.ShowDialog(dialog) == DialogResult.OK)
                 txtRoots.AppendText((txtRoots.TextLength > 0 ? Environment.NewLine : "") + fbd.SelectedPath);
         };
+        tabName.Controls.AddRange([lblRoots, rootsCard, lblExcl, exclCard, chkWatch, chkHidden, btnAddFolder]);
 
-        var btnCancel = new NoreaFluentButton
+        // Tab 2: Contenuto (SQLite FTS5)
+        var tabContent = new TabPage("Contenuto (TXT/MD)") { BackColor = _palette.Bg, ForeColor = _palette.TextPrimary };
+        var lblContentInfo = new Label { Text = "Cartelle da indicizzare per contenuto (vuote di default — locale, SQLite FTS5):", Location = new Point((int)(12 * s), (int)(12 * s)), AutoSize = true, ForeColor = _palette.TextSecondary, BackColor = _palette.Bg };
+        var contentRootsCard = new NoreaCardPanel { CornerRadius = 6, FillColor = _palette.InputBg, BorderColor = _palette.BorderStrong, Bounds = new Rectangle((int)(12 * s), (int)(36 * s), (int)(596 * s), (int)(148 * s)) };
+        var txtContentRoots = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, Font = _monoFont, BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary, Text = string.Join(Environment.NewLine, _settings.ContentIndexedRoots), AccessibleName = "Cartelle indicizzate per contenuto", Bounds = new Rectangle((int)(8 * s), (int)(8 * s), contentRootsCard.Width - (int)(16 * s), contentRootsCard.Height - (int)(16 * s)) };
+        contentRootsCard.Controls.Add(txtContentRoots);
+
+        var btnAddContentFolder = new NoreaFluentButton { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Aggiungi cartella...", Font = _btnFont, Bounds = new Rectangle((int)(12 * s), (int)(194 * s), (int)(150 * s), (int)(30 * s)) };
+        btnAddContentFolder.ApplyPalette(_palette);
+        btnAddContentFolder.Clicked += (_, _) =>
         {
-            Kind = NoreaButtonKind.Secondary,
-            Text = "Annulla",
-            Font = _btnFont,
-            Bounds = new Rectangle((int)(356 * s), (int)(390 * s), (int)(98 * s), (int)(34 * s)),
-            AccessibleName = "Annulla modifiche"
+            using var fbd = new FolderBrowserDialog();
+            if (fbd.ShowDialog(dialog) == DialogResult.OK)
+                txtContentRoots.AppendText((txtContentRoots.TextLength > 0 ? Environment.NewLine : "") + fbd.SelectedPath);
         };
+
+        var btnClearContent = new NoreaFluentButton { Kind = NoreaButtonKind.Danger, IconGlyph = "close", Text = "Svuota indice", Font = _btnFont, Bounds = new Rectangle((int)(478 * s), (int)(194 * s), (int)(130 * s), (int)(30 * s)) };
+        btnClearContent.ApplyPalette(_palette);
+        var lblContentStats = new Label { Location = new Point((int)(12 * s), (int)(318 * s)), Size = new Size((int)(596 * s), (int)(54 * s)), ForeColor = _palette.TextMuted, BackColor = _palette.Bg };
+        void RefreshStatsLabel()
+        {
+            var st = _contentIndexService.CurrentStatus;
+            lblContentStats.Text = $"Indice separato: {_contentIndexService.DatabasePath}\nFile indicizzati: {st.IndexedFiles:N0} · Spazio: {SearchSession.FormatSize(st.IndexSizeBytes)} · Saltati troppo grandi: {st.SkippedTooLarge} · Bloccati: {st.SkippedLocked}";
+        }
+        RefreshStatsLabel();
+        btnClearContent.Clicked += (_, _) =>
+        {
+            ClearContentIndexAndUi();
+            RefreshStatsLabel();
+        };
+
+        var lblMaxFile = new Label { Text = "Dimensione max singolo file (MB):", Location = new Point((int)(12 * s), (int)(242 * s)), AutoSize = true, ForeColor = _palette.TextPrimary, BackColor = _palette.Bg };
+        var numMaxFile = new NumericUpDown { Minimum = 1, Maximum = 100, Value = Math.Clamp((int)Math.Ceiling(_settings.ContentMaxFileBytes / (1024d * 1024d)), 1, 100), Location = new Point((int)(240 * s), (int)(238 * s)), Width = (int)(80 * s), BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary };
+        var lblMaxIdx = new Label { Text = "Limite spazio disco indice (MB):", Location = new Point((int)(12 * s), (int)(278 * s)), AutoSize = true, ForeColor = _palette.TextPrimary, BackColor = _palette.Bg };
+        var numMaxIdx = new NumericUpDown { Minimum = 16, Maximum = 4096, Value = Math.Clamp((int)Math.Ceiling(_settings.ContentMaxIndexBytes / (1024d * 1024d)), 16, 4096), Location = new Point((int)(240 * s), (int)(274 * s)), Width = (int)(80 * s), BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary };
+
+        tabContent.Controls.AddRange([lblContentInfo, contentRootsCard, btnAddContentFolder, btnClearContent, lblMaxFile, numMaxFile, lblMaxIdx, numMaxIdx, lblContentStats]);
+        tabs.TabPages.AddRange([tabName, tabContent]);
+        tabs.SelectedIndex = Math.Clamp(initialTab, 0, 1);
+
+        var btnCancel = new NoreaFluentButton { Kind = NoreaButtonKind.Secondary, Text = "Annulla", Font = _btnFont, Bounds = new Rectangle((int)(376 * s), (int)(444 * s), (int)(98 * s), (int)(34 * s)) };
         btnCancel.ApplyPalette(_palette);
         btnCancel.Clicked += (_, _) => { dialog.DialogResult = DialogResult.Cancel; dialog.Close(); };
 
-        var btnOk = new NoreaFluentButton
-        {
-            Kind = NoreaButtonKind.Primary,
-            IconGlyph = "save",
-            Text = "Salva e reindicizza",
-            Font = _btnFont,
-            Bounds = new Rectangle((int)(462 * s), (int)(390 * s), (int)(160 * s), (int)(34 * s)),
-            AccessibleName = "Salva impostazioni e reindicizza"
-        };
+        var btnOk = new NoreaFluentButton { Kind = NoreaButtonKind.Primary, IconGlyph = "save", Text = "Salva e reindicizza", Font = _btnFont, Bounds = new Rectangle((int)(484 * s), (int)(444 * s), (int)(162 * s), (int)(34 * s)) };
         btnOk.ApplyPalette(_palette);
         btnOk.Clicked += (_, _) => { dialog.DialogResult = DialogResult.OK; dialog.Close(); };
 
-        dialog.Controls.AddRange([lblRoots, rootsCard, lblExcl, exclCard, chkWatch, chkHidden, btnAddFolder, btnCancel, btnOk]);
+        dialog.Controls.AddRange([tabs, btnCancel, btnOk]);
 
         if (dialog.ShowDialog(this) == DialogResult.OK)
         {
             var updated = EverythingSettings.NormalizeRoots(txtRoots.Lines);
             if (updated.Count > 0)
-            {
                 _settings.IndexedRoots = updated;
-                _settings.ExcludedFolderNames = txtExcl.Lines
-                    .Select(l => l.Trim())
-                    .Where(l => !string.IsNullOrEmpty(l))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                _settings.WatchFileSystem = chkWatch.Checked;
-                _settings.IncludeHidden = chkHidden.Checked;
-                _settings.Save();
-                UpdateRootsSummary();
-                await RebuildIndexAsync();
-            }
+
+            _settings.ExcludedFolderNames = txtExcl.Lines
+                .Select(l => l.Trim())
+                .Where(l => !string.IsNullOrEmpty(l))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            _settings.WatchFileSystem = chkWatch.Checked;
+            _settings.IncludeHidden = chkHidden.Checked;
+
+            _settings.ContentIndexedRoots = EverythingSettings.NormalizeRoots(txtContentRoots.Lines);
+            _settings.ContentIndexingEnabled = _settings.ContentIndexedRoots.Count > 0;
+            _settings.ContentMaxFileBytes = (long)numMaxFile.Value * 1024L * 1024L;
+            _settings.ContentMaxIndexBytes = (long)numMaxIdx.Value * 1024L * 1024L;
+            await ApplyUpdatedSettingsAsync(_settings);
         }
+    }
+
+    internal void ClearVisibleContentResults(bool clearPreview = true)
+    {
+        Interlocked.Increment(ref _searchGeneration);
+        SafeCancel(ref _searchCts);
+        _liveRefreshDebounce.Stop();
+        _contentResults = [];
+        _selectedContentResult = null;
+        if (_searchMode == SearchMode.Content)
+        {
+            _results = [];
+            _listView.SelectedIndices.Clear();
+            _listView.VirtualListSize = 0;
+            InvalidateItemCache();
+            _listView.Invalidate();
+            if (clearPreview)
+                UpdatePreview(null);
+        }
+    }
+
+    internal void ClearContentIndexAndUi()
+    {
+        ClearVisibleContentResults();
+        _contentIndexService.ClearIndex();
+        if (_searchMode == SearchMode.Content)
+            UpdateContentStatusText(_contentIndexService.CurrentStatus);
+    }
+
+    internal async Task ApplyUpdatedSettingsAsync(EverythingSettings updatedSettings)
+    {
+        _settings.IndexedRoots = EverythingSettings.NormalizeRoots(updatedSettings.IndexedRoots);
+        _settings.ExcludedFolderNames = updatedSettings.ExcludedFolderNames?.ToList() ?? [];
+        _settings.WatchFileSystem = updatedSettings.WatchFileSystem;
+        _settings.IncludeHidden = updatedSettings.IncludeHidden;
+        _settings.ContentIndexedRoots = EverythingSettings.NormalizeRoots(updatedSettings.ContentIndexedRoots);
+        _settings.ContentIndexingEnabled = _settings.ContentIndexedRoots.Count > 0;
+        _settings.ContentExtensions = EverythingSettings.NormalizeExtensions(updatedSettings.ContentExtensions);
+        _settings.ContentMaxFileBytes = updatedSettings.ContentMaxFileBytes;
+        _settings.ContentMaxIndexBytes = updatedSettings.ContentMaxIndexBytes;
+        _settings.Save();
+
+        // Applica immediatamente il nuovo perimetro di consenso (anche in modalità Nome)
+        // e invalida subito eventuali risultati/anteprime visibili o ricerche in volo.
+        ClearVisibleContentResults();
+        _contentIndexService.EnforceScope(_settings);
+
+        SyncContentFilterCombos();
+        UpdateRootsSummary();
+        if (_searchMode == SearchMode.Content)
+        {
+            if (_settings.ContentIndexedRoots.Count > 0)
+                await RebuildContentIndexAsync();
+            else
+                UpdateContentStatusText(_contentIndexService.CurrentStatus);
+        }
+        else
+        {
+            await RebuildIndexAsync();
+        }
+    }
+
+    internal void RunExportContentPreview(string outDir, string sampleQuery)
+    {
+        Directory.CreateDirectory(outDir);
+        SetSearchMode(SearchMode.Content);
+        var idxTask = RebuildContentIndexAsync();
+        while (!idxTask.IsCompleted)
+        {
+            Application.DoEvents();
+            Thread.Sleep(20);
+        }
+        _searchBox.Text = sampleQuery;
+        var sTask = ExecuteSearchAsync();
+        while (!sTask.IsCompleted)
+        {
+            Application.DoEvents();
+            Thread.Sleep(20);
+        }
+        Application.DoEvents();
+        if (_results.Count > 0) SelectResultIndex(0);
+
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "everythingrea_content_dark.png"));
+
+        ApplyTheme(NoreaStyles.Light);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "everythingrea_content_light.png"));
     }
 
     internal void RunExportPreview(string outDir)
@@ -1351,7 +1974,7 @@ public sealed class MainForm : Form
     private void FitListViewColumns()
     {
         if (_listView.Columns.Count < 5 || _listView.Width < S(200)) return;
-        int avail = Math.Max(S(240), _listView.Width - SystemInformation.VerticalScrollBarWidth - S(4));
+        int avail = Math.Max(S(240), _listView.ClientSize.Width);
         int sizeW = S(92);
         int dateW = S(132);
         int typeW = S(72);
