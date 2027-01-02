@@ -482,6 +482,9 @@ public sealed class SendReaHardeningTests : IDisposable
 
         using var uploadAtGate = new ManualResetEventSlim(false);
         using var releasePromote = new ManualResetEventSlim(false);
+        bool promoteGateTimedOut = false;
+        var receiverCancelled = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.Server.SessionCancelledForTest = sid => receiverCancelled.TrySetResult(sid);
         var receiverUploadDone = new TaskCompletionSource<TransferItemStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
         receiver.Server.HistoryAdded += entry =>
         {
@@ -491,7 +494,11 @@ public sealed class SendReaHardeningTests : IDisposable
         receiver.Server.BeforePromoteForTest = (_, _) =>
         {
             uploadAtGate.Set();
-            releasePromote.Wait(TimeSpan.FromSeconds(10));
+            if (!releasePromote.Wait(TimeSpan.FromSeconds(10)))
+            {
+                Volatile.Write(ref promoteGateTimedOut, true);
+                throw new TimeoutException("Timeout in attesa del rilascio del gate BeforePromoteForTest.");
+            }
         };
 
         await sender.StartAsync(IPAddress.Loopback, 0);
@@ -506,14 +513,19 @@ public sealed class SendReaHardeningTests : IDisposable
             var sendTask = sender.SendFilesAsync(IPAddress.Loopback, receiver.BoundPort, "R_off", [src]);
             Assert.True(uploadAtGate.Wait(TimeSpan.FromSeconds(10)));
 
-            await sender.StopAsync();
+            var stopTask = sender.StopAsync();
+            await receiverCancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await stopTask.WaitAsync(TimeSpan.FromSeconds(10));
             res = await sendTask.WaitAsync(TimeSpan.FromSeconds(10));
+            releasePromote.Set();
         }
         finally
         {
             releasePromote.Set();
+            receiver.Server.SessionCancelledForTest = null;
         }
 
+        Assert.False(Volatile.Read(ref promoteGateTimedOut), "Il gate BeforePromoteForTest è scaduto prima del rilascio esplicito.");
         var recvStatus = await receiverUploadDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(TransferItemStatus.Cancelled, recvStatus);
         Assert.False(res.Success);

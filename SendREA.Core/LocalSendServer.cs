@@ -47,6 +47,7 @@ public sealed class LocalSendServer : IAsyncDisposable
 
     internal Action<string, string>? BeforePromoteForTest { get; set; }
     internal Action<string, string>? SessionReapedForTest { get; set; }
+    internal Action<string>? SessionCancelledForTest { get; set; }
     internal Func<string, DateTimeOffset>? ClockForTest { get; set; }
 
     public bool IsRunning => _app is not null;
@@ -1004,6 +1005,7 @@ public sealed class LocalSendServer : IAsyncDisposable
 
         string? sessionId = ctx.Request.Query["sessionId"].FirstOrDefault();
         bool cancelled = false;
+        string? cancelledSessionId = null;
         await _sessionLock.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
         try
         {
@@ -1014,6 +1016,7 @@ public sealed class LocalSendServer : IAsyncDisposable
             {
                 var toCancel = _currentSession;
                 _currentSession = null;
+                cancelledSessionId = toCancel.SessionId;
                 toCancel.MarkCancelledAndClosed();
                 toCancel.DisposeIfIdleLocked();
                 cancelled = true;
@@ -1025,7 +1028,11 @@ public sealed class LocalSendServer : IAsyncDisposable
         }
 
         if (cancelled)
+        {
             _log.Info($"Sessione annullata dal mittente ({remoteIp}).");
+            if (cancelledSessionId is not null)
+                SessionCancelledForTest?.Invoke(cancelledSessionId);
+        }
         ctx.Response.StatusCode = StatusCodes.Status200OK;
     }
 
