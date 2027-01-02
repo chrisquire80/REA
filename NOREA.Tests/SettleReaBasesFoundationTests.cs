@@ -13,6 +13,7 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
     {
         SafeAtomicFileWriter.BeforeReplaceForTest = null;
         SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = null;
+        SafeAtomicFileWriter.BeforeRollbackForTest = null;
         SafeAtomicFileWriter.AfterCommitBeforeVerifyForTest = null;
         foreach (string j in _junctionsToRemove)
         {
@@ -246,7 +247,11 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
         string originalHash = Sha256Hex(path);
 
         var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
-        SafeAtomicFileWriter.BeforeReplaceForTest = _ => throw new IOException("Errore disco simulato");
+        SafeAtomicFileWriter.BeforeReplaceForTest = target =>
+        {
+            if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Errore disco simulato");
+        };
 
         Assert.Throws<IOException>(() =>
             ws.SetNoteTypedProperty("rollback.md", "status", PropertyValue.FromString("Completato")));
@@ -399,7 +404,8 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
         var loaded2 = ws.GetNote("deleted-note.md")!;
         SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = target =>
         {
-            if (File.Exists(target)) File.Delete(target);
+            if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase) && File.Exists(target))
+                File.Delete(target);
         };
         try
         {
@@ -427,6 +433,7 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
 
         SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = target =>
         {
+            if (!string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) return;
             File.WriteAllText(target, externalContent);
             externalSha = Sha256Hex(target);
         };
@@ -454,6 +461,7 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
 
         SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = target =>
         {
+            if (!string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) return;
             File.WriteAllText(target, winnerContent);
             winnerSha = Sha256Hex(target);
         };
@@ -473,31 +481,128 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
     }
 
     [Fact]
-    public void PostCommitSha256Mismatch_RollsBackToVerifiedBackup()
+    public void PostCommitExternalModification_PreservesAllVersionsAndSignalsConflict()
     {
-        string path = Path.Combine(_tempDir, "post-commit-verify.md");
-        File.WriteAllText(path, "---\ntitle: Verifica\nstatus: Da fare\n---\n\nOriginale verificato.\n");
-        string originalSha = Sha256Hex(path);
+        string path = Path.Combine(_tempDir, "post-commit-modify.md");
+        File.WriteAllText(path, "---\ntitle: Verifica\nstatus: Da fare\n---\n\nOriginale pre-commit.\n");
+        string preCommitSha = Sha256Hex(path);
 
         var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
-        var loaded = ws.GetNote("post-commit-verify.md")!;
+        var loaded = ws.GetNote("post-commit-modify.md")!;
+
+        string secondExternalText = "---\ntitle: Verifica\nstatus: Completato\n---\n\nSeconda modifica ESTERNA post-commit.\n";
+        string? secondExternalSha = null;
 
         SafeAtomicFileWriter.AfterCommitBeforeVerifyForTest = target =>
         {
-            // Simula corruzione o alterazione immediata dopo File.Replace prima della verifica SHA-256.
-            File.WriteAllText(target, "CORRUZIONE");
+            if (!string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) return;
+            File.WriteAllText(target, secondExternalText);
+            secondExternalSha = Sha256Hex(target);
         };
         try
         {
-            Assert.Throws<IOException>(() =>
-                ws.CreateOrUpdateNote("Verifica", "Nuovo contenuto", existingFileName: "post-commit-verify.md", expectedSnapshot: loaded.DiskSnapshot));
-            Assert.Equal(originalSha, Sha256Hex(path));
+            var ex = Assert.Throws<ExternalNoteChangedException>(() =>
+                ws.CreateOrUpdateNote("Verifica", "Nuovo contenuto locale", existingFileName: "post-commit-modify.md", expectedSnapshot: loaded.DiskSnapshot));
+
+            Assert.NotNull(secondExternalSha);
+            Assert.NotNull(ex.BackupRecoveryPath);
+            Assert.NotNull(ex.LocalRecoveryPath);
+            Assert.True(File.Exists(ex.BackupRecoveryPath));
+            Assert.True(File.Exists(ex.LocalRecoveryPath));
+
+            // 1. La seconda modifica esterna su target NON deve essere sovrascritta!
+            Assert.Equal(secondExternalSha, Sha256Hex(path));
+            // 2. Il backup pre-commit verificato deve essere preservato intatto!
+            Assert.Equal(preCommitSha, Sha256Hex(ex.BackupRecoveryPath));
+            // 3. La copia locale deve essere preservata esplicitamente!
+            Assert.Contains("Nuovo contenuto locale", File.ReadAllText(ex.LocalRecoveryPath));
             Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
-            Assert.Empty(Directory.GetFiles(_tempDir, "*.bak"));
         }
         finally
         {
             SafeAtomicFileWriter.AfterCommitBeforeVerifyForTest = null;
+        }
+    }
+
+    [Fact]
+    public void PostCommitExternalDeletion_DoesNotRecreateTargetAndPreservesRecoveryFiles()
+    {
+        string path = Path.Combine(_tempDir, "post-commit-delete.md");
+        File.WriteAllText(path, "---\ntitle: VerificaDel\nstatus: Da fare\n---\n\nOriginale pre-commit.\n");
+        string preCommitSha = Sha256Hex(path);
+
+        var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+        var loaded = ws.GetNote("post-commit-delete.md")!;
+
+        SafeAtomicFileWriter.AfterCommitBeforeVerifyForTest = target =>
+        {
+            if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase) && File.Exists(target))
+                File.Delete(target);
+        };
+        try
+        {
+            var ex = Assert.Throws<ExternalNoteChangedException>(() =>
+                ws.CreateOrUpdateNote("VerificaDel", "Nuovo contenuto locale del", existingFileName: "post-commit-delete.md", expectedSnapshot: loaded.DiskSnapshot));
+
+            Assert.False(File.Exists(path)); // NON ricreato alla cieca!
+            Assert.NotNull(ex.BackupRecoveryPath);
+            Assert.NotNull(ex.LocalRecoveryPath);
+            Assert.True(File.Exists(ex.BackupRecoveryPath));
+            Assert.True(File.Exists(ex.LocalRecoveryPath));
+            Assert.Equal(preCommitSha, Sha256Hex(ex.BackupRecoveryPath));
+            Assert.Contains("Nuovo contenuto locale del", File.ReadAllText(ex.LocalRecoveryPath));
+            Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+        }
+        finally
+        {
+            SafeAtomicFileWriter.AfterCommitBeforeVerifyForTest = null;
+        }
+    }
+
+    [Fact]
+    public void PreCommitToctouRollbackFailure_PreservesVerifiedBackupAndReportsRecoveryPaths()
+    {
+        string path = Path.Combine(_tempDir, "rollback-fail.md");
+        File.WriteAllText(path, "---\ntitle: RollbackFail\nstatus: Da fare\n---\n\nV1.\n");
+
+        var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+        var loaded = ws.GetNote("rollback-fail.md")!;
+
+        string externalText = "---\ntitle: RollbackFail\nstatus: Completato\n---\n\nModifica ESTERNA TOCTOU.\n";
+        string? externalSha = null;
+
+        SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = target =>
+        {
+            if (!string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) return;
+            File.WriteAllText(target, externalText);
+            externalSha = Sha256Hex(target);
+        };
+        SafeAtomicFileWriter.BeforeRollbackForTest = target =>
+        {
+            if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Errore I/O simulato durante rollback");
+        };
+
+        try
+        {
+            var ex = Assert.Throws<ExternalNoteChangedException>(() =>
+                ws.CreateOrUpdateNote("RollbackFail", "Contenuto locale rollback fail", existingFileName: "rollback-fail.md", expectedSnapshot: loaded.DiskSnapshot));
+
+            Assert.NotNull(externalSha);
+            Assert.NotNull(ex.BackupRecoveryPath);
+            Assert.NotNull(ex.LocalRecoveryPath);
+            Assert.True(File.Exists(ex.BackupRecoveryPath));
+            Assert.True(File.Exists(ex.LocalRecoveryPath));
+
+            // Il backup verificato conserva la modifica esterna TOCTOU!
+            Assert.Equal(externalSha, Sha256Hex(ex.BackupRecoveryPath));
+            Assert.Contains("Contenuto locale rollback fail", File.ReadAllText(ex.LocalRecoveryPath));
+            Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+        }
+        finally
+        {
+            SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = null;
+            SafeAtomicFileWriter.BeforeRollbackForTest = null;
         }
     }
 

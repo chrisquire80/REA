@@ -170,11 +170,19 @@ public sealed record NoteDiskSnapshot(
 public sealed class ExternalNoteChangedException : IOException
 {
     public string FilePath { get; }
+    public string? BackupRecoveryPath { get; }
+    public string? LocalRecoveryPath { get; }
 
-    public ExternalNoteChangedException(string filePath, string? message = null)
+    public ExternalNoteChangedException(
+        string filePath,
+        string? message = null,
+        string? backupRecoveryPath = null,
+        string? localRecoveryPath = null)
         : base(message ?? $"Il file '{Path.GetFileName(filePath)}' è stato modificato esternamente dopo l'apertura. Ricarica prima di salvare.")
     {
         FilePath = filePath;
+        BackupRecoveryPath = backupRecoveryPath;
+        LocalRecoveryPath = localRecoveryPath;
     }
 }
 
@@ -575,12 +583,13 @@ public static class WorkspacePathGuard
 /// <summary>
 /// Scrittore atomico con distinzione creazione/aggiornamento, verifica snapshot concorrente
 /// pre e post-replace (chiusura finestra TOCTOU), verifica SHA-256 effettivo post-commit,
-/// backup verificato (.bak) e rollback garantito in caso di errore.
+/// nessun rollback cieco post-commit e conservazione esplicita di tutte le versioni in conflitto.
 /// </summary>
 public static class SafeAtomicFileWriter
 {
     internal static Action<string>? BeforeReplaceForTest { get; set; }
     internal static Action<string>? AfterLastPreCheckBeforeCommitForTest { get; set; }
+    internal static Action<string>? BeforeRollbackForTest { get; set; }
     internal static Action<string>? AfterCommitBeforeVerifyForTest { get; set; }
 
     public static NoteDiskSnapshot WriteAtomicBytes(
@@ -614,9 +623,12 @@ public static class SafeAtomicFileWriter
         string token = Guid.NewGuid().ToString("N");
         string tempPath = $"{normalizedTarget}.{token}.tmp";
         string backupPath = $"{normalizedTarget}.{token}.bak";
+        string localRecoveryPath = $"{normalizedTarget}.{token}.local.bak";
+        string rollbackDiscardPath = $"{normalizedTarget}.{token}.rollback.tmp";
         bool backupCreated = false;
+        bool commitVerified = false;
+        bool rollbackVerified = false;
         bool backupKeepForRecovery = false;
-        NoteDiskSnapshot? backupSnapshot = null;
 
         try
         {
@@ -648,14 +660,7 @@ public static class SafeAtomicFileWriter
                     throw new ExternalNoteChangedException(normalizedTarget, $"Impossibile creare '{Path.GetFileName(normalizedTarget)}': collisione concorrente durante la creazione.");
                 }
 
-                AfterCommitBeforeVerifyForTest?.Invoke(normalizedTarget);
-                var createdSnap = NoteDiskSnapshot.Capture(normalizedTarget);
-                if (createdSnap.Length != bytes.LongLength ||
-                    !string.Equals(createdSnap.Sha256, expectedOutputSha, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new IOException("Verifica SHA-256 post-creazione fallita: contenuto su disco incoerente.");
-                }
-                return createdSnap;
+                return VerifyNewFilePostCommit(normalizedTarget, bytes, expectedOutputSha, localRecoveryPath, out commitVerified);
             }
 
             if (effectiveMode == AtomicWriteMode.UpdateExistingOnly || targetExistsAtCommit)
@@ -675,26 +680,121 @@ public static class SafeAtomicFileWriter
                 }
 
                 // Acquisisce lo snapshot reale del file sostituito (backup) per chiudere la finestra TOCTOU.
-                backupSnapshot = NoteDiskSnapshot.Capture(backupPath);
-                if (expectedSnapshot is not null && !forceOverwrite)
+                var backupSnapshot = NoteDiskSnapshot.Capture(backupPath);
+                if (expectedSnapshot is not null && !forceOverwrite &&
+                    !string.Equals(backupSnapshot.Sha256, expectedSnapshot.Sha256, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!string.Equals(backupSnapshot.Sha256, expectedSnapshot.Sha256, StringComparison.OrdinalIgnoreCase))
+                    // Conflitto TOCTOU pre-commit: prova rollback solo se target contiene ancora i nostri byte.
+                    bool targetStillOurs = false;
+                    try
                     {
-                        throw new ExternalNoteChangedException(
-                            normalizedTarget,
-                            $"Il file '{Path.GetFileName(normalizedTarget)}' è stato modificato esternamente durante il salvataggio. Modifica esterna ripristinata.");
+                        if (File.Exists(normalizedTarget))
+                        {
+                            var currentSnap = NoteDiskSnapshot.Capture(normalizedTarget);
+                            targetStillOurs = currentSnap.Length == bytes.LongLength &&
+                                              string.Equals(currentSnap.Sha256, expectedOutputSha, StringComparison.OrdinalIgnoreCase);
+                        }
                     }
+                    catch
+                    {
+                        targetStillOurs = false;
+                    }
+
+                    if (targetStillOurs)
+                    {
+                        try
+                        {
+                            BeforeRollbackForTest?.Invoke(normalizedTarget);
+                            File.Replace(backupPath, normalizedTarget, rollbackDiscardPath, ignoreMetadataErrors: true);
+                            var restored = NoteDiskSnapshot.Capture(normalizedTarget);
+                            if (string.Equals(restored.Sha256, backupSnapshot.Sha256, StringComparison.OrdinalIgnoreCase))
+                            {
+                                rollbackVerified = true;
+                                backupCreated = false;
+                                throw new ExternalNoteChangedException(
+                                    normalizedTarget,
+                                    $"Il file '{Path.GetFileName(normalizedTarget)}' è stato modificato esternamente durante il salvataggio. Modifica esterna ripristinata e verificata.");
+                            }
+                        }
+                        catch (ExternalNoteChangedException)
+                        {
+                            throw;
+                        }
+                        catch (Exception rollbackEx)
+                        {
+                            backupKeepForRecovery = true;
+                            string? savedLocal = TryWriteRecoveryCopy(localRecoveryPath, bytes, expectedOutputSha);
+                            throw new ExternalNoteChangedException(
+                                normalizedTarget,
+                                $"Conflitto durante il salvataggio di '{Path.GetFileName(normalizedTarget)}' e rollback non riuscito ({rollbackEx.Message}). " +
+                                $"Backup verificato preservato in '{backupPath}'" +
+                                (savedLocal is not null ? $"; copia locale in '{savedLocal}'." : "."),
+                                backupRecoveryPath: File.Exists(backupPath) ? backupPath : null,
+                                localRecoveryPath: savedLocal);
+                        }
+                    }
+
+                    // Target già alterato/eliminato di nuovo o rollback non verificato: preserva tutto senza sovrascrivere!
+                    backupKeepForRecovery = true;
+                    string? localCopy = TryWriteRecoveryCopy(localRecoveryPath, bytes, expectedOutputSha);
+                    throw new ExternalNoteChangedException(
+                        normalizedTarget,
+                        $"Conflitto concorrente su '{Path.GetFileName(normalizedTarget)}': impossibile ripristinare in sicurezza senza sovrascrivere modifiche successive. " +
+                        $"Backup pre-commit preservato in '{backupPath}'" +
+                        (localCopy is not null ? $"; copia locale in '{localCopy}'." : "."),
+                        backupRecoveryPath: File.Exists(backupPath) ? backupPath : null,
+                        localRecoveryPath: localCopy);
                 }
 
+                // Verifica SHA-256 post-commit: se il file è scomparso o cambiato, NON eseguire rollback cieco!
                 AfterCommitBeforeVerifyForTest?.Invoke(normalizedTarget);
 
-                var actualSnap = NoteDiskSnapshot.Capture(normalizedTarget);
+                if (!File.Exists(normalizedTarget))
+                {
+                    backupKeepForRecovery = true;
+                    string? savedLocal = TryWriteRecoveryCopy(localRecoveryPath, bytes, expectedOutputSha);
+                    throw new ExternalNoteChangedException(
+                        normalizedTarget,
+                        $"Conflitto post-commit: '{Path.GetFileName(normalizedTarget)}' è stato eliminato esternamente subito dopo il salvataggio. " +
+                        $"Il file non è stato ricreato. Backup pre-commit in '{backupPath}'" +
+                        (savedLocal is not null ? $"; copia locale in '{savedLocal}'." : "."),
+                        backupRecoveryPath: File.Exists(backupPath) ? backupPath : null,
+                        localRecoveryPath: savedLocal);
+                }
+
+                NoteDiskSnapshot actualSnap;
+                try
+                {
+                    actualSnap = NoteDiskSnapshot.Capture(normalizedTarget);
+                }
+                catch (Exception ex)
+                {
+                    backupKeepForRecovery = true;
+                    string? savedLocal = TryWriteRecoveryCopy(localRecoveryPath, bytes, expectedOutputSha);
+                    throw new ExternalNoteChangedException(
+                        normalizedTarget,
+                        $"Impossibile verificare '{Path.GetFileName(normalizedTarget)}' dopo il salvataggio ({ex.Message}). " +
+                        $"Nessun rollback cieco eseguito. Backup pre-commit in '{backupPath}'" +
+                        (savedLocal is not null ? $"; copia locale in '{savedLocal}'." : "."),
+                        backupRecoveryPath: File.Exists(backupPath) ? backupPath : null,
+                        localRecoveryPath: savedLocal);
+                }
+
                 if (actualSnap.Length != bytes.LongLength ||
                     !string.Equals(actualSnap.Sha256, expectedOutputSha, StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new IOException("Verifica SHA-256 post-scrittura fallita: il contenuto su disco non corrisponde ai byte scritti.");
+                    backupKeepForRecovery = true;
+                    string? savedLocal = TryWriteRecoveryCopy(localRecoveryPath, bytes, expectedOutputSha);
+                    throw new ExternalNoteChangedException(
+                        normalizedTarget,
+                        $"Conflitto post-commit: '{Path.GetFileName(normalizedTarget)}' è stato modificato esternamente subito dopo il salvataggio. " +
+                        $"La versione corrente su disco è stata preservata. Backup pre-commit in '{backupPath}'" +
+                        (savedLocal is not null ? $"; copia locale in '{savedLocal}'." : "."),
+                        backupRecoveryPath: File.Exists(backupPath) ? backupPath : null,
+                        localRecoveryPath: savedLocal);
                 }
 
+                commitVerified = true;
                 return actualSnap;
             }
 
@@ -708,54 +808,7 @@ public static class SafeAtomicFileWriter
                 throw new ExternalNoteChangedException(normalizedTarget, $"Collisione concorrente durante la creazione di '{Path.GetFileName(normalizedTarget)}'.");
             }
 
-            AfterCommitBeforeVerifyForTest?.Invoke(normalizedTarget);
-            var newSnap = NoteDiskSnapshot.Capture(normalizedTarget);
-            if (newSnap.Length != bytes.LongLength ||
-                !string.Equals(newSnap.Sha256, expectedOutputSha, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new IOException("Verifica SHA-256 post-creazione fallita: contenuto su disco incoerente.");
-            }
-            return newSnap;
-        }
-        catch
-        {
-            if (backupCreated && File.Exists(backupPath))
-            {
-                try
-                {
-                    if (!File.Exists(normalizedTarget))
-                    {
-                        File.Move(backupPath, normalizedTarget, overwrite: false);
-                    }
-                    else
-                    {
-                        File.Replace(backupPath, normalizedTarget, null, ignoreMetadataErrors: true);
-                    }
-
-                    if (backupSnapshot is not null)
-                    {
-                        var restored = NoteDiskSnapshot.Capture(normalizedTarget);
-                        if (!string.Equals(restored.Sha256, backupSnapshot.Sha256, StringComparison.OrdinalIgnoreCase))
-                        {
-                            backupKeepForRecovery = true;
-                        }
-                        else
-                        {
-                            backupCreated = false;
-                        }
-                    }
-                    else
-                    {
-                        backupCreated = false;
-                    }
-                }
-                catch
-                {
-                    // Conserva esplicitamente il backup verificato se il rollback non riesce.
-                    backupKeepForRecovery = true;
-                }
-            }
-            throw;
+            return VerifyNewFilePostCommit(normalizedTarget, bytes, expectedOutputSha, localRecoveryPath, out commitVerified);
         }
         finally
         {
@@ -764,11 +817,78 @@ public static class SafeAtomicFileWriter
                 try { File.Delete(tempPath); } catch { }
             }
 
-            if (backupCreated && !backupKeepForRecovery && File.Exists(backupPath))
+            if (rollbackVerified && File.Exists(rollbackDiscardPath))
+            {
+                try { File.Delete(rollbackDiscardPath); } catch { }
+            }
+
+            // Rimuove il backup solo se il commit ha superato la verifica SHA-256 o il rollback TOCTOU è verificato.
+            if ((commitVerified || rollbackVerified) && !backupKeepForRecovery && backupCreated && File.Exists(backupPath))
             {
                 try { File.Delete(backupPath); } catch { }
             }
         }
+    }
+
+    private static NoteDiskSnapshot VerifyNewFilePostCommit(
+        string normalizedTarget,
+        byte[] bytes,
+        string expectedOutputSha,
+        string localRecoveryPath,
+        out bool commitVerified)
+    {
+        commitVerified = false;
+        AfterCommitBeforeVerifyForTest?.Invoke(normalizedTarget);
+
+        if (!File.Exists(normalizedTarget))
+        {
+            string? savedLocal = TryWriteRecoveryCopy(localRecoveryPath, bytes, expectedOutputSha);
+            throw new ExternalNoteChangedException(
+                normalizedTarget,
+                $"Conflitto post-creazione: '{Path.GetFileName(normalizedTarget)}' è stato eliminato esternamente subito dopo la creazione." +
+                (savedLocal is not null ? $" Copia locale salvata in '{savedLocal}'." : ""),
+                backupRecoveryPath: null,
+                localRecoveryPath: savedLocal);
+        }
+
+        var createdSnap = NoteDiskSnapshot.Capture(normalizedTarget);
+        if (createdSnap.Length != bytes.LongLength ||
+            !string.Equals(createdSnap.Sha256, expectedOutputSha, StringComparison.OrdinalIgnoreCase))
+        {
+            string? savedLocal = TryWriteRecoveryCopy(localRecoveryPath, bytes, expectedOutputSha);
+            throw new ExternalNoteChangedException(
+                normalizedTarget,
+                $"Conflitto post-creazione: '{Path.GetFileName(normalizedTarget)}' è stato modificato esternamente subito dopo la creazione. Versione su disco preservata." +
+                (savedLocal is not null ? $" Copia locale salvata in '{savedLocal}'." : ""),
+                backupRecoveryPath: null,
+                localRecoveryPath: savedLocal);
+        }
+
+        commitVerified = true;
+        return createdSnap;
+    }
+
+    private static string? TryWriteRecoveryCopy(string recoveryPath, byte[] bytes, string expectedSha)
+    {
+        try
+        {
+            using (var fs = new FileStream(recoveryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            var snap = NoteDiskSnapshot.Capture(recoveryPath);
+            if (snap.Length == bytes.LongLength &&
+                string.Equals(snap.Sha256, expectedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                return recoveryPath;
+            }
+        }
+        catch
+        {
+            // Se non è possibile creare il file di recupero, il chiamante riceve comunque il backupPath pre-commit.
+        }
+        return null;
     }
 
     private static void ValidateTargetBeforeCommit(
