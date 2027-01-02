@@ -1,7 +1,10 @@
 using System.Diagnostics;
+using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using EverythingREA;
 using NotepadREA;
+using SendREA;
 
 if (args.Length > 0 && args[0].Equals("everything", StringComparison.OrdinalIgnoreCase))
 {
@@ -12,6 +15,12 @@ if (args.Length > 0 && args[0].Equals("everything", StringComparison.OrdinalIgno
 if (args.Length > 0 && args[0].Equals("everything-content", StringComparison.OrdinalIgnoreCase))
 {
     Environment.ExitCode = RunEverythingContentBenchmark(args.Skip(1).ToArray());
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("sendrea", StringComparison.OrdinalIgnoreCase))
+{
+    Environment.ExitCode = RunSendReaBenchmark();
     return;
 }
 
@@ -264,6 +273,66 @@ static int RunEverythingContentBenchmark(string[] benchmarkArgs)
                 try { Directory.Delete(tempRoot, recursive: true); break; }
                 catch { Thread.Sleep(150 * (attempt + 1)); }
             }
+        }
+    }
+}
+
+static int RunSendReaBenchmark()
+{
+    string tempRoot = Path.Combine(Path.GetTempPath(), $"norea-sendrea-bench-{Guid.NewGuid():N}");
+    string srcDir = Path.Combine(tempRoot, "src");
+    string recvDir = Path.Combine(tempRoot, "recv");
+    Directory.CreateDirectory(srcDir);
+    Directory.CreateDirectory(recvDir);
+    try
+    {
+        var senderSettings = new SendSettings { Alias = "BenchSender", Port = 0, AllowLoopbackForTests = true, EnableUdpDiscovery = false };
+        var recvSettings = new SendSettings { Alias = "BenchRecv", Port = 0, DestinationDirectory = recvDir, AllowLoopbackForTests = true, EnableUdpDiscovery = false };
+        using var senderId = SendIdentity.CreateNew(persistInUserKeyStore: false);
+        using var recvId = SendIdentity.CreateNew(persistInUserKeyStore: false);
+        var sender = new SendReaNode(senderId, senderSettings);
+        var receiver = new SendReaNode(recvId, recvSettings);
+        sender.Client.AuthorizePeerCallback = (_, _, _, _) => true;
+        receiver.Server.OnIncomingTransferAsync = (req, _) =>
+            Task.FromResult(new IncomingTransferDecision(true, req.Files.Select(f => f.Id).ToHashSet()));
+
+        sender.StartAsync(IPAddress.Loopback, 0).GetAwaiter().GetResult();
+        receiver.StartAsync(IPAddress.Loopback, 0).GetAwaiter().GetResult();
+        try
+        {
+            foreach (int mb in new[] { 1, 100 })
+            {
+                string file = Path.Combine(srcDir, $"payload_{mb}mb.bin");
+                using (var fs = File.Create(file))
+                {
+                    byte[] chunk = new byte[1024 * 1024];
+                    RandomNumberGenerator.Fill(chunk);
+                    for (int i = 0; i < mb; i++) fs.Write(chunk);
+                }
+
+                var sw = Stopwatch.StartNew();
+                var res = sender.Client.SendFilesAsync(IPAddress.Loopback, receiver.BoundPort, sender.BoundPort, "BenchRecv", [file]).GetAwaiter().GetResult();
+                sw.Stop();
+                double mbps = mb / Math.Max(0.001, sw.Elapsed.TotalSeconds);
+                long peakWsMb = Process.GetCurrentProcess().PeakWorkingSet64 / (1024 * 1024);
+                Console.WriteLine($"SENDREA_MTLS size_mb={mb} | success={res.Success} | elapsed_ms={sw.ElapsedMilliseconds} | throughput_mbs={mbps:F1} | peak_ws_mb={peakWsMb}");
+                string saved = Path.Combine(recvDir, $"payload_{mb}mb.bin");
+                if (File.Exists(saved)) File.Delete(saved);
+                File.Delete(file);
+            }
+            return 0;
+        }
+        finally
+        {
+            sender.StopAsync().GetAwaiter().GetResult();
+            receiver.StopAsync().GetAwaiter().GetResult();
+        }
+    }
+    finally
+    {
+        if (Directory.Exists(tempRoot))
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
 }

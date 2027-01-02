@@ -31,6 +31,8 @@
     <ProjectReference Include="..\SettleREA\SettleREA.csproj" />
     <ProjectReference Include="..\SlackREA.Core\SlackREA.Core.csproj" />
     <ProjectReference Include="..\SlackREA\SlackREA.csproj" />
+    <ProjectReference Include="..\SendREA.Core\SendREA.Core.csproj" />
+    <ProjectReference Include="..\SendREA\SendREA.csproj" />
   </ItemGroup>
 
   <ItemGroup>

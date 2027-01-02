@@ -8,6 +8,7 @@
   <Project Path="FilesREA.Core/FilesREA.Core.csproj" />
   <Project Path="SettleREA.Core/SettleREA.Core.csproj" />
   <Project Path="SlackREA.Core/SlackREA.Core.csproj" />
+  <Project Path="SendREA.Core/SendREA.Core.csproj" />
   <Project Path="NoreaDesign/NoreaDesign.csproj" />
   <Project Path="NoreaLauncher/NoreaLauncher.csproj" />
   <Project Path="NotepadREA/NotepadREA.csproj" />
@@ -17,4 +18,5 @@
   <Project Path="FilesREA/FilesREA.csproj" />
   <Project Path="SettleREA/SettleREA.csproj" />
   <Project Path="SlackREA/SlackREA.csproj" />
+  <Project Path="SendREA/SendREA.csproj" />
 </Solution>
