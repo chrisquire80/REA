@@ -21,17 +21,29 @@ internal static class Program
 
             string? workspaceDir = null;
             string? exportDir = null;
+            string? exportBasesDir = null;
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i].Equals("--workspace", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                     workspaceDir = args[++i];
                 else if (args[i].Equals("--export-preview", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                     exportDir = args[++i];
+                else if (args[i].Equals("--export-bases-preview", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    exportBasesDir = args[++i];
                 else if (!args[i].StartsWith("--", StringComparison.Ordinal) && Directory.Exists(args[i]) && workspaceDir == null)
                     workspaceDir = args[i];
             }
 
             ApplicationConfiguration.Initialize();
+
+            if (!string.IsNullOrWhiteSpace(exportBasesDir))
+            {
+                using var previewForm = new MainForm(workspaceDir, initialPalette: NoreaStyles.Dark);
+                previewForm.Show();
+                Application.DoEvents();
+                previewForm.RunExportBasesPreview(exportBasesDir);
+                return;
+            }
 
             if (!string.IsNullOrWhiteSpace(exportDir))
             {

@@ -4,21 +4,28 @@ namespace SettleREA;
 
 /// <summary>
 /// Motore di gestione dello workspace Markdown di SettleREA:
-/// lettura/scrittura file .md con YAML frontmatter, auto-discovery delle colonne
-/// tabella e delle corsie Kanban, con protezione anti-cancellazione per chiamate AI.
+/// lettura/scrittura lossless di file .md con frontmatter YAML tipizzato,
+/// rilevazione modifiche concorrenti, rollback atomico, apertura in sola lettura
+/// per file malformati e blocco anti-cancellazione per chiamate AI/CLI.
 /// </summary>
 public sealed class SettleWorkspace
 {
-    public string WorkspaceDir { get; }
+    private static readonly string[] IgnoredDirectories = [".git", ".settle-bases", ".obsidian"];
 
-    public SettleWorkspace(string? workspaceDir = null)
+    public string WorkspaceDir { get; }
+    public BaseNoteIndex NoteIndex { get; }
+
+    public SettleWorkspace(string? workspaceDir = null, bool seedIfEmpty = true)
     {
         WorkspaceDir = string.IsNullOrWhiteSpace(workspaceDir)
             ? GetDefaultWorkspaceDir()
             : Path.GetFullPath(workspaceDir);
 
         Directory.CreateDirectory(WorkspaceDir);
-        SeedIfEmpty();
+        NoteIndex = new BaseNoteIndex(WorkspaceDir);
+
+        if (seedIfEmpty)
+            SeedIfEmpty();
     }
 
     public static string GetDefaultWorkspaceDir() =>
@@ -47,18 +54,104 @@ public sealed class SettleWorkspace
         return list.OrderByDescending(n => n.ModifiedUtc).ThenBy(n => n.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
     }
 
+    /// <summary>
+    /// Carica ricorsivamente le note dalle cartelle sorgente specificate (relative allo workspace).
+    /// Se <paramref name="relativeFolders"/> è null/vuoto, scansiona l'intero workspace escludendo cartelle di sistema.
+    /// </summary>
+    public List<MarkdownNote> LoadNotesForFolders(IEnumerable<string>? relativeFolders = null, bool headerOnly = false)
+    {
+        if (headerOnly)
+            return NoteIndex.LoadHeaders(relativeFolders);
+
+        var folders = ResolveSourceFolders(relativeFolders);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<MarkdownNote>();
+
+        foreach (string folder in folders)
+        {
+            if (!Directory.Exists(folder)) continue;
+            foreach (string path in EnumerateMarkdownFilesSafe(folder))
+            {
+                string full = Path.GetFullPath(path);
+                if (!seen.Add(full)) continue;
+                var note = ReadNoteFromFile(full);
+                if (note != null)
+                    list.Add(note);
+            }
+        }
+
+        return list.OrderByDescending(n => n.ModifiedUtc).ThenBy(n => n.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
+    }
+
     public MarkdownNote? GetNote(string fileNameOrTitle)
     {
         if (string.IsNullOrWhiteSpace(fileNameOrTitle)) return null;
         string clean = fileNameOrTitle.Trim();
 
-        string direct = Path.Combine(WorkspaceDir, clean.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? clean : clean + ".md");
-        if (File.Exists(direct))
-            return ReadNoteFromFile(direct);
+        // Supporta sia nome file semplice sia percorso relativo sicuro dentro lo workspace.
+        string candidateName = clean.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? clean : clean + ".md";
+        string? safeDirect = TryResolveSafePath(candidateName);
+        if (safeDirect is not null && File.Exists(safeDirect))
+            return ReadNoteFromFile(safeDirect);
 
-        return LoadAllNotes().FirstOrDefault(n =>
+        // Cerca nella root (legacy) e poi ricorsivamente per percorso relativo / nome / titolo.
+        var rootNotes = LoadAllNotes();
+        var match = rootNotes.FirstOrDefault(n =>
             n.FileName.Equals(clean, StringComparison.OrdinalIgnoreCase) ||
-            n.Title.Equals(clean, StringComparison.OrdinalIgnoreCase));
+            n.Title.Equals(clean, StringComparison.OrdinalIgnoreCase) ||
+            n.RelativePath.Equals(clean.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase));
+        if (match is not null) return match;
+
+        foreach (string path in EnumerateMarkdownFilesSafe(WorkspaceDir))
+        {
+            string rel = ToRelativePath(path);
+            if (rel.Equals(clean.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase) ||
+                Path.GetFileName(path).Equals(clean, StringComparison.OrdinalIgnoreCase))
+                return ReadNoteFromFile(path);
+        }
+
+        return null;
+    }
+
+    public MarkdownNote? ReadNoteFromFile(string fullPath)
+    {
+        try
+        {
+            string normalized = Path.GetFullPath(fullPath);
+            if (!File.Exists(normalized))
+                return null;
+
+            byte[] rawBytes = File.ReadAllBytes(normalized);
+            var snapshot = NoteDiskSnapshot.CaptureFromBytes(normalized, rawBytes);
+            var doc = FrontmatterCodec.ParseLossless(rawBytes);
+            return BuildMarkdownNote(normalized, doc, snapshot);
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            // Non nascondere file illeggibili: restituisci nota in sola lettura con avviso esplicito.
+            string normalized = Path.GetFullPath(fullPath);
+            string fileName = Path.GetFileName(normalized);
+            return new MarkdownNote
+            {
+                FileName = fileName,
+                FullPath = normalized,
+                RelativePath = ToRelativePath(normalized),
+                FolderPath = ToRelativeFolder(normalized),
+                Title = Path.GetFileNameWithoutExtension(fileName).Replace('-', ' '),
+                Body = "",
+                ModifiedUtc = File.Exists(normalized) ? File.GetLastWriteTimeUtc(normalized) : DateTime.UtcNow,
+                IsReadOnlyDueToFormat = true,
+                FormatWarning = $"Impossibile leggere il file: {ex.Message}"
+            };
+        }
     }
 
     /// <summary>
@@ -74,6 +167,11 @@ public sealed class SettleWorkspace
         foreach (var note in source)
         {
             foreach (string key in note.Properties.Keys)
+            {
+                if (!key.Equals("title", StringComparison.OrdinalIgnoreCase))
+                    discovered.Add(key);
+            }
+            foreach (string key in note.TypedProperties.Keys)
             {
                 if (!key.Equals("title", StringComparison.OrdinalIgnoreCase))
                     discovered.Add(key);
@@ -119,32 +217,119 @@ public sealed class SettleWorkspace
         return columns;
     }
 
-    public MarkdownNote CreateOrUpdateNote(string title, string body, IDictionary<string, string>? properties = null, string? existingFileName = null)
+    public MarkdownNote CreateOrUpdateNote(
+        string title,
+        string body,
+        IDictionary<string, string>? properties = null,
+        string? existingFileName = null,
+        NoteDiskSnapshot? expectedSnapshot = null,
+        bool forceOverwrite = false)
     {
         string cleanTitle = string.IsNullOrWhiteSpace(title) ? "Nuova nota" : title.Trim();
         string fileName = !string.IsNullOrWhiteSpace(existingFileName)
             ? (existingFileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? existingFileName : existingFileName + ".md")
             : SlugifyFileName(cleanTitle) + ".md";
 
-        string fullPath = Path.GetFullPath(Path.Combine(WorkspaceDir, fileName));
-        if (!fullPath.StartsWith(WorkspaceDir, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Percorso nota fuori dallo workspace.");
+        string fullPath = ResolveSafePathOrThrow(fileName);
+        byte[]? existingBytes = File.Exists(fullPath) ? File.ReadAllBytes(fullPath) : null;
 
-        var props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (properties != null)
+        var editedTyped = new Dictionary<string, PropertyValue>(StringComparer.OrdinalIgnoreCase);
+        IEnumerable<string>? removedKeys = null;
+
+        LosslessMarkdownDocument? existingDoc = null;
+        if (existingBytes is not null)
         {
+            existingDoc = FrontmatterCodec.ParseLossless(existingBytes);
+            if (existingDoc.IsReadOnlyDueToFormat)
+                throw new ReadOnlyNoteException(fullPath, existingDoc.FormatWarning ?? "Formato YAML non modificabile senza perdita.");
+        }
+
+        if (properties is not null)
+        {
+            var incomingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in properties)
             {
-                if (!string.IsNullOrWhiteSpace(kv.Key))
-                    props[kv.Key.Trim()] = kv.Value?.Trim() ?? "";
+                if (string.IsNullOrWhiteSpace(kv.Key)) continue;
+                string k = kv.Key.Trim();
+                incomingKeys.Add(k);
+
+                if (existingDoc is not null &&
+                    existingDoc.TypedProperties.TryGetValue(k, out var existingVal))
+                {
+                    if (existingVal.IsComplex)
+                        continue;
+
+                    // Evita di alterare il tipo se la rappresentazione stringa non è cambiata.
+                    string incomingStr = kv.Value?.Trim() ?? "";
+                    if (string.Equals(existingVal.ToDisplayString(), incomingStr, StringComparison.Ordinal))
+                    {
+                        editedTyped[k] = existingVal;
+                        continue;
+                    }
+
+                    editedTyped[k] = PropertyValue.ParseUserInput(incomingStr, existingVal.Kind == PropertyValueKind.List ? PropertyValueKind.List : null);
+                }
+                else
+                {
+                    editedTyped[k] = PropertyValue.ParseUserInput(kv.Value?.Trim());
+                }
+            }
+
+            if (existingDoc is not null)
+            {
+                removedKeys = existingDoc.TypedProperties
+                    .Where(kv => !kv.Value.IsComplex && !kv.Key.Equals("title", StringComparison.OrdinalIgnoreCase) && !incomingKeys.Contains(kv.Key))
+                    .Select(kv => kv.Key)
+                    .ToList();
             }
         }
-        props["title"] = cleanTitle;
 
-        string serialized = FrontmatterCodec.Serialize(props, body);
-        WriteFileAtomic(fullPath, serialized);
+        // Non alterare la rappresentazione del titolo se già identico.
+        if (existingDoc is not null &&
+            existingDoc.TypedProperties.TryGetValue("title", out var existingTitle) &&
+            string.Equals(existingTitle.ToDisplayString(), cleanTitle, StringComparison.Ordinal))
+        {
+            editedTyped["title"] = existingTitle;
+        }
+        else
+        {
+            editedTyped["title"] = PropertyValue.FromString(cleanTitle);
+        }
+
+        byte[] outputBytes = FrontmatterCodec.SaveEditedDocument(existingBytes, cleanTitle, body, editedTyped, removedKeys, fullPath);
+        SafeAtomicFileWriter.WriteAtomicBytes(fullPath, outputBytes, expectedSnapshot, forceOverwrite);
+        NoteIndex.Invalidate(fullPath);
 
         return ReadNoteFromFile(fullPath)!;
+    }
+
+    /// <summary>
+    /// Patch chirurgica di una singola proprietà tipizzata su disco:
+    /// preserva BOM, EOL, commenti, chiavi sconosciute, valori complessi e corpo Markdown.
+    /// </summary>
+    public MarkdownNote? SetNoteTypedProperty(
+        string fileNameOrRelativeOrTitle,
+        string key,
+        PropertyValue value,
+        NoteDiskSnapshot? expectedSnapshot = null,
+        bool forceOverwrite = false)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return null;
+
+        var note = GetNote(fileNameOrRelativeOrTitle);
+        if (note is null) return null;
+
+        if (note.IsReadOnlyDueToFormat)
+            throw new ReadOnlyNoteException(note.FullPath, note.FormatWarning ?? "Formato YAML non modificabile senza perdita.");
+
+        var snapshotToVerify = expectedSnapshot ?? note.DiskSnapshot;
+        byte[] originalBytes = File.ReadAllBytes(note.FullPath);
+        byte[] patchedBytes = FrontmatterCodec.PatchSingleProperty(originalBytes, key.Trim(), value, note.FullPath);
+
+        SafeAtomicFileWriter.WriteAtomicBytes(note.FullPath, patchedBytes, snapshotToVerify, forceOverwrite);
+        NoteIndex.Invalidate(note.FullPath);
+
+        return ReadNoteFromFile(note.FullPath);
     }
 
     public MarkdownNote? SetNoteProperty(string fileNameOrTitle, string key, string value)
@@ -152,12 +337,12 @@ public sealed class SettleWorkspace
         var note = GetNote(fileNameOrTitle);
         if (note == null || string.IsNullOrWhiteSpace(key)) return null;
 
-        if (string.IsNullOrWhiteSpace(value))
-            note.Properties.Remove(key.Trim());
-        else
-            note.Properties[key.Trim()] = value.Trim();
+        var existingKind = note.GetTypedProperty(key.Trim()).Kind;
+        PropertyValue parsed = string.IsNullOrWhiteSpace(value)
+            ? PropertyValue.Missing
+            : PropertyValue.ParseUserInput(value.Trim(), existingKind == PropertyValueKind.List ? PropertyValueKind.List : null);
 
-        return CreateOrUpdateNote(note.Title, note.Body, note.Properties, note.FileName);
+        return SetNoteTypedProperty(note.RelativePath.Length > 0 ? note.RelativePath : note.FileName, key.Trim(), parsed, note.DiskSnapshot);
     }
 
     /// <summary>
@@ -173,34 +358,140 @@ public sealed class SettleWorkspace
         if (note == null || !File.Exists(note.FullPath)) return false;
 
         File.Delete(note.FullPath);
+        NoteIndex.Invalidate(note.FullPath);
         return true;
     }
 
-    private static MarkdownNote? ReadNoteFromFile(string fullPath)
+    internal MarkdownNote BuildMarkdownNote(string fullPath, LosslessMarkdownDocument doc, NoteDiskSnapshot? snapshot)
     {
-        try
-        {
-            string raw = File.ReadAllText(fullPath, Encoding.UTF8);
-            var (props, body) = FrontmatterCodec.Parse(raw);
-            string fileName = Path.GetFileName(fullPath);
-            string title = props.TryGetValue("title", out string? t) && !string.IsNullOrWhiteSpace(t)
-                ? t
-                : Path.GetFileNameWithoutExtension(fileName).Replace('-', ' ');
+        string fileName = Path.GetFileName(fullPath);
+        var props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var typed = new Dictionary<string, PropertyValue>(StringComparer.OrdinalIgnoreCase);
 
-            return new MarkdownNote
-            {
-                FileName = fileName,
-                FullPath = fullPath,
-                Title = title,
-                Properties = props,
-                Body = body,
-                ModifiedUtc = File.GetLastWriteTimeUtc(fullPath)
-            };
-        }
-        catch
+        foreach (var (k, v) in doc.TypedProperties)
         {
-            return null;
+            typed[k] = v;
+            if (!v.IsMissing && !v.IsComplex)
+                props[k] = v.ToDisplayString();
+            else if (v.IsComplex)
+                props[k] = v.ToDisplayString();
         }
+
+        string title = props.TryGetValue("title", out string? t) && !string.IsNullOrWhiteSpace(t)
+            ? t
+            : Path.GetFileNameWithoutExtension(fileName).Replace('-', ' ');
+
+        return new MarkdownNote
+        {
+            FileName = fileName,
+            FullPath = fullPath,
+            RelativePath = ToRelativePath(fullPath),
+            FolderPath = ToRelativeFolder(fullPath),
+            Title = title,
+            Properties = props,
+            TypedProperties = typed,
+            Body = doc.RawBody,
+            ModifiedUtc = snapshot?.LastWriteUtc ?? File.GetLastWriteTimeUtc(fullPath),
+            HasFrontmatter = doc.HasFrontmatter,
+            HasBom = doc.HasBom,
+            EolSequence = doc.EolSequence,
+            IsReadOnlyDueToFormat = doc.IsReadOnlyDueToFormat,
+            FormatWarning = doc.FormatWarning,
+            DiskSnapshot = snapshot
+        };
+    }
+
+    internal IEnumerable<string> EnumerateMarkdownFilesSafe(string rootFolder)
+    {
+        var stack = new Stack<string>();
+        stack.Push(rootFolder);
+
+        while (stack.Count > 0)
+        {
+            string current = stack.Pop();
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(current, "*.md", SearchOption.TopDirectoryOnly); }
+            catch { continue; }
+
+            foreach (string f in files)
+                yield return f;
+
+            IEnumerable<string> subdirs;
+            try { subdirs = Directory.EnumerateDirectories(current); }
+            catch { continue; }
+
+            foreach (string sub in subdirs)
+            {
+                string name = Path.GetFileName(sub);
+                if (IgnoredDirectories.Any(ig => name.Equals(ig, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                stack.Push(sub);
+            }
+        }
+    }
+
+    internal List<string> ResolveSourceFolders(IEnumerable<string>? relativeFolders)
+    {
+        if (relativeFolders is null)
+            return [WorkspaceDir];
+
+        var list = relativeFolders
+            .Where(f => !string.IsNullOrWhiteSpace(f))
+            .Select(f => f.Trim())
+            .ToList();
+
+        if (list.Count == 0)
+            return [WorkspaceDir];
+
+        var resolved = new List<string>();
+        foreach (string rel in list)
+        {
+            if (rel is "." or "/" or "\\")
+            {
+                resolved.Add(WorkspaceDir);
+                continue;
+            }
+            string? safe = TryResolveSafePath(rel);
+            if (safe is not null)
+                resolved.Add(safe);
+        }
+        return resolved.Count > 0 ? resolved : [WorkspaceDir];
+    }
+
+    internal string ToRelativePath(string fullPath)
+    {
+        string rel = Path.GetRelativePath(WorkspaceDir, fullPath);
+        return rel.Replace('\\', '/');
+    }
+
+    internal string ToRelativeFolder(string fullPath)
+    {
+        string rel = ToRelativePath(fullPath);
+        int idx = rel.LastIndexOf('/');
+        return idx < 0 ? "" : rel[..idx];
+    }
+
+    private string? TryResolveSafePath(string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath)) return null;
+        if (Path.IsPathRooted(relativePath)) return null;
+
+        string normalizedRoot = Path.GetFullPath(WorkspaceDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string candidate = Path.GetFullPath(Path.Combine(normalizedRoot, relativePath));
+        string rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
+        if (!candidate.Equals(normalizedRoot, StringComparison.OrdinalIgnoreCase) &&
+            !candidate.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        return candidate;
+    }
+
+    private string ResolveSafePathOrThrow(string relativePath)
+    {
+        string? safe = TryResolveSafePath(relativePath);
+        if (safe is null)
+            throw new InvalidOperationException("Percorso nota fuori dallo workspace.");
+        return safe;
     }
 
     private static bool MatchesQuery(MarkdownNote note, string query)
@@ -241,35 +532,15 @@ public sealed class SettleWorkspace
         return string.IsNullOrEmpty(slug) ? "nota-" + Guid.NewGuid().ToString("N")[..6] : slug;
     }
 
-    private static void WriteFileAtomic(string targetPath, string content)
-    {
-        string temp = targetPath + $".{Guid.NewGuid():N}.tmp";
-        try
-        {
-            File.WriteAllText(temp, content, Encoding.UTF8);
-            if (File.Exists(targetPath))
-                File.Replace(temp, targetPath, null, ignoreMetadataErrors: true);
-            else
-                File.Move(temp, targetPath);
-        }
-        finally
-        {
-            if (File.Exists(temp))
-            {
-                try { File.Delete(temp); } catch { }
-            }
-        }
-    }
-
     private void SeedIfEmpty()
     {
-        if (Directory.EnumerateFiles(WorkspaceDir, "*.md").Any()) return;
+        if (EnumerateMarkdownFilesSafe(WorkspaceDir).Any()) return;
 
         CreateOrUpdateNote(
             "Benvenuto in SettleREA",
             "# Benvenuto in SettleREA\n\n" +
             "Le tue note sono **normali file `.md` locali** con proprietà YAML in testa.\n\n" +
-            "- Passa tra **Editor**, **Tabella** e **Bacheca Kanban** in alto: le colonne si aggiornano da sole in base alle proprietà dei file.\n" +
+            "- Passa tra **Editor**, **Tabella**, **Bacheca Kanban** e **Bases** in alto: le colonne si aggiornano da sole in base alle proprietà dei file.\n" +
             "- Usa **Checkpoint Git** per salvare uno snapshot sicuro e tornare indietro quando vuoi.\n" +
             "- Da terminale o AI: `norea settle list`, `norea settle board`, `norea settle upsert` (la cancellazione da AI è bloccata per sicurezza).\n",
             new Dictionary<string, string>

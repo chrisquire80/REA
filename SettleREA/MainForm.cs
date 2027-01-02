@@ -14,7 +14,7 @@ internal sealed class MainForm : Form
     private bool _loadingNote;
     private bool _dirty;
     private bool _relayouting;
-    private string _activeView = "editor"; // dashboard | editor | table | board
+    private string _activeView = "editor"; // dashboard | editor | table | board | bases
     private string _statusFilter = ""; // "" | "Da fare" | "In corso" | "Completato"
     private string _priorityFilter = ""; // "" | "Alta" | "Media" | "Bassa"
 
@@ -81,6 +81,8 @@ internal sealed class MainForm : Form
 
     // 2. Editor view
     private readonly Panel _editorView = new();
+    private readonly NoreaCardPanel _readOnlyBanner = new() { CornerRadius = 8, Visible = false };
+    private readonly Label _lblReadOnlyWarning = new() { AutoSize = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
     private readonly NoreaCardPanel _editorHeaderCard = new() { CornerRadius = 10 };
     private readonly TextBox _titleBox = new() { BorderStyle = BorderStyle.None, PlaceholderText = "Titolo della nota...", AccessibleName = "Titolo nota" };
     private readonly NoreaFluentButton _btnNotepad = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "doc", Text = "NotepadREA", AccessibleName = "Apri nota in NotepadREA" };
@@ -151,6 +153,9 @@ internal sealed class MainForm : Form
         AccessibleName = "Colonne bacheca Kanban"
     };
 
+    // 5. Bases view (dynamic views, formulas, saved layouts, read-only .base import)
+    private readonly BasesViewControl _basesView;
+
     // Status bar
     private readonly Panel _statusBar = new() { Dock = DockStyle.Bottom };
     private readonly Label _statusLabel = new() { AutoSize = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
@@ -194,6 +199,8 @@ internal sealed class MainForm : Form
     internal NoreaFluentButton ThemeButton => _btnTheme;
     internal NoreaFluentButton SaveButton => _btnSave;
     internal NoreaFluentButton DeleteNoteButton => _btnDeleteNote;
+    internal BasesViewControl BasesView => _basesView;
+    internal NoreaCardPanel ReadOnlyBannerControl => _readOnlyBanner;
     internal string StatusText => _statusLabel.Text;
 
     public MainForm(string? workspaceDir = null)
@@ -224,6 +231,19 @@ internal sealed class MainForm : Form
             if (File.Exists(icoPath)) Icon = new Icon(icoPath);
         }
         catch { }
+
+        _basesView = new BasesViewControl(
+            _workspace,
+            _palette,
+            note =>
+            {
+                SelectNote(note);
+                SwitchView("editor");
+            },
+            msg => UpdateStatus(msg))
+        {
+            Visible = false
+        };
 
         BuildLayout();
         WireEvents();
@@ -260,7 +280,8 @@ internal sealed class MainForm : Form
             ("dashboard", "Dashboard", "hash"),
             ("editor", "Editor", "doc"),
             ("table", "Tabella", "sidebar"),
-            ("board", "Kanban", "columns")
+            ("board", "Kanban", "columns"),
+            ("bases", "Bases", "calendar")
         ];
         foreach (var (key, label, glyph) in views)
         {
@@ -363,6 +384,8 @@ internal sealed class MainForm : Form
         _dashboardView.Controls.AddRange([_kpiTotalCard, _kpiTodoCard, _kpiProgressCard, _kpiDoneCard, _recentCard, _quickCard]);
 
         // Editor view
+        _lblReadOnlyWarning.Font = _metaFont;
+        _readOnlyBanner.Controls.Add(_lblReadOnlyWarning);
         _titleBox.Font = _titleFont;
         _editorHeaderCard.Controls.AddRange([_titleBox, _btnNotepad, _btnSave]);
 
@@ -400,7 +423,7 @@ internal sealed class MainForm : Form
 
         _bodyEditor.Font = _editorFont;
         _bodyCard.Controls.AddRange([_mdToolbar, _bodyEditor]);
-        _editorView.Controls.AddRange([_editorHeaderCard, _propsCard, _bodyCard]);
+        _editorView.Controls.AddRange([_readOnlyBanner, _editorHeaderCard, _propsCard, _bodyCard]);
 
         // Table view
         _lblTableInfo.Font = _metaFont;
@@ -414,7 +437,7 @@ internal sealed class MainForm : Form
         _boardTopCard.Controls.AddRange([_lblGroupBy, _groupByCombo, _lblBoardHint]);
         _boardView.Controls.AddRange([_boardTopCard, _boardColumns]);
 
-        _viewHost.Controls.AddRange([_dashboardView, _editorView, _tableView, _boardView]);
+        _viewHost.Controls.AddRange([_dashboardView, _editorView, _tableView, _boardView, _basesView]);
         _bodyHost.Controls.AddRange([_filterCard, _sidebarCard, _viewHost]);
 
         // Status bar
@@ -549,6 +572,7 @@ internal sealed class MainForm : Form
         if (ctrl && key == Keys.D2) { SwitchView("editor"); return true; }
         if (ctrl && key == Keys.D3) { SwitchView("table"); return true; }
         if (ctrl && key == Keys.D4) { SwitchView("board"); return true; }
+        if (ctrl && key == Keys.D5) { SwitchView("bases"); return true; }
         if (key == Keys.Escape && (HasActiveFilters() || !string.IsNullOrEmpty(_searchBox.Text)))
         {
             ResetAllFilters();
@@ -652,6 +676,10 @@ internal sealed class MainForm : Form
 
         // Editor
         _editorView.BackColor = _palette.Bg;
+        _readOnlyBanner.FillColor = _palette.IsDark ? Color.FromArgb(66, 36, 20) : Color.FromArgb(255, 243, 224);
+        _readOnlyBanner.BorderColor = _palette.StatusAmber;
+        _lblReadOnlyWarning.BackColor = _readOnlyBanner.FillColor;
+        _lblReadOnlyWarning.ForeColor = _palette.IsDark ? Color.FromArgb(255, 222, 165) : Color.FromArgb(128, 72, 0);
         _editorHeaderCard.ApplyPalette(_palette);
         _titleBox.BackColor = _palette.CardBg;
         _titleBox.ForeColor = _palette.TextPrimary;
@@ -702,6 +730,9 @@ internal sealed class MainForm : Form
         _groupByCombo.ForeColor = _palette.TextPrimary;
         _boardColumns.BackColor = _palette.Bg;
         NoreaFluentChrome.ApplyDarkScrollbars(_boardColumns, _palette.IsDark);
+
+        // Bases
+        _basesView.ApplyPalette(_palette);
 
         // Status bar
         _statusBar.BackColor = _palette.HeaderBg;
@@ -763,6 +794,10 @@ internal sealed class MainForm : Form
             int colGap = S(12);
             int cw = Math.Max(S(360), _bodyHost.ClientSize.Width - outer * 2);
 
+            bool fullCanvasBases = _activeView == "bases";
+            _filterCard.Visible = !fullCanvasBases;
+            _sidebarCard.Visible = !fullCanvasBases;
+
             _filterCard.Bounds = new Rectangle(outer, outer, cw, S(42));
             LayoutFilterCard();
 
@@ -776,7 +811,10 @@ internal sealed class MainForm : Form
             _btnDeleteNote.Bounds = new Rectangle(S(10), ih - S(42), sideW - S(20), S(32));
             _notesList.Bounds = new Rectangle(S(6), S(38), sideW - S(12), Math.Max(S(60), _btnDeleteNote.Top - S(46)));
 
-            _viewHost.Bounds = new Rectangle(_sidebarCard.Right + colGap, top, Math.Max(S(300), cw - sideW - colGap), ih);
+            if (fullCanvasBases)
+                _viewHost.Bounds = new Rectangle(outer, outer, cw, Math.Max(S(240), _bodyHost.ClientSize.Height - outer * 2));
+            else
+                _viewHost.Bounds = new Rectangle(_sidebarCard.Right + colGap, top, Math.Max(S(300), cw - sideW - colGap), ih);
             LayoutViews();
         }
         finally
@@ -822,6 +860,7 @@ internal sealed class MainForm : Form
         _editorView.Bounds = new Rectangle(0, 0, vw, vh);
         _tableView.Bounds = new Rectangle(0, 0, vw, vh);
         _boardView.Bounds = new Rectangle(0, 0, vw, vh);
+        _basesView.Bounds = new Rectangle(0, 0, vw, vh);
 
         int gap = S(10);
 
@@ -852,14 +891,22 @@ internal sealed class MainForm : Form
         }
 
         // Editor
+        int edTop = 0;
+        if (_readOnlyBanner.Visible)
+        {
+            int bh = S(30);
+            _readOnlyBanner.Bounds = new Rectangle(0, 0, vw, bh);
+            _lblReadOnlyWarning.Bounds = new Rectangle(S(12), 0, Math.Max(S(80), vw - S(24)), bh);
+            edTop = bh + S(6);
+        }
         int eh = S(52);
-        _editorHeaderCard.Bounds = new Rectangle(0, 0, vw, eh);
+        _editorHeaderCard.Bounds = new Rectangle(0, edTop, vw, eh);
         _btnSave.Bounds = new Rectangle(vw - S(104), (eh - S(32)) / 2, S(92), S(32));
         _btnNotepad.Bounds = new Rectangle(_btnSave.Left - S(122), (eh - S(32)) / 2, S(114), S(32));
         _titleBox.Bounds = new Rectangle(S(14), (eh - _titleBox.PreferredHeight) / 2, Math.Max(S(120), _btnNotepad.Left - S(28)), _titleBox.PreferredHeight);
 
-        int propsH = S(194);
-        _propsCard.Bounds = new Rectangle(0, eh + gap, vw, propsH);
+        int propsH = S(186);
+        _propsCard.Bounds = new Rectangle(0, edTop + eh + gap, vw, propsH);
         _lblPropsTitle.Location = new Point(S(12), S(8));
         int addBarY = propsH - S(38);
         _propsGrid.Bounds = new Rectangle(S(8), S(28), vw - S(16), Math.Max(S(40), addBarY - S(34)));
@@ -904,12 +951,13 @@ internal sealed class MainForm : Form
 
     internal void SwitchView(string view)
     {
-        if (_dirty) SaveCurrentNote();
+        if (_dirty && _currentNote is { IsReadOnlyDueToFormat: false }) SaveCurrentNote();
         _activeView = view;
         _dashboardView.Visible = view == "dashboard";
         _editorView.Visible = view == "editor";
         _tableView.Visible = view == "table";
         _boardView.Visible = view == "board";
+        _basesView.Visible = view == "bases";
 
         foreach (var kv in _viewTabs)
         {
@@ -920,6 +968,12 @@ internal sealed class MainForm : Form
         if (view == "dashboard") RenderDashboard();
         else if (view == "table") RenderAutoTable();
         else if (view == "board") RenderKanbanBoard();
+        else if (view == "bases")
+        {
+            _basesView.SetQuickSearch(_searchBox.Text);
+            _basesView.RefreshData();
+        }
+        LayoutChrome();
         UpdateStatus();
     }
 
@@ -978,6 +1032,11 @@ internal sealed class MainForm : Form
         if (_activeView == "dashboard") RenderDashboard();
         else if (_activeView == "table") RenderAutoTable();
         else if (_activeView == "board") RenderKanbanBoard();
+        else if (_activeView == "bases")
+        {
+            _basesView.SetQuickSearch(_searchBox.Text);
+            _basesView.RefreshData();
+        }
 
         UpdateStatus();
     }
@@ -1017,8 +1076,20 @@ internal sealed class MainForm : Form
         {
             _titleBox.Text = note.Title;
             _bodyEditor.Text = note.Body.Replace("\r\n", "\n").Replace("\n", "\r\n");
+
+            bool readOnly = note.IsReadOnlyDueToFormat;
+            _readOnlyBanner.Visible = readOnly;
+            _lblReadOnlyWarning.Text = readOnly ? $"🔒 Sola lettura: {note.FormatWarning ?? "formato YAML non modificabile senza perdita."}" : "";
+            _titleBox.ReadOnly = readOnly;
+            _bodyEditor.ReadOnly = readOnly;
+            _propsGrid.ReadOnly = readOnly;
+            _btnSave.Enabled = !readOnly;
+            _btnAddProp.Enabled = !readOnly;
+            _btnDelProp.Enabled = !readOnly;
+            LayoutViews();
+
             BindPropertiesGrid();
-            UpdateStatus();
+            UpdateStatus(readOnly ? $"Sola lettura: {note.FileName}" : null);
             _statusBar.Invalidate();
         }
         finally
@@ -1086,13 +1157,48 @@ internal sealed class MainForm : Form
     internal void SaveCurrentNote()
     {
         if (_currentNote == null) return;
-        var saved = _workspace.CreateOrUpdateNote(_titleBox.Text, _bodyEditor.Text, _currentNote.Properties, _currentNote.FileName);
-        _currentNote = saved;
-        _dirty = false;
-        _autosaveTimer.Stop();
-        _statusBar.Invalidate();
-        ReloadWorkspace(saved.FileName);
-        UpdateStatus($"Salvato: {saved.FileName}");
+        if (_currentNote.IsReadOnlyDueToFormat)
+        {
+            UpdateStatus($"Salvataggio bloccato (sola lettura): {_currentNote.FormatWarning}");
+            return;
+        }
+        try
+        {
+            var saved = _workspace.CreateOrUpdateNote(
+                _titleBox.Text,
+                _bodyEditor.Text,
+                _currentNote.Properties,
+                _currentNote.RelativePath.Length > 0 ? _currentNote.RelativePath : _currentNote.FileName,
+                expectedSnapshot: _currentNote.DiskSnapshot);
+            _currentNote = saved;
+            _dirty = false;
+            _autosaveTimer.Stop();
+            _statusBar.Invalidate();
+            ReloadWorkspace(saved.FileName);
+            UpdateStatus($"Salvato: {saved.FileName}");
+        }
+        catch (ExternalNoteChangedException ex)
+        {
+            _autosaveTimer.Stop();
+            UpdateStatus($"Conflitto rilevato: {ex.Message}");
+            var choice = MessageBox.Show(
+                this,
+                $"{ex.Message}\n\nVuoi ricaricare la versione su disco? (Sì = ricarica e scarta modifiche locali, No = mantieni in editor per copia separata)",
+                "Conflitto di modifica esterna",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (choice == DialogResult.Yes)
+            {
+                var reloaded = _workspace.ReadNoteFromFile(_currentNote.FullPath);
+                if (reloaded is not null) SelectNote(reloaded);
+            }
+        }
+        catch (ReadOnlyNoteException ex)
+        {
+            _autosaveTimer.Stop();
+            UpdateStatus($"Scrittura bloccata: {ex.Message}");
+            MessageBox.Show(this, ex.Message, "Nota in sola lettura", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private void CreateNewNote()
@@ -1407,8 +1513,11 @@ internal sealed class MainForm : Form
 
     private void UpdateStatus(string? msg = null)
     {
+        int noteCount = _activeView == "bases" && _basesView.LastQueryResult is not null
+            ? _basesView.LastQueryResult.TotalSourceCount
+            : _notes.Count;
         _statusLabel.Text = msg ?? (_currentNote != null ? $"{_currentNote.FileName} — {_activeView.ToUpperInvariant()}" : "Pronto");
-        _statusRightLabel.Text = $"Note .md: {_notes.Count} · {_workspace.WorkspaceDir}";
+        _statusRightLabel.Text = $"Note .md: {noteCount} · {_workspace.WorkspaceDir}";
     }
 
     internal void RunExportPreview(string outDir)
@@ -1438,6 +1547,54 @@ internal sealed class MainForm : Form
         LayoutChrome();
         RenderDashboard();
         NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_dashboard_dark.png"));
+    }
+
+    internal void RunExportBasesPreview(string outDir, DateOnly? referenceDate = null)
+    {
+        Directory.CreateDirectory(outDir);
+        var today = referenceDate ?? new DateOnly(2027, 1, 15);
+        _basesView.SetReferenceDateForPreview(today);
+
+        // Assicura che la Base dimostrativa Progetti IT sia selezionata.
+        var progettiBase = BaseTemplates.CreateProgettiItBase();
+        _basesView.SelectBase(progettiBase);
+        SwitchView("bases");
+
+        // 1. Tabella Progetti IT (KPIs + tabella configurabile) — Dark & Light
+        _basesView.SelectViewByType(BaseViewType.Table);
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_progetti_table_dark.png"));
+
+        ApplyTheme(NoreaStyles.Light);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_progetti_table_light.png"));
+
+        // 2. Kanban per stato con proprietà sulle card — Dark & Light
+        _basesView.SelectViewByType(BaseViewType.Kanban);
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_kanban_dark.png"));
+
+        ApplyTheme(NoreaStyles.Light);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_kanban_light.png"));
+
+        // 3. Calendario scadenze e viste salvate — Dark & Light
+        _basesView.SelectViewByType(BaseViewType.Calendar);
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_calendar_dark.png"));
+
+        ApplyTheme(NoreaStyles.Light);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_calendar_light.png"));
     }
 
     protected override void Dispose(bool disposing)
