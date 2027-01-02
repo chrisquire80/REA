@@ -13,6 +13,8 @@ internal sealed class MainForm : Form
     private MarkdownNote? _currentNote;
     private bool _loadingNote;
     private bool _dirty;
+    private bool _hasUnresolvedConflict;
+    private bool _suppressListSelection;
     private bool _relayouting;
     private string _activeView = "editor"; // dashboard | editor | table | board | bases
     private string _statusFilter = ""; // "" | "Da fare" | "In corso" | "Completato"
@@ -176,9 +178,27 @@ internal sealed class MainForm : Form
     private readonly Font _metaFont = NoreaStyles.CreateUiFont(8.2f);
     private readonly Font _uiFont = NoreaStyles.CreateUiFont(9f);
 
+    internal enum ConflictResolutionChoice
+    {
+        ReloadFromDisk,
+        SaveAsCopy,
+        KeepInEditor
+    }
+
+    internal enum UnsavedNavigationChoice
+    {
+        SaveAndContinue,
+        DiscardAndContinue,
+        Cancel
+    }
+
     // Internal test / diagnostics hooks
     internal bool? HighContrastOverride { get; set; }
     internal Func<string, bool>? ConfirmDeleteOverride { get; set; }
+    internal Func<ExternalNoteChangedException, ConflictResolutionChoice>? ConflictResolutionOverride { get; set; }
+    internal Func<string, UnsavedNavigationChoice>? UnsavedChangesOverride { get; set; }
+    internal bool IsDirty => _dirty;
+    internal bool HasUnresolvedConflict => _hasUnresolvedConflict;
     internal NoreaPalette CurrentPalette => _palette;
     internal SettleWorkspace Workspace => _workspace;
     internal string ActiveView => _activeView;
@@ -186,6 +206,7 @@ internal sealed class MainForm : Form
     internal int TotalNoteCount => _allNotes.Count;
     internal string CurrentNoteTitle => _currentNote?.Title ?? "";
     internal string CurrentNoteFileName => _currentNote?.FileName ?? "";
+    internal string CurrentNoteKey => _currentNote is not null ? GetNoteKey(_currentNote) : "";
     internal NoreaSearchBox SearchBoxControl => _searchBox;
     internal TextBox TitleBoxControl => _titleBox;
     internal TextBox BodyEditorControl => _bodyEditor;
@@ -237,8 +258,8 @@ internal sealed class MainForm : Form
             _palette,
             note =>
             {
-                SelectNote(note);
-                SwitchView("editor");
+                if (SelectNote(note))
+                    SwitchView("editor");
             },
             msg => UpdateStatus(msg))
         {
@@ -500,13 +521,17 @@ internal sealed class MainForm : Form
         _searchBox.QueryChanged += (_, _) =>
         {
             UpdateFilterPills();
-            ReloadWorkspace(_currentNote?.FileName);
+            ReloadWorkspace(_currentNote is not null ? GetNoteKey(_currentNote) : null);
         };
 
         _notesList.SelectedIndexChanged += (_, _) =>
         {
-            if (_notesList.SelectedItem is NoteListItem item && !ReferenceEquals(item.Note, _currentNote))
-                SelectNote(item.Note);
+            if (_suppressListSelection) return;
+            if (_notesList.SelectedItem is NoteListItem item && !IsSameNote(item.Note, _currentNote))
+            {
+                if (!SelectNote(item.Note))
+                    RestoreNotesListSelection();
+            }
         };
         _btnDeleteNote.Clicked += (_, _) => DeleteCurrentNote();
 
@@ -532,8 +557,8 @@ internal sealed class MainForm : Form
         _tableGrid.CellDoubleClick += (_, e) =>
         {
             if (e.RowIndex < 0 || e.RowIndex >= _notes.Count) return;
-            SelectNote(_notes[e.RowIndex]);
-            SwitchView("editor");
+            if (SelectNote(_notes[e.RowIndex]))
+                SwitchView("editor");
         };
 
         _groupByCombo.SelectedIndexChanged += (_, _) =>
@@ -544,7 +569,7 @@ internal sealed class MainForm : Form
         _autosaveTimer.Tick += (_, _) =>
         {
             _autosaveTimer.Stop();
-            if (_dirty) SaveCurrentNote();
+            if (_dirty && !_hasUnresolvedConflict) SaveCurrentNote();
         };
 
         KeyDown += (_, e) =>
@@ -556,7 +581,11 @@ internal sealed class MainForm : Form
             }
         };
 
-        FormClosing += (_, _) => { if (_dirty) SaveCurrentNote(); };
+        FormClosing += (_, e) =>
+        {
+            if (!CanLeaveCurrentNote("chiudere SettleREA"))
+                e.Cancel = true;
+        };
     }
 
     internal bool HandleKeyShortcut(Keys keyData)
@@ -589,7 +618,7 @@ internal sealed class MainForm : Form
         _priorityFilter = "";
         _searchBox.ClearInput();
         UpdateFilterPills();
-        ReloadWorkspace(_currentNote?.FileName);
+        ReloadWorkspace(_currentNote is not null ? GetNoteKey(_currentNote) : null);
     }
 
     private void UpdateFilterPills()
@@ -614,7 +643,7 @@ internal sealed class MainForm : Form
         _priorityFilter = priority;
         if (search is not null) _searchBox.Text = search;
         UpdateFilterPills();
-        ReloadWorkspace(_currentNote?.FileName);
+        ReloadWorkspace(_currentNote is not null ? GetNoteKey(_currentNote) : null);
     }
 
     internal void ApplyTheme(NoreaPalette? explicitPalette = null)
@@ -949,9 +978,13 @@ internal sealed class MainForm : Form
             lane.Height = Math.Max(S(240), _boardColumns.ClientSize.Height - S(14));
     }
 
-    internal void SwitchView(string view)
+    internal bool SwitchView(string view)
     {
-        if (_dirty && _currentNote is { IsReadOnlyDueToFormat: false }) SaveCurrentNote();
+        if (_activeView == "editor" && !string.Equals(view, "editor", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!CanLeaveCurrentNote("cambiare vista"))
+                return false;
+        }
         _activeView = view;
         _dashboardView.Visible = view == "dashboard";
         _editorView.Visible = view == "editor";
@@ -975,6 +1008,7 @@ internal sealed class MainForm : Form
         }
         LayoutChrome();
         UpdateStatus();
+        return true;
     }
 
     private static void ApplyDataGridScrollbars(DataGridView grid, bool isDark)
@@ -987,7 +1021,37 @@ internal sealed class MainForm : Form
         }
     }
 
-    private void ReloadWorkspace(string? keepFileName = null)
+    private static string GetNoteKey(MarkdownNote note) =>
+        !string.IsNullOrWhiteSpace(note.RelativePath) ? note.RelativePath.Replace('\\', '/') : note.FileName;
+
+    private static bool IsSameNote(MarkdownNote? a, MarkdownNote? b)
+    {
+        if (a is null || b is null) return false;
+        return string.Equals(Path.GetFullPath(a.FullPath), Path.GetFullPath(b.FullPath), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void RestoreNotesListSelection()
+    {
+        if (_currentNote is null) return;
+        _suppressListSelection = true;
+        try
+        {
+            for (int i = 0; i < _notesList.Items.Count; i++)
+            {
+                if (_notesList.Items[i] is NoteListItem item && IsSameNote(item.Note, _currentNote))
+                {
+                    _notesList.SelectedIndex = i;
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _suppressListSelection = false;
+        }
+    }
+
+    private void ReloadWorkspace(string? keepNoteKey = null)
     {
         _allNotes = _workspace.LoadAllNotes();
         var filtered = _workspace.LoadAllNotes(_searchBox.Text);
@@ -999,17 +1063,28 @@ internal sealed class MainForm : Form
 
         _notes = filtered;
 
-        _notesList.BeginUpdate();
-        _notesList.Items.Clear();
-        int selectIdx = -1;
-        for (int i = 0; i < _notes.Count; i++)
+        string? normalizedKeep = keepNoteKey?.Replace('\\', '/');
+        _suppressListSelection = true;
+        try
         {
-            _notesList.Items.Add(new NoteListItem(_notes[i]));
-            if (keepFileName != null && _notes[i].FileName.Equals(keepFileName, StringComparison.OrdinalIgnoreCase))
-                selectIdx = i;
+            _notesList.BeginUpdate();
+            _notesList.Items.Clear();
+            int selectIdx = -1;
+            for (int i = 0; i < _notes.Count; i++)
+            {
+                _notesList.Items.Add(new NoteListItem(_notes[i]));
+                if (normalizedKeep is not null &&
+                    (string.Equals(GetNoteKey(_notes[i]), normalizedKeep, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(_notes[i].FileName, normalizedKeep, StringComparison.OrdinalIgnoreCase)))
+                    selectIdx = i;
+            }
+            _notesList.EndUpdate();
+            if (selectIdx >= 0) _notesList.SelectedIndex = selectIdx;
         }
-        _notesList.EndUpdate();
-        if (selectIdx >= 0) _notesList.SelectedIndex = selectIdx;
+        finally
+        {
+            _suppressListSelection = false;
+        }
         _notesCountBadge.Invalidate();
 
         // Combo proprietà raggruppamento Kanban
@@ -1059,19 +1134,30 @@ internal sealed class MainForm : Form
     {
         if (_recentList.SelectedItem is NoteListItem item)
         {
-            SelectNote(item.Note);
-            SwitchView("editor");
+            if (SelectNote(item.Note))
+                SwitchView("editor");
         }
     }
 
-    internal void SelectNote(MarkdownNote note)
+    internal bool SelectNote(MarkdownNote note)
     {
-        if (_dirty && _currentNote != null && !_currentNote.FileName.Equals(note.FileName, StringComparison.OrdinalIgnoreCase))
-            SaveCurrentNote();
+        if (_dirty && _currentNote is not null && !IsSameNote(_currentNote, note))
+        {
+            if (!CanLeaveCurrentNote("cambiare nota"))
+                return false;
+        }
 
+        ForceLoadNoteIntoEditor(note);
+        return true;
+    }
+
+    private void ForceLoadNoteIntoEditor(MarkdownNote note)
+    {
         _currentNote = note;
         _loadingNote = true;
         _dirty = false;
+        _hasUnresolvedConflict = false;
+        _autosaveTimer.Stop();
         try
         {
             _titleBox.Text = note.Title;
@@ -1089,13 +1175,91 @@ internal sealed class MainForm : Form
             LayoutViews();
 
             BindPropertiesGrid();
-            UpdateStatus(readOnly ? $"Sola lettura: {note.FileName}" : null);
+            RestoreNotesListSelection();
+            UpdateStatus(readOnly ? $"Sola lettura: {GetNoteKey(note)}" : null);
             _statusBar.Invalidate();
         }
         finally
         {
             _loadingNote = false;
         }
+    }
+
+    internal bool CanLeaveCurrentNote(string actionDescription)
+    {
+        if (!_dirty || _currentNote is null || _currentNote.IsReadOnlyDueToFormat)
+            return true;
+
+        _autosaveTimer.Stop();
+        if (!_hasUnresolvedConflict)
+        {
+            if (SaveCurrentNote())
+                return true;
+        }
+
+        string noteKey = GetNoteKey(_currentNote);
+        UnsavedNavigationChoice choice = UnsavedChangesOverride is not null
+            ? UnsavedChangesOverride(noteKey)
+            : PromptUnsavedNavigation(noteKey, actionDescription);
+
+        switch (choice)
+        {
+            case UnsavedNavigationChoice.SaveAndContinue:
+                return SaveCurrentNote();
+
+            case UnsavedNavigationChoice.DiscardAndContinue:
+                _dirty = false;
+                _hasUnresolvedConflict = false;
+                _statusBar.Invalidate();
+                return true;
+
+            default:
+                UpdateStatus($"Operazione annullata per proteggere le modifiche locali su '{noteKey}'.");
+                return false;
+        }
+    }
+
+    private UnsavedNavigationChoice PromptUnsavedNavigation(string noteKey, string actionDescription)
+    {
+        var dr = MessageBox.Show(
+            this,
+            $"Ci sono modifiche non salvate (o in conflitto) su \"{noteKey}\".\n\n" +
+            $"Prima di {actionDescription}:\n" +
+            "• Sì = riprova a salvare / risolvi conflitto\n" +
+            "• No = scarta esplicitamente le modifiche locali\n" +
+            "• Annulla = resta sulla nota corrente",
+            "Modifiche non salvate",
+            MessageBoxButtons.YesNoCancel,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button3);
+
+        return dr switch
+        {
+            DialogResult.Yes => UnsavedNavigationChoice.SaveAndContinue,
+            DialogResult.No => UnsavedNavigationChoice.DiscardAndContinue,
+            _ => UnsavedNavigationChoice.Cancel
+        };
+    }
+
+    private ConflictResolutionChoice PromptConflictResolution(ExternalNoteChangedException ex)
+    {
+        var dr = MessageBox.Show(
+            this,
+            $"{ex.Message}\n\n" +
+            "• Sì = ricarica la versione su disco (scarta modifiche locali)\n" +
+            "• No = salva le modifiche locali come nuova copia separata\n" +
+            "• Annulla = mantieni il testo locale nell'editor",
+            "Conflitto di modifica esterna",
+            MessageBoxButtons.YesNoCancel,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button3);
+
+        return dr switch
+        {
+            DialogResult.Yes => ConflictResolutionChoice.ReloadFromDisk,
+            DialogResult.No => ConflictResolutionChoice.SaveAsCopy,
+            _ => ConflictResolutionChoice.KeepInEditor
+        };
     }
 
     private void BindPropertiesGrid()
@@ -1154,85 +1318,145 @@ internal sealed class MainForm : Form
         UpdateStatus("Modifiche non salvate");
     }
 
-    internal void SaveCurrentNote()
+    internal bool SaveCurrentNote()
     {
-        if (_currentNote == null) return;
+        if (_currentNote == null) return false;
         if (_currentNote.IsReadOnlyDueToFormat)
         {
             UpdateStatus($"Salvataggio bloccato (sola lettura): {_currentNote.FormatWarning}");
-            return;
+            return false;
         }
+
+        string noteKey = GetNoteKey(_currentNote);
         try
         {
             var saved = _workspace.CreateOrUpdateNote(
                 _titleBox.Text,
                 _bodyEditor.Text,
                 _currentNote.Properties,
-                _currentNote.RelativePath.Length > 0 ? _currentNote.RelativePath : _currentNote.FileName,
-                expectedSnapshot: _currentNote.DiskSnapshot);
+                noteKey,
+                expectedSnapshot: _currentNote.DiskSnapshot,
+                writeMode: AtomicWriteMode.UpdateExistingOnly);
             _currentNote = saved;
             _dirty = false;
+            _hasUnresolvedConflict = false;
             _autosaveTimer.Stop();
             _statusBar.Invalidate();
-            ReloadWorkspace(saved.FileName);
-            UpdateStatus($"Salvato: {saved.FileName}");
+            ReloadWorkspace(GetNoteKey(saved));
+            UpdateStatus($"Salvato: {GetNoteKey(saved)}");
+            return true;
         }
         catch (ExternalNoteChangedException ex)
         {
             _autosaveTimer.Stop();
+            _dirty = true;
+            _hasUnresolvedConflict = true;
+            _statusBar.Invalidate();
             UpdateStatus($"Conflitto rilevato: {ex.Message}");
-            var choice = MessageBox.Show(
-                this,
-                $"{ex.Message}\n\nVuoi ricaricare la versione su disco? (Sì = ricarica e scarta modifiche locali, No = mantieni in editor per copia separata)",
-                "Conflitto di modifica esterna",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning);
-            if (choice == DialogResult.Yes)
+
+            var choice = ConflictResolutionOverride is not null
+                ? ConflictResolutionOverride(ex)
+                : PromptConflictResolution(ex);
+
+            if (choice == ConflictResolutionChoice.ReloadFromDisk)
             {
+                if (!File.Exists(_currentNote.FullPath))
+                {
+                    UpdateStatus($"File '{noteKey}' non più presente su disco: testo mantenuto in editor.");
+                    return false;
+                }
                 var reloaded = _workspace.ReadNoteFromFile(_currentNote.FullPath);
-                if (reloaded is not null) SelectNote(reloaded);
+                if (reloaded is not null)
+                {
+                    ForceLoadNoteIntoEditor(reloaded);
+                    ReloadWorkspace(GetNoteKey(reloaded));
+                    return true;
+                }
+                return false;
             }
+
+            if (choice == ConflictResolutionChoice.SaveAsCopy)
+            {
+                string folder = Path.GetDirectoryName(noteKey)?.Replace('\\', '/') ?? "";
+                string stem = Path.GetFileNameWithoutExtension(noteKey);
+                string stamp = DateTime.Now.ToString("yyyyMMddHHmmss");
+                string copyRel = string.IsNullOrEmpty(folder)
+                    ? $"{stem}-copia-{stamp}.md"
+                    : $"{folder}/{stem}-copia-{stamp}.md";
+                var savedCopy = _workspace.CreateOrUpdateNote(
+                    _titleBox.Text,
+                    _bodyEditor.Text,
+                    _currentNote.Properties,
+                    copyRel,
+                    writeMode: AtomicWriteMode.CreateNewOnly);
+                ForceLoadNoteIntoEditor(savedCopy);
+                ReloadWorkspace(GetNoteKey(savedCopy));
+                UpdateStatus($"Salvata copia separata: {GetNoteKey(savedCopy)}");
+                return true;
+            }
+
+            // KeepInEditor: preserva esplicitamente _dirty e _hasUnresolvedConflict.
+            UpdateStatus($"Conflitto irrisolto su '{noteKey}': testo locale mantenuto nell'editor.");
+            return false;
         }
         catch (ReadOnlyNoteException ex)
         {
             _autosaveTimer.Stop();
             UpdateStatus($"Scrittura bloccata: {ex.Message}");
-            MessageBox.Show(this, ex.Message, "Nota in sola lettura", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (ConflictResolutionOverride is null)
+                MessageBox.Show(this, ex.Message, "Nota in sola lettura", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _autosaveTimer.Stop();
+            UpdateStatus($"Errore salvataggio: {ex.Message}");
+            return false;
         }
     }
 
     private void CreateNewNote()
     {
+        if (!CanLeaveCurrentNote("creare una nuova nota")) return;
         string? title = QuickPromptDialog.Show(this, "Nuova nota Markdown", "Titolo della nota (.md):", _palette, "Nuova nota");
         if (string.IsNullOrWhiteSpace(title)) return;
 
-        var created = _workspace.CreateOrUpdateNote(
-            title,
-            $"# {title.Trim()}\n\n",
-            new Dictionary<string, string> { ["status"] = "Da fare", ["priority"] = "Media" });
-        ReloadWorkspace(created.FileName);
-        SelectNote(created);
-        SwitchView("editor");
-        _bodyEditor.Focus();
+        try
+        {
+            var created = _workspace.CreateOrUpdateNote(
+                title,
+                $"# {title.Trim()}\n\n",
+                new Dictionary<string, string> { ["status"] = "Da fare", ["priority"] = "Media" },
+                writeMode: AtomicWriteMode.CreateNewOnly);
+            ReloadWorkspace(GetNoteKey(created));
+            ForceLoadNoteIntoEditor(created);
+            SwitchView("editor");
+            _bodyEditor.Focus();
+        }
+        catch (ExternalNoteChangedException ex)
+        {
+            MessageBox.Show(this, ex.Message, "Nota già esistente", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     internal bool DeleteCurrentNote()
     {
         if (_currentNote == null) return false;
-        string fileName = _currentNote.FileName;
+        string noteKey = GetNoteKey(_currentNote);
         bool confirmed = ConfirmDeleteOverride is not null
-            ? ConfirmDeleteOverride(fileName)
+            ? ConfirmDeleteOverride(noteKey)
             : MessageBox.Show(this,
-                $"Eliminare definitivamente il file \"{fileName}\"?\n(Suggerimento: puoi creare prima un Checkpoint Git.)",
+                $"Eliminare definitivamente il file \"{noteKey}\"?\n(Suggerimento: puoi creare prima un Checkpoint Git.)",
                 "Elimina nota", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
 
         if (!confirmed) return false;
 
-        _workspace.DeleteNote(fileName, allowHumanDelete: true);
+        _workspace.DeleteNote(noteKey, allowHumanDelete: true);
         _currentNote = null;
         _dirty = false;
+        _hasUnresolvedConflict = false;
         ReloadWorkspace();
-        if (_notes.Count > 0) SelectNote(_notes[0]);
+        if (_notes.Count > 0) ForceLoadNoteIntoEditor(_notes[0]);
         else
         {
             _loadingNote = true;
@@ -1241,19 +1465,19 @@ internal sealed class MainForm : Form
             _propsGrid.Rows.Clear();
             _loadingNote = false;
         }
-        UpdateStatus($"Eliminato: {fileName}");
+        UpdateStatus($"Eliminato: {noteKey}");
         return true;
     }
 
-    internal bool MoveNoteToLane(string fileName, string groupByProperty, string targetLane)
+    internal bool MoveNoteToLane(string fileNameOrRelative, string groupByProperty, string targetLane)
     {
-        if (string.IsNullOrWhiteSpace(fileName) || string.IsNullOrWhiteSpace(groupByProperty) || string.IsNullOrWhiteSpace(targetLane))
+        if (string.IsNullOrWhiteSpace(fileNameOrRelative) || string.IsNullOrWhiteSpace(groupByProperty) || string.IsNullOrWhiteSpace(targetLane))
             return false;
-        var updated = _workspace.SetNoteProperty(fileName, groupByProperty, targetLane.Trim());
+        var updated = _workspace.SetNoteProperty(fileNameOrRelative, groupByProperty, targetLane.Trim());
         if (updated is null) return false;
-        if (_currentNote is not null && _currentNote.FileName.Equals(updated.FileName, StringComparison.OrdinalIgnoreCase))
+        if (IsSameNote(_currentNote, updated))
             _currentNote = updated;
-        ReloadWorkspace(updated.FileName);
+        ReloadWorkspace(GetNoteKey(updated));
         UpdateStatus($"Spostato '{updated.Title}' in '{targetLane.Trim()}'");
         return true;
     }
@@ -1396,14 +1620,14 @@ internal sealed class MainForm : Form
                     foreach (string targetLane in laneNames.Where(l => !l.Equals(lane, StringComparison.OrdinalIgnoreCase)))
                     {
                         string dest = targetLane;
-                        menu.Items.Add($"Sposta in: {dest}", null, (_, _) => MoveNoteToLane(note.FileName, groupBy, dest));
+                        menu.Items.Add($"Sposta in: {dest}", null, (_, _) => MoveNoteToLane(GetNoteKey(note), groupBy, dest));
                     }
                     menu.Items.Add(new ToolStripSeparator());
                     menu.Items.Add("Nuova colonna...", null, (_, _) =>
                     {
                         string? customLane = QuickPromptDialog.Show(this, "Nuova colonna Kanban", $"Nuovo valore per '{groupBy}':", _palette);
                         if (!string.IsNullOrWhiteSpace(customLane))
-                            MoveNoteToLane(note.FileName, groupBy, customLane.Trim());
+                            MoveNoteToLane(GetNoteKey(note), groupBy, customLane.Trim());
                     });
                     NoreaFluentChrome.ApplyMenuTheme(menu, _palette);
                     menu.Show(btnMove, new Point(0, btnMove.Height));
@@ -1411,8 +1635,8 @@ internal sealed class MainForm : Form
 
                 void OpenCard(object? s, EventArgs ev)
                 {
-                    SelectNote(note);
-                    SwitchView("editor");
+                    if (SelectNote(note))
+                        SwitchView("editor");
                 }
                 card.Click += OpenCard;
                 titleLbl.Click += OpenCard;
@@ -1472,13 +1696,13 @@ internal sealed class MainForm : Form
 
     private void OpenGitCheckpoints()
     {
-        if (_dirty) SaveCurrentNote();
+        if (!CanLeaveCurrentNote("aprire i checkpoint Git")) return;
         using var dlg = new GitCheckpointsDialog(_workspace.WorkspaceDir, _palette);
         dlg.ShowDialog(this);
         if (dlg.WorkspaceChanged)
         {
             ReloadWorkspace();
-            if (_notes.Count > 0) SelectNote(_notes[0]);
+            if (_notes.Count > 0) ForceLoadNoteIntoEditor(_notes[0]);
         }
     }
 

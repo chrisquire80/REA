@@ -10,8 +10,6 @@ namespace SettleREA;
 /// </summary>
 public sealed class SettleWorkspace
 {
-    private static readonly string[] IgnoredDirectories = [".git", ".settle-bases", ".obsidian"];
-
     public string WorkspaceDir { get; }
     public BaseNoteIndex NoteIndex { get; }
 
@@ -91,7 +89,7 @@ public sealed class SettleWorkspace
         // Supporta sia nome file semplice sia percorso relativo sicuro dentro lo workspace.
         string candidateName = clean.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? clean : clean + ".md";
         string? safeDirect = TryResolveSafePath(candidateName);
-        if (safeDirect is not null && File.Exists(safeDirect))
+        if (safeDirect is not null && File.Exists(safeDirect) && WorkspacePathGuard.IsSafeFileForRead(WorkspaceDir, safeDirect))
             return ReadNoteFromFile(safeDirect);
 
         // Cerca nella root (legacy) e poi ricorsivamente per percorso relativo / nome / titolo.
@@ -223,17 +221,27 @@ public sealed class SettleWorkspace
         IDictionary<string, string>? properties = null,
         string? existingFileName = null,
         NoteDiskSnapshot? expectedSnapshot = null,
-        bool forceOverwrite = false)
+        bool forceOverwrite = false,
+        AtomicWriteMode writeMode = AtomicWriteMode.CreateOrUpdate)
     {
         string cleanTitle = string.IsNullOrWhiteSpace(title) ? "Nuova nota" : title.Trim();
         string fileName = !string.IsNullOrWhiteSpace(existingFileName)
             ? (existingFileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? existingFileName : existingFileName + ".md")
             : SlugifyFileName(cleanTitle) + ".md";
 
-        string fullPath = ResolveSafePathOrThrow(fileName);
-        if (File.Exists(fullPath) && expectedSnapshot is not null && !forceOverwrite)
+        string fullPath = WorkspacePathGuard.ResolveAndValidateWritePath(WorkspaceDir, fileName);
+        AtomicWriteMode effectiveMode = expectedSnapshot is not null && !forceOverwrite
+            ? AtomicWriteMode.UpdateExistingOnly
+            : writeMode;
+
+        if (effectiveMode == AtomicWriteMode.CreateNewOnly && File.Exists(fullPath))
+            throw new ExternalNoteChangedException(fullPath, $"Impossibile creare '{Path.GetFileName(fullPath)}': esiste già un file con lo stesso percorso.");
+
+        if (effectiveMode == AtomicWriteMode.UpdateExistingOnly)
         {
-            if (!expectedSnapshot.MatchesDisk(fullPath))
+            if (!File.Exists(fullPath))
+                throw new ExternalNoteChangedException(fullPath, $"Impossibile salvare '{Path.GetFileName(fullPath)}': il file è stato eliminato esternamente dopo l'apertura.");
+            if (expectedSnapshot is not null && !forceOverwrite && !expectedSnapshot.MatchesDisk(fullPath))
                 throw new ExternalNoteChangedException(fullPath);
         }
 
@@ -303,7 +311,7 @@ public sealed class SettleWorkspace
         }
 
         byte[] outputBytes = FrontmatterCodec.SaveEditedDocument(existingBytes, cleanTitle, body, editedTyped, removedKeys, fullPath);
-        SafeAtomicFileWriter.WriteAtomicBytes(fullPath, outputBytes, expectedSnapshot, forceOverwrite);
+        SafeAtomicFileWriter.WriteAtomicBytes(fullPath, outputBytes, expectedSnapshot, forceOverwrite, effectiveMode, WorkspaceDir);
         NoteIndex.Invalidate(fullPath);
 
         return ReadNoteFromFile(fullPath)!;
@@ -325,8 +333,13 @@ public sealed class SettleWorkspace
         var note = GetNote(fileNameOrRelativeOrTitle);
         if (note is null) return null;
 
+        WorkspacePathGuard.EnsureWriteTargetInsideWorkspace(WorkspaceDir, note.FullPath);
+
         var snapshotToVerify = expectedSnapshot ?? note.DiskSnapshot;
-        if (File.Exists(note.FullPath) && snapshotToVerify is not null && !forceOverwrite)
+        if (!File.Exists(note.FullPath))
+            throw new ExternalNoteChangedException(note.FullPath, $"Impossibile salvare '{Path.GetFileName(note.FullPath)}': il file è stato eliminato esternamente dopo l'apertura.");
+
+        if (snapshotToVerify is not null && !forceOverwrite)
         {
             if (!snapshotToVerify.MatchesDisk(note.FullPath))
                 throw new ExternalNoteChangedException(note.FullPath);
@@ -338,7 +351,7 @@ public sealed class SettleWorkspace
         byte[] originalBytes = File.ReadAllBytes(note.FullPath);
         byte[] patchedBytes = FrontmatterCodec.PatchSingleProperty(originalBytes, key.Trim(), value, note.FullPath);
 
-        SafeAtomicFileWriter.WriteAtomicBytes(note.FullPath, patchedBytes, snapshotToVerify, forceOverwrite);
+        SafeAtomicFileWriter.WriteAtomicBytes(note.FullPath, patchedBytes, snapshotToVerify, forceOverwrite, AtomicWriteMode.UpdateExistingOnly, WorkspaceDir);
         NoteIndex.Invalidate(note.FullPath);
 
         return ReadNoteFromFile(note.FullPath);
@@ -369,6 +382,7 @@ public sealed class SettleWorkspace
         var note = GetNote(fileNameOrTitle);
         if (note == null || !File.Exists(note.FullPath)) return false;
 
+        WorkspacePathGuard.EnsureWriteTargetInsideWorkspace(WorkspaceDir, note.FullPath);
         File.Delete(note.FullPath);
         NoteIndex.Invalidate(note.FullPath);
         return true;
@@ -413,34 +427,8 @@ public sealed class SettleWorkspace
         };
     }
 
-    internal IEnumerable<string> EnumerateMarkdownFilesSafe(string rootFolder)
-    {
-        var stack = new Stack<string>();
-        stack.Push(rootFolder);
-
-        while (stack.Count > 0)
-        {
-            string current = stack.Pop();
-            IEnumerable<string> files;
-            try { files = Directory.EnumerateFiles(current, "*.md", SearchOption.TopDirectoryOnly); }
-            catch { continue; }
-
-            foreach (string f in files)
-                yield return f;
-
-            IEnumerable<string> subdirs;
-            try { subdirs = Directory.EnumerateDirectories(current); }
-            catch { continue; }
-
-            foreach (string sub in subdirs)
-            {
-                string name = Path.GetFileName(sub);
-                if (IgnoredDirectories.Any(ig => name.Equals(ig, StringComparison.OrdinalIgnoreCase)))
-                    continue;
-                stack.Push(sub);
-            }
-        }
-    }
+    internal IEnumerable<string> EnumerateMarkdownFilesSafe(string rootFolder) =>
+        WorkspacePathGuard.EnumerateMarkdownFilesSafe(WorkspaceDir, rootFolder);
 
     internal List<string> ResolveSourceFolders(IEnumerable<string>? relativeFolders)
     {
@@ -458,16 +446,12 @@ public sealed class SettleWorkspace
         var resolved = new List<string>();
         foreach (string rel in list)
         {
-            if (rel is "." or "/" or "\\")
-            {
-                resolved.Add(WorkspaceDir);
-                continue;
-            }
-            string? safe = TryResolveSafePath(rel);
-            if (safe is not null)
-                resolved.Add(safe);
+            if (WorkspacePathGuard.TryResolveSafeDirectoryForRead(WorkspaceDir, rel, out string? safeDir) && safeDir is not null)
+                resolved.Add(safeDir);
         }
-        return resolved.Count > 0 ? resolved : [WorkspaceDir];
+
+        // Nessun fallback sull'intero workspace se le sorgenti configurate non sono valide o fuori perimetro.
+        return resolved;
     }
 
     internal string ToRelativePath(string fullPath)

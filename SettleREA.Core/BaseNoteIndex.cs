@@ -13,7 +13,6 @@ namespace SettleREA;
 public sealed class BaseNoteIndex
 {
     private const int MaxFrontmatterChars = 256 * 1024;
-    private static readonly string[] IgnoredDirectories = [".git", ".settle-bases", ".obsidian"];
 
     private readonly string _workspaceDir;
     private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
@@ -223,61 +222,19 @@ public sealed class BaseNoteIndex
         var list = relativeFolders.Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f.Trim()).ToList();
         if (list.Count == 0) return [_workspaceDir];
 
-        string normalizedRoot = Path.GetFullPath(_workspaceDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        string rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
         var resolved = new List<string>();
         foreach (string rel in list)
         {
-            if (rel is "." or "/" or "\\")
-            {
-                resolved.Add(_workspaceDir);
-                continue;
-            }
-            if (Path.IsPathRooted(rel)) continue;
-            string candidate = Path.GetFullPath(Path.Combine(normalizedRoot, rel));
-            if (candidate.Equals(normalizedRoot, StringComparison.OrdinalIgnoreCase) ||
-                candidate.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                resolved.Add(candidate);
-            }
+            if (WorkspacePathGuard.TryResolveSafeDirectoryForRead(_workspaceDir, rel, out string? safeDir) && safeDir is not null)
+                resolved.Add(safeDir);
         }
-        return resolved.Count > 0 ? resolved : [_workspaceDir];
+
+        // Nessun fallback sull'intero workspace se le sorgenti configurate non sono valide o fuori perimetro.
+        return resolved;
     }
 
-    private static IEnumerable<string> EnumerateMarkdownFilePaths(string rootFolder)
-    {
-        var stack = new Stack<string>();
-        stack.Push(rootFolder);
-        var opts = new EnumerationOptions
-        {
-            IgnoreInaccessible = true,
-            MatchCasing = MatchCasing.CaseInsensitive,
-            RecurseSubdirectories = false
-        };
-
-        while (stack.Count > 0)
-        {
-            string current = stack.Pop();
-            IEnumerable<string> files;
-            try { files = Directory.EnumerateFiles(current, "*.md", opts); }
-            catch { continue; }
-
-            foreach (string f in files)
-                yield return f;
-
-            IEnumerable<string> dirs;
-            try { dirs = Directory.EnumerateDirectories(current, "*", opts); }
-            catch { continue; }
-
-            foreach (string d in dirs)
-            {
-                string name = Path.GetFileName(d);
-                if (IgnoredDirectories.Any(ig => name.Equals(ig, StringComparison.OrdinalIgnoreCase)))
-                    continue;
-                stack.Push(d);
-            }
-        }
-    }
+    private IEnumerable<string> EnumerateMarkdownFilePaths(string rootFolder) =>
+        WorkspacePathGuard.EnumerateMarkdownFilesSafe(_workspaceDir, rootFolder);
 
     private sealed record CacheEntry(NoteDiskSnapshot Snapshot, MarkdownNote Note);
 }

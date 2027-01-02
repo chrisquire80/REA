@@ -12,8 +12,46 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
     public void Dispose()
     {
         SafeAtomicFileWriter.BeforeReplaceForTest = null;
+        SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = null;
+        SafeAtomicFileWriter.AfterCommitBeforeVerifyForTest = null;
+        foreach (string j in _junctionsToRemove)
+        {
+            try
+            {
+                if (Directory.Exists(j))
+                    Directory.Delete(j, recursive: false);
+            }
+            catch { }
+        }
         if (Directory.Exists(_tempDir))
-            Directory.Delete(_tempDir, recursive: true);
+        {
+            try { Directory.Delete(_tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private readonly List<string> _junctionsToRemove = [];
+
+    private static bool TryCreateJunction(string linkPath, string targetDir)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{linkPath}\" \"{targetDir}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var p = System.Diagnostics.Process.Start(psi);
+            p?.WaitForExit(5000);
+            return p is not null && p.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string Sha256Hex(string path) =>
@@ -339,5 +377,200 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
         var headers = ws.LoadNotesForFolders(headerOnly: true);
         Assert.Single(headers);
         Assert.Equal("Progetti/Q1/unica.md", headers[0].RelativePath);
+    }
+
+    [Fact]
+    public void ConcurrentDeleteBeforeAndAfterPreCheck_NeverRecreatesDeletedNote()
+    {
+        string path = Path.Combine(_tempDir, "deleted-note.md");
+        File.WriteAllText(path, "---\ntitle: Eliminabile\nstatus: Da fare\n---\n\nOriginale\n");
+
+        var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+        var loaded = ws.GetNote("deleted-note.md")!;
+
+        // 1. Eliminazione esterna prima del salvataggio: rifiutata senza ricreare il file.
+        File.Delete(path);
+        Assert.Throws<ExternalNoteChangedException>(() =>
+            ws.CreateOrUpdateNote("Eliminabile", "Nuovo testo", existingFileName: "deleted-note.md", expectedSnapshot: loaded.DiskSnapshot));
+        Assert.False(File.Exists(path));
+
+        // 2. Eliminazione esterna DOPO l'ultima pre-verifica (finestra TOCTOU): rifiutata senza ricreare il file.
+        File.WriteAllText(path, "---\ntitle: Eliminabile\nstatus: Da fare\n---\n\nOriginale\n");
+        var loaded2 = ws.GetNote("deleted-note.md")!;
+        SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = target =>
+        {
+            if (File.Exists(target)) File.Delete(target);
+        };
+        try
+        {
+            Assert.Throws<ExternalNoteChangedException>(() =>
+                ws.CreateOrUpdateNote("Eliminabile", "Nuovo testo TOCTOU", existingFileName: "deleted-note.md", expectedSnapshot: loaded2.DiskSnapshot));
+            Assert.False(File.Exists(path));
+            Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+        }
+        finally
+        {
+            SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = null;
+        }
+    }
+
+    [Fact]
+    public void ConcurrentModifyAfterLastPreCheck_RestoresExternalContentViaBackup()
+    {
+        string path = Path.Combine(_tempDir, "toctou-modify.md");
+        File.WriteAllText(path, "---\ntitle: Concorrente\nstatus: Da fare\n---\n\nV1\n");
+
+        var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+        var loaded = ws.GetNote("toctou-modify.md")!;
+        string externalContent = "---\ntitle: Concorrente\nstatus: Completato\n---\n\nModifica ESTERNA TOCTOU\n";
+        string? externalSha = null;
+
+        SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = target =>
+        {
+            File.WriteAllText(target, externalContent);
+            externalSha = Sha256Hex(target);
+        };
+        try
+        {
+            Assert.Throws<ExternalNoteChangedException>(() =>
+                ws.CreateOrUpdateNote("Concorrente", "Modifica LOCALE", existingFileName: "toctou-modify.md", expectedSnapshot: loaded.DiskSnapshot));
+            Assert.NotNull(externalSha);
+            Assert.Equal(externalSha, Sha256Hex(path));
+            Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+            Assert.Empty(Directory.GetFiles(_tempDir, "*.bak"));
+        }
+        finally
+        {
+            SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = null;
+        }
+    }
+
+    [Fact]
+    public void CreateNewOnly_ConcurrentCollisionAfterPreCheck_PreservesExistingFile()
+    {
+        string path = Path.Combine(_tempDir, "nuova-collisione.md");
+        string winnerContent = "---\ntitle: Vincitore\n---\n\nCreato esternamente.\n";
+        string? winnerSha = null;
+
+        SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = target =>
+        {
+            File.WriteAllText(target, winnerContent);
+            winnerSha = Sha256Hex(target);
+        };
+        try
+        {
+            var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+            Assert.Throws<ExternalNoteChangedException>(() =>
+                ws.CreateOrUpdateNote("Locale", "Testo perdente", existingFileName: "nuova-collisione.md", writeMode: AtomicWriteMode.CreateNewOnly));
+            Assert.NotNull(winnerSha);
+            Assert.Equal(winnerSha, Sha256Hex(path));
+            Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+        }
+        finally
+        {
+            SafeAtomicFileWriter.AfterLastPreCheckBeforeCommitForTest = null;
+        }
+    }
+
+    [Fact]
+    public void PostCommitSha256Mismatch_RollsBackToVerifiedBackup()
+    {
+        string path = Path.Combine(_tempDir, "post-commit-verify.md");
+        File.WriteAllText(path, "---\ntitle: Verifica\nstatus: Da fare\n---\n\nOriginale verificato.\n");
+        string originalSha = Sha256Hex(path);
+
+        var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+        var loaded = ws.GetNote("post-commit-verify.md")!;
+
+        SafeAtomicFileWriter.AfterCommitBeforeVerifyForTest = target =>
+        {
+            // Simula corruzione o alterazione immediata dopo File.Replace prima della verifica SHA-256.
+            File.WriteAllText(target, "CORRUZIONE");
+        };
+        try
+        {
+            Assert.Throws<IOException>(() =>
+                ws.CreateOrUpdateNote("Verifica", "Nuovo contenuto", existingFileName: "post-commit-verify.md", expectedSnapshot: loaded.DiskSnapshot));
+            Assert.Equal(originalSha, Sha256Hex(path));
+            Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+            Assert.Empty(Directory.GetFiles(_tempDir, "*.bak"));
+        }
+        finally
+        {
+            SafeAtomicFileWriter.AfterCommitBeforeVerifyForTest = null;
+        }
+    }
+
+    [Fact]
+    public void InvalidSourceFolders_NeverFallbackToEntireWorkspace()
+    {
+        string validDir = Path.Combine(_tempDir, "Progetti");
+        Directory.CreateDirectory(validDir);
+        File.WriteAllText(Path.Combine(validDir, "segreta.md"), "---\ntitle: Segreta\n---\nNon deve apparire.\n");
+
+        var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+        string[] invalidSources = ["../esterno", Path.GetTempPath(), "cartella-inesistente"];
+
+        Assert.Empty(ws.LoadNotesForFolders(invalidSources, headerOnly: true));
+        Assert.Empty(ws.LoadNotesForFolders(invalidSources, headerOnly: false));
+    }
+
+    [Fact]
+    public void JunctionToOutsideAndInternalCycles_AreBlockedAndDoNotLoop()
+    {
+        string outsideDir = Directory.CreateTempSubdirectory("norea-outside-sentinel-").FullName;
+        string sentinelPath = Path.Combine(outsideDir, "sentinella-esterna.md");
+        File.WriteAllText(sentinelPath, "---\ntitle: Sentinella\nstatus: Da fare\n---\n\nIntoccabile.\n");
+        string sentinelSha = Sha256Hex(sentinelPath);
+
+        try
+        {
+            string wsDir = Path.Combine(_tempDir, "ws");
+            string subDir = Path.Combine(wsDir, "Progetti");
+            Directory.CreateDirectory(subDir);
+            File.WriteAllText(Path.Combine(subDir, "interna.md"), "---\ntitle: Interna\nstatus: In corso\n---\n\nOK.\n");
+
+            string externalJunction = Path.Combine(wsDir, "ext-link");
+            string cycleToRoot = Path.Combine(subDir, "loop-root");
+            string selfLoop = Path.Combine(subDir, "loop-self");
+
+            bool j1 = TryCreateJunction(externalJunction, outsideDir);
+            bool j2 = TryCreateJunction(cycleToRoot, wsDir);
+            bool j3 = TryCreateJunction(selfLoop, subDir);
+            if (j1) _junctionsToRemove.Add(externalJunction);
+            if (j2) _junctionsToRemove.Add(cycleToRoot);
+            if (j3) _junctionsToRemove.Add(selfLoop);
+
+            Assert.True(j1 && j2 && j3, "Impossibile creare junction NTFS di test con mklink /J.");
+
+            var ws = new SettleWorkspace(wsDir, seedIfEmpty: false);
+
+            // 1. Sorgente esplicita sulla junction esterna -> 0 note (nessun fallback!).
+            Assert.Empty(ws.LoadNotesForFolders(["ext-link"], headerOnly: true));
+            Assert.Empty(ws.LoadNotesForFolders(["ext-link"], headerOnly: false));
+
+            // 2. Scansione completa dell'intero workspace -> solo interna.md, nessun escape e nessun loop infinito!
+            var headers = ws.LoadNotesForFolders(headerOnly: true);
+            Assert.Single(headers);
+            Assert.Equal("Progetti/interna.md", headers[0].RelativePath);
+
+            var fullNotes = ws.LoadNotesForFolders(headerOnly: false);
+            Assert.Single(fullNotes);
+            Assert.Equal("Progetti/interna.md", fullNotes[0].RelativePath);
+
+            // 3. Scrittura attraverso la junction esterna bloccata; sentinella esterna intatta!
+            Assert.Throws<InvalidOperationException>(() =>
+                ws.CreateOrUpdateNote("Attacco", "Overwrite", existingFileName: "ext-link/sentinella-esterna.md"));
+            Assert.Equal(sentinelSha, Sha256Hex(sentinelPath));
+        }
+        finally
+        {
+            foreach (string j in _junctionsToRemove)
+            {
+                try { if (Directory.Exists(j)) Directory.Delete(j, recursive: false); } catch { }
+            }
+            _junctionsToRemove.Clear();
+            try { if (Directory.Exists(outsideDir)) Directory.Delete(outsideDir, recursive: true); } catch { }
+        }
     }
 }

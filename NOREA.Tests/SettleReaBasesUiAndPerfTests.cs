@@ -219,6 +219,87 @@ public sealed class SettleReaBasesUiAndPerfTests
         }
     }
 
+    [Fact]
+    public void EditorConflict_KeepInEditorBlocksNavigationAndCloseAndDistinguishesHomonymousNotes()
+    {
+        string tempDir = Directory.CreateTempSubdirectory("norea-bases-conflict-ui-").FullName;
+        try
+        {
+            string dirA = Path.Combine(tempDir, "CartellaA");
+            string dirB = Path.Combine(tempDir, "CartellaB");
+            Directory.CreateDirectory(dirA);
+            Directory.CreateDirectory(dirB);
+
+            string pathA = Path.Combine(dirA, "piano.md");
+            string pathB = Path.Combine(dirB, "piano.md");
+            File.WriteAllText(pathA, "---\ntitle: Piano A\nstatus: Da fare\n---\n\nTesto originale A.\n");
+            File.WriteAllText(pathB, "---\ntitle: Piano B\nstatus: In corso\n---\n\nTesto originale B.\n");
+            string shaB = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(pathB)));
+
+            RunSta(() =>
+            {
+                using var form = new SettleREA.MainForm(tempDir, NoreaStyles.Dark)
+                {
+                    Opacity = 0,
+                    ShowInTaskbar = false
+                };
+                form.Show();
+                Application.DoEvents();
+
+                var noteA = form.Workspace.GetNote("CartellaA/piano.md")!;
+                var noteB = form.Workspace.GetNote("CartellaB/piano.md")!;
+                Assert.True(form.SelectNote(noteA));
+                Assert.Equal("CartellaA/piano.md", form.CurrentNoteKey);
+
+                // Modifica locale non salvata + modifica esterna su Piano A.
+                form.BodyEditorControl.Text = "Testo LOCALE prezioso in conflitto.";
+                File.WriteAllText(pathA, "---\ntitle: Piano A\nstatus: Completato\n---\n\nModifica ESTERNA su A.\n");
+
+                form.ConflictResolutionOverride = _ => SettleREA.MainForm.ConflictResolutionChoice.KeepInEditor;
+                Assert.False(form.SaveCurrentNote());
+                Assert.True(form.IsDirty);
+                Assert.True(form.HasUnresolvedConflict);
+                Assert.Equal("Testo LOCALE prezioso in conflitto.", form.BodyEditorControl.Text);
+
+                // 1. Tentativo di passare a nota OMONIMA (CartellaB/piano.md) con Cancel -> bloccato!
+                form.UnsavedChangesOverride = _ => SettleREA.MainForm.UnsavedNavigationChoice.Cancel;
+                Assert.False(form.SelectNote(noteB));
+                Assert.Equal("CartellaA/piano.md", form.CurrentNoteKey);
+                Assert.Equal("Testo LOCALE prezioso in conflitto.", form.BodyEditorControl.Text);
+
+                // 2. Tentativo di cambiare vista con Cancel -> bloccato!
+                Assert.False(form.SwitchView("dashboard"));
+                Assert.Equal("editor", form.ActiveView);
+
+                // 3. Tentativo di chiusura finestra con Cancel -> chiusura annullata!
+                form.Close();
+                Assert.False(form.IsDisposed);
+                Assert.Equal("Testo LOCALE prezioso in conflitto.", form.BodyEditorControl.Text);
+
+                // 4. Scarto esplicito consente navigazione su CartellaB/piano.md.
+                form.UnsavedChangesOverride = _ => SettleREA.MainForm.UnsavedNavigationChoice.DiscardAndContinue;
+                Assert.True(form.SelectNote(noteB));
+                Assert.Equal("CartellaB/piano.md", form.CurrentNoteKey);
+                Assert.False(form.IsDirty);
+
+                // 5. Eliminazione di CartellaA/piano.md non deve toccare CartellaB/piano.md!
+                var reloadedA = form.Workspace.GetNote("CartellaA/piano.md")!;
+                Assert.True(form.SelectNote(reloadedA));
+                form.ConfirmDeleteOverride = key => key == "CartellaA/piano.md";
+                Assert.True(form.DeleteCurrentNote());
+                Assert.False(File.Exists(pathA));
+                Assert.True(File.Exists(pathB));
+                Assert.Equal(shaB, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(pathB))));
+
+                form.Close();
+            });
+        }
+        finally
+        {
+            TryDeleteTempDirectory(tempDir);
+        }
+    }
+
     private static void TryDeleteTempDirectory(string dir)
     {
         for (int attempt = 0; attempt < 5; attempt++)

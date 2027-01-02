@@ -5,6 +5,13 @@ using Microsoft.Win32.SafeHandles;
 
 namespace SettleREA;
 
+public enum AtomicWriteMode
+{
+    CreateOrUpdate,
+    CreateNewOnly,
+    UpdateExistingOnly
+}
+
 /// <summary>
 /// Snapshot verificabile di un file su disco (lunghezza, timestamp UTC, SHA-256 e identità NTFS).
 /// Usato per rilevare modifiche esterne concorrenti prima di qualsiasi scrittura.
@@ -140,7 +147,7 @@ public sealed record NoteDiskSnapshot(
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct ByHandleFileInformation
+    internal struct ByHandleFileInformation
     {
         public uint FileAttributes;
         public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
@@ -155,7 +162,7 @@ public sealed record NoteDiskSnapshot(
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetFileInformationByHandle(
+    internal static extern bool GetFileInformationByHandle(
         SafeFileHandle hFile,
         out ByHandleFileInformation lpFileInformation);
 }
@@ -185,38 +192,431 @@ public sealed class ReadOnlyNoteException : InvalidOperationException
 }
 
 /// <summary>
-/// Scrittore atomico con verifica snapshot concorrente, backup temporaneo (.bak)
-/// e rollback verificato in caso di errore di persistenza.
+/// Guardia condivisa per il perimetro dello workspace: blocca path traversal,
+/// junction/symlink verso l'esterno e cicli di directory nella scansione ricorsiva.
+/// </summary>
+public static class WorkspacePathGuard
+{
+    private const uint FileReadAttributes = 0x0080;
+    private const uint FileShareAll = 0x00000007;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+
+    private static readonly string[] IgnoredDirectories = [".git", ".settle-bases", ".obsidian"];
+
+    public static string GetCanonicalRoot(string workspaceDir)
+    {
+        string full = Path.GetFullPath(workspaceDir);
+        try
+        {
+            if (Directory.Exists(full) && IsReparsePoint(full))
+            {
+                var target = new DirectoryInfo(full).ResolveLinkTarget(returnFinalTarget: true);
+                if (target is not null)
+                    full = Path.GetFullPath(target.FullName);
+            }
+        }
+        catch
+        {
+            // Mantieni il percorso normalizzato se la risoluzione del link fallisce.
+        }
+        return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    public static bool IsInsideCanonicalRoot(string canonicalRoot, string candidateFullPath)
+    {
+        string root = canonicalRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string candidate = Path.GetFullPath(candidateFullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (candidate.Equals(root, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return candidate.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryResolveSafeDirectoryForRead(string workspaceDir, string relativeFolder, out string? resolvedFullPath)
+    {
+        resolvedFullPath = null;
+        if (string.IsNullOrWhiteSpace(relativeFolder)) return false;
+
+        string trimmed = relativeFolder.Trim();
+        if (trimmed is "." or "/" or "\\")
+        {
+            resolvedFullPath = Path.GetFullPath(workspaceDir);
+            return true;
+        }
+
+        if (Path.IsPathRooted(trimmed))
+            return false;
+
+        string canonicalRoot = GetCanonicalRoot(workspaceDir);
+        string normalizedRoot = Path.GetFullPath(workspaceDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string combined;
+        try
+        {
+            combined = Path.GetFullPath(Path.Combine(normalizedRoot, trimmed));
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!IsInsideCanonicalRoot(canonicalRoot, combined))
+            return false;
+
+        // Verifica ogni segmento esistente tra root e target per bloccare junction/symlink esterni.
+        if (!ValidateSegmentsInsideRoot(normalizedRoot, canonicalRoot, combined, allowReparseInsideRoot: true))
+            return false;
+
+        if (!Directory.Exists(combined))
+            return false;
+
+        if (IsReparsePoint(combined))
+        {
+            if (!TryResolveDirectoryLinkInsideRoot(canonicalRoot, combined, out string? finalTarget))
+                return false;
+            resolvedFullPath = finalTarget;
+            return true;
+        }
+
+        resolvedFullPath = combined;
+        return true;
+    }
+
+    public static string ResolveAndValidateWritePath(string workspaceDir, string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))
+            throw new InvalidOperationException("Percorso nota fuori dallo workspace.");
+
+        string normalizedRoot = Path.GetFullPath(workspaceDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string candidate = Path.GetFullPath(Path.Combine(normalizedRoot, relativePath));
+        EnsureWriteTargetInsideWorkspace(workspaceDir, candidate);
+        return candidate;
+    }
+
+    public static void EnsureWriteTargetInsideWorkspace(string workspaceDir, string candidateFullPath)
+    {
+        string canonicalRoot = GetCanonicalRoot(workspaceDir);
+        string normalizedRoot = Path.GetFullPath(workspaceDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string normalizedCandidate = Path.GetFullPath(candidateFullPath);
+
+        if (!IsInsideCanonicalRoot(normalizedRoot, normalizedCandidate) ||
+            !IsInsideCanonicalRoot(canonicalRoot, normalizedCandidate))
+        {
+            throw new InvalidOperationException("Percorso nota fuori dallo workspace.");
+        }
+
+        // Blocca qualsiasi reparse point/junction/symlink su directory intermedie o sul file target stesso.
+        if (!ValidateSegmentsInsideRoot(normalizedRoot, canonicalRoot, normalizedCandidate, allowReparseInsideRoot: false))
+        {
+            throw new InvalidOperationException("Percorso bloccato: junction/symlink o uscita dal perimetro dello workspace.");
+        }
+    }
+
+    public static bool IsSafeFileForRead(string workspaceDir, string filePath)
+    {
+        try
+        {
+            string canonicalRoot = GetCanonicalRoot(workspaceDir);
+            string normalizedRoot = Path.GetFullPath(workspaceDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string normalizedFile = Path.GetFullPath(filePath);
+
+            if (!IsInsideCanonicalRoot(normalizedRoot, normalizedFile))
+                return false;
+
+            if (!ValidateSegmentsInsideRoot(normalizedRoot, canonicalRoot, normalizedFile, allowReparseInsideRoot: true))
+                return false;
+
+            if (File.Exists(normalizedFile) && IsReparsePoint(normalizedFile))
+            {
+                var target = new FileInfo(normalizedFile).ResolveLinkTarget(returnFinalTarget: true);
+                if (target is null || !IsInsideCanonicalRoot(canonicalRoot, target.FullName))
+                    return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static IEnumerable<string> EnumerateMarkdownFilesSafe(string workspaceDir, string rootFolder)
+    {
+        string canonicalRoot = GetCanonicalRoot(workspaceDir);
+        string normalizedStart = Path.GetFullPath(rootFolder);
+        if (!Directory.Exists(normalizedStart))
+            yield break;
+
+        if (!IsInsideCanonicalRoot(canonicalRoot, normalizedStart))
+        {
+            // Se rootFolder era una junction già risolta dentro la root è ok; altrimenti blocca.
+            if (!TryResolveDirectoryLinkInsideRoot(canonicalRoot, normalizedStart, out string? resolved))
+                yield break;
+            normalizedStart = resolved!;
+        }
+        else if (IsReparsePoint(normalizedStart))
+        {
+            if (!TryResolveDirectoryLinkInsideRoot(canonicalRoot, normalizedStart, out string? resolved))
+                yield break;
+            normalizedStart = resolved!;
+        }
+
+        var visitedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var visitedIdentities = new HashSet<(uint Volume, ulong Index)>();
+        var stack = new Stack<string>();
+        var opts = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            MatchCasing = MatchCasing.CaseInsensitive,
+            RecurseSubdirectories = false
+        };
+
+        if (!TryMarkDirectoryVisited(normalizedStart, visitedPaths, visitedIdentities))
+            yield break;
+        stack.Push(normalizedStart);
+
+        while (stack.Count > 0)
+        {
+            string current = stack.Pop();
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(current, "*.md", opts); }
+            catch { continue; }
+
+            foreach (string f in files)
+            {
+                // 'current' è già validata come directory interna a canonicalRoot:
+                // controlliamo il singolo file solo se è un reparse point/symlink.
+                if (IsReparsePoint(f))
+                {
+                    try
+                    {
+                        var target = new FileInfo(f).ResolveLinkTarget(returnFinalTarget: true);
+                        if (target is null || !IsInsideCanonicalRoot(canonicalRoot, target.FullName))
+                            continue;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                }
+                yield return f;
+            }
+
+            IEnumerable<string> subdirs;
+            try { subdirs = Directory.EnumerateDirectories(current, "*", opts); }
+            catch { continue; }
+
+            foreach (string sub in subdirs)
+            {
+                string name = Path.GetFileName(sub);
+                if (IgnoredDirectories.Any(ig => name.Equals(ig, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                string nextDir = Path.GetFullPath(sub);
+                if (IsReparsePoint(nextDir))
+                {
+                    // Blocca junction/symlink verso l'esterno o non risolvibili.
+                    if (!TryResolveDirectoryLinkInsideRoot(canonicalRoot, nextDir, out string? resolved))
+                        continue;
+                    nextDir = resolved!;
+                }
+                else if (!IsInsideCanonicalRoot(canonicalRoot, nextDir))
+                {
+                    continue;
+                }
+
+                // Interrompe qualsiasi ciclo (anche via junction/symlink interni).
+                if (!TryMarkDirectoryVisited(nextDir, visitedPaths, visitedIdentities))
+                    continue;
+
+                stack.Push(nextDir);
+            }
+        }
+    }
+
+    private static bool ValidateSegmentsInsideRoot(
+        string normalizedRoot,
+        string canonicalRoot,
+        string normalizedCandidate,
+        bool allowReparseInsideRoot)
+    {
+        if (normalizedCandidate.Equals(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string relative = Path.GetRelativePath(normalizedRoot, normalizedCandidate);
+        if (relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative))
+            return false;
+
+        string[] segments = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        string current = normalizedRoot;
+        foreach (string seg in segments)
+        {
+            if (seg == "..") return false;
+            current = Path.Combine(current, seg);
+
+            bool existsDir = Directory.Exists(current);
+            bool existsFile = !existsDir && File.Exists(current);
+            if (!existsDir && !existsFile)
+                break;
+
+            if (IsReparsePoint(current))
+            {
+                if (!allowReparseInsideRoot)
+                    return false;
+
+                try
+                {
+                    FileSystemInfo? resolved = existsDir
+                        ? new DirectoryInfo(current).ResolveLinkTarget(returnFinalTarget: true)
+                        : new FileInfo(current).ResolveLinkTarget(returnFinalTarget: true);
+                    if (resolved is null || !IsInsideCanonicalRoot(canonicalRoot, resolved.FullName))
+                        return false;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryResolveDirectoryLinkInsideRoot(string canonicalRoot, string dirPath, out string? resolvedPath)
+    {
+        resolvedPath = null;
+        try
+        {
+            var target = new DirectoryInfo(dirPath).ResolveLinkTarget(returnFinalTarget: true);
+            if (target is null || !Directory.Exists(target.FullName))
+                return false;
+
+            string canonicalTarget = Path.GetFullPath(target.FullName);
+            if (!IsInsideCanonicalRoot(canonicalRoot, canonicalTarget))
+                return false;
+
+            resolvedPath = canonicalTarget;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryMarkDirectoryVisited(
+        string dirPath,
+        HashSet<string> visitedPaths,
+        HashSet<(uint Volume, ulong Index)> visitedIdentities)
+    {
+        string normalized = Path.GetFullPath(dirPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var identity = TryGetDirectoryIdentity(normalized);
+        if (identity.HasValue && !visitedIdentities.Add(identity.Value))
+            return false;
+
+        return visitedPaths.Add(normalized);
+    }
+
+    private static (uint Volume, ulong Index)? TryGetDirectoryIdentity(string dirPath)
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+
+        try
+        {
+            using SafeFileHandle handle = CreateFileW(
+                dirPath,
+                FileReadAttributes,
+                FileShareAll,
+                IntPtr.Zero,
+                OpenExisting,
+                FileFlagBackupSemantics,
+                IntPtr.Zero);
+
+            if (handle.IsInvalid)
+                return null;
+
+            if (NoteDiskSnapshot.GetFileInformationByHandle(handle, out var info))
+            {
+                ulong index = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+                return (info.VolumeSerialNumber, index);
+            }
+        }
+        catch
+        {
+            // Fallback su percorso canonico normalizzato.
+        }
+        return null;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+}
+
+/// <summary>
+/// Scrittore atomico con distinzione creazione/aggiornamento, verifica snapshot concorrente
+/// pre e post-replace (chiusura finestra TOCTOU), verifica SHA-256 effettivo post-commit,
+/// backup verificato (.bak) e rollback garantito in caso di errore.
 /// </summary>
 public static class SafeAtomicFileWriter
 {
     internal static Action<string>? BeforeReplaceForTest { get; set; }
+    internal static Action<string>? AfterLastPreCheckBeforeCommitForTest { get; set; }
+    internal static Action<string>? AfterCommitBeforeVerifyForTest { get; set; }
 
     public static NoteDiskSnapshot WriteAtomicBytes(
         string targetPath,
         byte[] bytes,
         NoteDiskSnapshot? expectedSnapshot = null,
-        bool forceOverwrite = false)
+        bool forceOverwrite = false,
+        AtomicWriteMode writeMode = AtomicWriteMode.CreateOrUpdate,
+        string? workspaceRoot = null)
     {
         string normalizedTarget = Path.GetFullPath(targetPath);
         string? dir = Path.GetDirectoryName(normalizedTarget);
         if (string.IsNullOrEmpty(dir))
             throw new InvalidOperationException("Directory di destinazione non valida.");
 
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+            WorkspacePathGuard.EnsureWriteTargetInsideWorkspace(workspaceRoot, normalizedTarget);
+
+        AtomicWriteMode effectiveMode = expectedSnapshot is not null && !forceOverwrite
+            ? AtomicWriteMode.UpdateExistingOnly
+            : writeMode;
+
+        // Pre-controllo prima di creare file temporanei.
+        ValidateTargetBeforeCommit(normalizedTarget, expectedSnapshot, forceOverwrite, effectiveMode, workspaceRoot);
+
         Directory.CreateDirectory(dir);
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+            WorkspacePathGuard.EnsureWriteTargetInsideWorkspace(workspaceRoot, normalizedTarget);
 
-        bool targetExists = File.Exists(normalizedTarget);
-        if (targetExists && expectedSnapshot is not null && !forceOverwrite)
-        {
-            if (!expectedSnapshot.MatchesDisk(normalizedTarget))
-                throw new ExternalNoteChangedException(normalizedTarget);
-        }
-
+        string expectedOutputSha = Convert.ToHexString(SHA256.HashData(bytes));
         string token = Guid.NewGuid().ToString("N");
         string tempPath = $"{normalizedTarget}.{token}.tmp";
         string backupPath = $"{normalizedTarget}.{token}.bak";
         bool backupCreated = false;
         bool backupKeepForRecovery = false;
+        NoteDiskSnapshot? backupSnapshot = null;
 
         try
         {
@@ -228,28 +628,94 @@ public static class SafeAtomicFileWriter
 
             BeforeReplaceForTest?.Invoke(normalizedTarget);
 
-            // Seconda verifica immediata prima del commit se non è un overwrite forzato.
-            if (File.Exists(normalizedTarget) && expectedSnapshot is not null && !forceOverwrite)
+            // Seconda verifica immediata prima del commit.
+            ValidateTargetBeforeCommit(normalizedTarget, expectedSnapshot, forceOverwrite, effectiveMode, workspaceRoot);
+
+            AfterLastPreCheckBeforeCommitForTest?.Invoke(normalizedTarget);
+
+            bool targetExistsAtCommit = File.Exists(normalizedTarget);
+            if (effectiveMode == AtomicWriteMode.CreateNewOnly)
             {
-                if (!expectedSnapshot.MatchesDisk(normalizedTarget))
-                    throw new ExternalNoteChangedException(normalizedTarget);
+                if (targetExistsAtCommit)
+                    throw new ExternalNoteChangedException(normalizedTarget, $"Impossibile creare '{Path.GetFileName(normalizedTarget)}': esiste già un file con lo stesso percorso (collisione concorrente).");
+
+                try
+                {
+                    File.Move(tempPath, normalizedTarget, overwrite: false);
+                }
+                catch (IOException) when (File.Exists(normalizedTarget))
+                {
+                    throw new ExternalNoteChangedException(normalizedTarget, $"Impossibile creare '{Path.GetFileName(normalizedTarget)}': collisione concorrente durante la creazione.");
+                }
+
+                AfterCommitBeforeVerifyForTest?.Invoke(normalizedTarget);
+                var createdSnap = NoteDiskSnapshot.Capture(normalizedTarget);
+                if (createdSnap.Length != bytes.LongLength ||
+                    !string.Equals(createdSnap.Sha256, expectedOutputSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new IOException("Verifica SHA-256 post-creazione fallita: contenuto su disco incoerente.");
+                }
+                return createdSnap;
             }
 
-            if (File.Exists(normalizedTarget))
+            if (effectiveMode == AtomicWriteMode.UpdateExistingOnly || targetExistsAtCommit)
             {
-                File.Replace(tempPath, normalizedTarget, backupPath, ignoreMetadataErrors: true);
-                backupCreated = true;
+                if (effectiveMode == AtomicWriteMode.UpdateExistingOnly && !targetExistsAtCommit)
+                    throw new ExternalNoteChangedException(normalizedTarget, $"Impossibile salvare '{Path.GetFileName(normalizedTarget)}': il file è stato eliminato esternamente dopo l'apertura.");
 
-                var verify = new FileInfo(normalizedTarget);
-                if (!verify.Exists || verify.Length != bytes.LongLength)
-                    throw new IOException("Verifica post-scrittura fallita: dimensione del file risultante incoerente.");
+                try
+                {
+                    File.Replace(tempPath, normalizedTarget, backupPath, ignoreMetadataErrors: true);
+                    backupCreated = true;
+                }
+                catch (FileNotFoundException) when (effectiveMode == AtomicWriteMode.UpdateExistingOnly)
+                {
+                    // Eliminazione concorrente tra l'ultima pre-verifica e File.Replace: NON ricreare mai!
+                    throw new ExternalNoteChangedException(normalizedTarget, $"Impossibile salvare '{Path.GetFileName(normalizedTarget)}': il file è stato eliminato esternamente durante il salvataggio.");
+                }
+
+                // Acquisisce lo snapshot reale del file sostituito (backup) per chiudere la finestra TOCTOU.
+                backupSnapshot = NoteDiskSnapshot.Capture(backupPath);
+                if (expectedSnapshot is not null && !forceOverwrite)
+                {
+                    if (!string.Equals(backupSnapshot.Sha256, expectedSnapshot.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ExternalNoteChangedException(
+                            normalizedTarget,
+                            $"Il file '{Path.GetFileName(normalizedTarget)}' è stato modificato esternamente durante il salvataggio. Modifica esterna ripristinata.");
+                    }
+                }
+
+                AfterCommitBeforeVerifyForTest?.Invoke(normalizedTarget);
+
+                var actualSnap = NoteDiskSnapshot.Capture(normalizedTarget);
+                if (actualSnap.Length != bytes.LongLength ||
+                    !string.Equals(actualSnap.Sha256, expectedOutputSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new IOException("Verifica SHA-256 post-scrittura fallita: il contenuto su disco non corrisponde ai byte scritti.");
+                }
+
+                return actualSnap;
             }
-            else
+
+            // CreateOrUpdate quando il file non esiste ancora.
+            try
             {
-                File.Move(tempPath, normalizedTarget);
+                File.Move(tempPath, normalizedTarget, overwrite: false);
+            }
+            catch (IOException) when (File.Exists(normalizedTarget))
+            {
+                throw new ExternalNoteChangedException(normalizedTarget, $"Collisione concorrente durante la creazione di '{Path.GetFileName(normalizedTarget)}'.");
             }
 
-            return NoteDiskSnapshot.CaptureFromBytes(normalizedTarget, bytes);
+            AfterCommitBeforeVerifyForTest?.Invoke(normalizedTarget);
+            var newSnap = NoteDiskSnapshot.Capture(normalizedTarget);
+            if (newSnap.Length != bytes.LongLength ||
+                !string.Equals(newSnap.Sha256, expectedOutputSha, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException("Verifica SHA-256 post-creazione fallita: contenuto su disco incoerente.");
+            }
+            return newSnap;
         }
         catch
         {
@@ -259,17 +725,33 @@ public static class SafeAtomicFileWriter
                 {
                     if (!File.Exists(normalizedTarget))
                     {
-                        File.Move(backupPath, normalizedTarget);
+                        File.Move(backupPath, normalizedTarget, overwrite: false);
                     }
                     else
                     {
                         File.Replace(backupPath, normalizedTarget, null, ignoreMetadataErrors: true);
                     }
-                    backupCreated = false;
+
+                    if (backupSnapshot is not null)
+                    {
+                        var restored = NoteDiskSnapshot.Capture(normalizedTarget);
+                        if (!string.Equals(restored.Sha256, backupSnapshot.Sha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            backupKeepForRecovery = true;
+                        }
+                        else
+                        {
+                            backupCreated = false;
+                        }
+                    }
+                    else
+                    {
+                        backupCreated = false;
+                    }
                 }
                 catch
                 {
-                    // Conserva esplicitamente il backup se il rollback non riesce.
+                    // Conserva esplicitamente il backup verificato se il rollback non riesce.
                     backupKeepForRecovery = true;
                 }
             }
@@ -286,6 +768,37 @@ public static class SafeAtomicFileWriter
             {
                 try { File.Delete(backupPath); } catch { }
             }
+        }
+    }
+
+    private static void ValidateTargetBeforeCommit(
+        string normalizedTarget,
+        NoteDiskSnapshot? expectedSnapshot,
+        bool forceOverwrite,
+        AtomicWriteMode effectiveMode,
+        string? workspaceRoot)
+    {
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+            WorkspacePathGuard.EnsureWriteTargetInsideWorkspace(workspaceRoot, normalizedTarget);
+
+        bool exists = File.Exists(normalizedTarget);
+        if (effectiveMode == AtomicWriteMode.CreateNewOnly)
+        {
+            if (exists)
+                throw new ExternalNoteChangedException(normalizedTarget, $"Impossibile creare '{Path.GetFileName(normalizedTarget)}': esiste già un file con lo stesso percorso (collisione concorrente).");
+            return;
+        }
+
+        if (effectiveMode == AtomicWriteMode.UpdateExistingOnly)
+        {
+            if (!exists)
+                throw new ExternalNoteChangedException(normalizedTarget, $"Impossibile salvare '{Path.GetFileName(normalizedTarget)}': il file è stato eliminato esternamente dopo l'apertura.");
+        }
+
+        if (exists && expectedSnapshot is not null && !forceOverwrite)
+        {
+            if (!expectedSnapshot.MatchesDisk(normalizedTarget))
+                throw new ExternalNoteChangedException(normalizedTarget);
         }
     }
 }

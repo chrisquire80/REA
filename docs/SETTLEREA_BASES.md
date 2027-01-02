@@ -100,12 +100,12 @@ Workspace sintetici temporanei con 3 cartelle (`Progetti`, `Operazioni`, `Archiv
 
 | Note | FullRead (integrale + SHA-256) | HeaderCold (`BaseNoteIndex` parallelo) | HeaderWarm (cache verificata SHA-256) | Query AND/OR + Formule + Sort + KPI | Righe filtrate |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1.000** | 3.367 ms | 202 ms | 80 ms | 24 ms | 534 |
-| **10.000** | 10.235 ms | 1.094 ms | 489 ms | 246 ms | 5.334 |
+| **1.000** | 6.724 ms | 233 ms | 113 ms | 24 ms | 534 |
+| **10.000** | 7.659 ms | 1.999 ms | 871 ms | 283 ms | 5.334 |
 
-- **Lettura a freddo**: ~9,4×–16,7× più veloce rispetto a `FullRead` integrale sequenziale (lettura *header-only* + verifica snapshot parallela con `ArrayPool<byte>`).
-- **Refresh a caldo verificato**: **489 ms** su 10.000 note (incluso calcolo **SHA-256** completo di ogni file su singolo handle OS), garantendo zero dati obsoleti anche con modifiche esterne a parità di lunghezza e timestamp.
-- **Interattività**: query completa con filtri AND/OR, 3 formule calcolate, ordinamento multi-chiave e 4 KPI su 10.000 note completata in **246 ms**.
+- **Lettura a freddo**: ~3,8×–28× più veloce rispetto a `FullRead` integrale sequenziale (lettura *header-only* + verifica snapshot parallela + guardia junction/cicli).
+- **Refresh a caldo verificato**: **871 ms** su 10.000 note (incluso calcolo **SHA-256** completo di ogni file su singolo handle OS e guardia reparse point), garantendo zero dati obsoleti anche con modifiche esterne a parità di lunghezza e timestamp.
+- **Interattività**: query completa con filtri AND/OR, 3 formule calcolate, ordinamento multi-chiave e 4 KPI su 10.000 note completata in **283 ms**.
 
 ---
 
