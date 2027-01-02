@@ -16,6 +16,26 @@ public enum ContentIndexState
     Error
 }
 
+public enum ContentExtractionOutcome
+{
+    Success,
+    NoTextScanOrEmpty,
+    EncryptedOrProtected,
+    CorruptedOrMalformed,
+    TooLarge,
+    Timeout,
+    WorkerError,
+    LockedOrInaccessible
+}
+
+public sealed record DocumentSectionSpan(int StartChar, int EndChar, string Label);
+
+public sealed record DocumentExtractionResult(
+    ContentExtractionOutcome Outcome,
+    string Text,
+    IReadOnlyList<DocumentSectionSpan> Sections,
+    string? Detail = null);
+
 public sealed record ContentIndexStatus(
     ContentIndexState State,
     int IndexedFiles,
@@ -27,7 +47,11 @@ public sealed record ContentIndexStatus(
     long IndexSizeBytes,
     bool IsIncomplete,
     string? IncompleteReason,
-    string? ErrorMessage = null)
+    string? ErrorMessage = null,
+    int SkippedNoText = 0,
+    int SkippedEncrypted = 0,
+    int SkippedCorrupted = 0,
+    int SkippedTimeout = 0)
 {
     public static ContentIndexStatus Empty { get; } = new(
         ContentIndexState.Idle, 0, 0, 0, 0, 0, null, 0, false, null, null);
@@ -44,7 +68,8 @@ public sealed record ContentSearchResult(
     IReadOnlyList<string> MatchedTerms,
     double Rank,
     bool IndexIncomplete,
-    string? IncompleteReason);
+    string? IncompleteReason,
+    string? MatchLocation = null);
 
 public sealed record ContentPreviewSlice(
     string Text,
@@ -52,4 +77,5 @@ public sealed record ContentPreviewSlice(
     int TotalMatchesInSlice,
     bool IsWindowed,
     int TotalDocumentChars,
-    long FileSizeBytes);
+    long FileSizeBytes,
+    string? MatchLocation = null);

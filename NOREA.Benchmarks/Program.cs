@@ -18,6 +18,12 @@ if (args.Length > 0 && args[0].Equals("everything-content", StringComparison.Ord
     return;
 }
 
+if (args.Length > 0 && args[0].Equals("everything-content-phase2", StringComparison.OrdinalIgnoreCase))
+{
+    Environment.ExitCode = RunEverythingContentPhase2Benchmark(args.Skip(1).ToArray());
+    return;
+}
+
 if (args.Length > 0 && args[0].Equals("sendrea", StringComparison.OrdinalIgnoreCase))
 {
     Environment.ExitCode = RunSendReaBenchmark();
@@ -275,6 +281,213 @@ static int RunEverythingContentBenchmark(string[] benchmarkArgs)
             }
         }
     }
+}
+
+static int RunEverythingContentPhase2Benchmark(string[] benchmarkArgs)
+{
+    int requestedFiles = benchmarkArgs.Length > 0
+        ? int.Parse(benchmarkArgs[0], System.Globalization.CultureInfo.InvariantCulture)
+        : 100;
+    int queryIterations = benchmarkArgs.Length > 1
+        ? int.Parse(benchmarkArgs[1], System.Globalization.CultureInfo.InvariantCulture)
+        : 20;
+
+    int dirs = Math.Max(1, (int)Math.Ceiling(requestedFiles / 100d));
+    int filesPerDir = Math.Max(1, requestedFiles / dirs);
+    int actualFiles = dirs * filesPerDir;
+
+    string tempRoot = Path.Combine(Path.GetTempPath(), $"norea-ev-p2-bench-{Guid.NewGuid():N}");
+    string corpusDir = Path.Combine(tempRoot, "corpus");
+    string settingsPath = Path.Combine(tempRoot, "settings.json");
+    string nameCachePath = Path.Combine(tempRoot, "index.json");
+    string p1DbPath = Path.Combine(tempRoot, "content-p1.db");
+    string p2DbPath = Path.Combine(tempRoot, "content-p2.db");
+    Directory.CreateDirectory(corpusDir);
+
+    string? prevSettings = Environment.GetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH");
+    string? prevCache = Environment.GetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH");
+    string? prevContent = Environment.GetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH");
+    Environment.SetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH", settingsPath);
+    Environment.SetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH", nameCachePath);
+    Environment.SetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH", p2DbPath);
+
+    try
+    {
+        for (int d = 0; d < dirs; d++)
+        {
+            string dir = Path.Combine(corpusDir, $"sec_{d:D4}");
+            Directory.CreateDirectory(dir);
+            for (int f = 0; f < filesPerDir; f++)
+            {
+                int idx = d * filesPerDir + f;
+                int kind = idx % 4;
+                string special = (idx % 20 == 0) ? " clausola rinnovo prioritaria" : "";
+                string body = $"Documento sintetico numero {idx}. Riepilogo operativo trimestre {(idx % 4) + 1}.{special}";
+                if (kind == 0)
+                {
+                    File.WriteAllText(Path.Combine(dir, $"doc_{idx:D6}.txt"), body, new UTF8Encoding(false));
+                }
+                else if (kind == 1)
+                {
+                    File.WriteAllText(Path.Combine(dir, $"doc_{idx:D6}.md"), $"# Nota {idx}\n\n{body}\n", new UTF8Encoding(false));
+                }
+                else if (kind == 2)
+                {
+                    File.WriteAllBytes(Path.Combine(dir, $"doc_{idx:D6}.pdf"), BuildBenchPdf([
+                        $"Pagina iniziale {idx}.",
+                        body
+                    ]));
+                }
+                else
+                {
+                    File.WriteAllBytes(Path.Combine(dir, $"doc_{idx:D6}.docx"), BuildBenchDocx($"Sezione {idx}", body));
+                }
+            }
+        }
+
+        // Fase 1: solo TXT/MD + Nome
+        var p1Settings = new EverythingSettings
+        {
+            IndexedRoots = [corpusDir],
+            ContentIndexedRoots = [corpusDir],
+            ContentExtensions = [".txt", ".md"],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+        using var nameIdx = new FileIndexService();
+        var swName = Stopwatch.StartNew();
+        int nameCount = nameIdx.RebuildIndexAsync(p1Settings).GetAwaiter().GetResult();
+        swName.Stop();
+
+        using var p1Idx = new ContentIndexService(p1DbPath);
+        var swP1 = Stopwatch.StartNew();
+        var p1Status = p1Idx.RebuildOrUpdateAsync(p1Settings).GetAwaiter().GetResult();
+        swP1.Stop();
+        var (p1P50, p1P95) = MeasureQueries(p1Idx, queryIterations);
+
+        // Fase 2: misto TXT/MD/PDF/DOCX con worker isolato
+        var p2Settings = new EverythingSettings
+        {
+            IndexedRoots = [corpusDir],
+            ContentIndexedRoots = [corpusDir],
+            ContentExtensions = [".txt", ".md", ".pdf", ".docx"],
+            ContentIndexingEnabled = true,
+            ContentMaxWorkers = 2,
+            WatchFileSystem = false
+        };
+        using var p2Idx = new ContentIndexService(p2DbPath);
+        var swP2 = Stopwatch.StartNew();
+        var p2Status = p2Idx.RebuildOrUpdateAsync(p2Settings).GetAwaiter().GetResult();
+        swP2.Stop();
+        var (p2P50, p2P95) = MeasureQueries(p2Idx, queryIterations);
+
+        string targetTxt = Path.Combine(corpusDir, "sec_0000", "doc_000000.txt");
+        File.WriteAllText(targetTxt, "Aggiornamento rapido univoca_bench_p2_txt.");
+        var swUpdTxt = Stopwatch.StartNew();
+        p2Idx.ApplySingleFileUpdate(targetTxt, p2Settings);
+        swUpdTxt.Stop();
+
+        long hostPeakMb = Process.GetCurrentProcess().PeakWorkingSet64 / (1024 * 1024);
+        long workerPeakMb = p2Idx.PeakWorkerWorkingSetBytes / (1024 * 1024);
+
+        Console.WriteLine($"CORPUS_MIXED={actualFiles} (NameIndexed={nameCount} in {swName.ElapsedMilliseconds}ms)");
+        Console.WriteLine($"PHASE1_TXT_MD: Indexed={p1Status.IndexedFiles} | IndexMs={swP1.ElapsedMilliseconds} | QueryP50Ms={p1P50:F2} | QueryP95Ms={p1P95:F2} | DbMB={p1Status.IndexSizeBytes / (1024d * 1024d):F2} | Incomplete={p1Status.IsIncomplete}");
+        Console.WriteLine($"PHASE2_ALL4:   Indexed={p2Status.IndexedFiles} | IndexMs={swP2.ElapsedMilliseconds} | QueryP50Ms={p2P50:F2} | QueryP95Ms={p2P95:F2} | SingleTxtUpdMs={swUpdTxt.Elapsed.TotalMilliseconds:F2} | DbMB={p2Status.IndexSizeBytes / (1024d * 1024d):F2} | HostPeakMB={hostPeakMb} | WorkerPeakMB={workerPeakMb} | TotalPeakMB={hostPeakMb + workerPeakMb} | Incomplete={p2Status.IsIncomplete}");
+        return 0;
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH", prevSettings);
+        Environment.SetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH", prevCache);
+        Environment.SetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH", prevContent);
+        if (Directory.Exists(tempRoot))
+        {
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                try { Directory.Delete(tempRoot, recursive: true); break; }
+                catch { Thread.Sleep(150 * (attempt + 1)); }
+            }
+        }
+    }
+}
+
+static (double P50, double P95) MeasureQueries(ContentIndexService svc, int iterations)
+{
+    var times = new double[iterations];
+    for (int i = 0; i < iterations; i++)
+    {
+        var sw = Stopwatch.StartNew();
+        _ = svc.Search(i % 2 == 0 ? "\"clausola rinnovo\"" : "trimestre operativo", new ContentSearchOptions(MaxResults: 200));
+        sw.Stop();
+        times[i] = sw.Elapsed.TotalMilliseconds;
+    }
+    Array.Sort(times);
+    double p50 = times[times.Length / 2];
+    double p95 = times[(int)Math.Min(times.Length - 1, Math.Ceiling(times.Length * 0.95) - 1)];
+    return (p50, p95);
+}
+
+static byte[] BuildBenchPdf(IReadOnlyList<string> pages)
+{
+    var objects = new List<byte[]>
+    {
+        Encoding.ASCII.GetBytes("<< /Type /Catalog /Pages 2 0 R >>")
+    };
+    var pageRefs = new List<string>();
+    var bodies = new List<byte[]>();
+    int nextObj = 4;
+    foreach (string text in pages)
+    {
+        int pObj = nextObj++;
+        nextObj++;
+        pageRefs.Add($"{pObj} 0 R");
+        string esc = text.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)");
+        bodies.Add(Encoding.ASCII.GetBytes($"BT /F1 12 Tf 72 720 Td ({esc}) Tj ET\n"));
+    }
+    objects.Add(Encoding.ASCII.GetBytes($"<< /Type /Pages /Kids [{string.Join(' ', pageRefs)}] /Count {pages.Count} >>"));
+    objects.Add(Encoding.ASCII.GetBytes("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"));
+    int cIdx = 4;
+    foreach (var s in bodies)
+    {
+        int cObj = cIdx + 1;
+        cIdx += 2;
+        objects.Add(Encoding.ASCII.GetBytes($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {cObj} 0 R >>"));
+        var c = new List<byte>();
+        c.AddRange(Encoding.ASCII.GetBytes($"<< /Length {s.Length} >>\nstream\n"));
+        c.AddRange(s);
+        c.AddRange(Encoding.ASCII.GetBytes("\nendstream"));
+        objects.Add(c.ToArray());
+    }
+    using var ms = new MemoryStream();
+    void W(string txt) => ms.Write(Encoding.ASCII.GetBytes(txt));
+    W("%PDF-1.4\n");
+    var offs = new long[objects.Count + 1];
+    for (int i = 0; i < objects.Count; i++)
+    {
+        offs[i + 1] = ms.Position;
+        W($"{i + 1} 0 obj\n");
+        ms.Write(objects[i]);
+        W("\nendobj\n");
+    }
+    long xref = ms.Position;
+    W($"xref\n0 {objects.Count + 1}\n0000000000 65535 f \n");
+    for (int i = 1; i <= objects.Count; i++) W($"{offs[i]:D10} 00000 n \n");
+    W($"trailer\n<< /Size {objects.Count + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+    return ms.ToArray();
+}
+
+static byte[] BuildBenchDocx(string heading, string body)
+{
+    string xml =
+        $"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>{System.Security.SecurityElement.Escape(heading)}</w:t></w:r></w:p><w:p><w:r><w:t>{System.Security.SecurityElement.Escape(body)}</w:t></w:r></w:p></w:body></w:document>""";
+    using var ms = new MemoryStream();
+    using (var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+    {
+        var e = zip.CreateEntry("word/document.xml", System.IO.Compression.CompressionLevel.Fastest);
+        using var s = e.Open();
+        s.Write(Encoding.UTF8.GetBytes(xml));
+    }
+    return ms.ToArray();
 }
 
 static int RunSendReaBenchmark()

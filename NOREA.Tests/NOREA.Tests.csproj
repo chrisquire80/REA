@@ -22,6 +22,7 @@
     <ProjectReference Include="..\WinSCPREA.Core\WinSCPREA.Core.csproj" />
     <ProjectReference Include="..\WinSCPREA\WinSCPREA.csproj" />
     <ProjectReference Include="..\EverythingREA.Core\EverythingREA.Core.csproj" />
+    <ProjectReference Include="..\EverythingREA.DocWorker\EverythingREA.DocWorker.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\EverythingREA\EverythingREA.csproj" />
     <ProjectReference Include="..\TriliumREA.Core\TriliumREA.Core.csproj" />
     <ProjectReference Include="..\TriliumREA\TriliumREA.csproj" />
@@ -38,5 +39,10 @@
   <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
-
+  <Target Name="CopyEverythingDocWorkerForTests" AfterTargets="Build">
+    <ItemGroup>
+      <_DocWorkerFiles Include="..\EverythingREA.DocWorker\bin\$(Configuration)\net10.0\EverythingREA.DocWorker.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_DocWorkerFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

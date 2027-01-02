@@ -112,3 +112,12 @@ SendREA implements an independent client/server compatible with the **LocalSend 
 
 - **LocalSend Protocol Specification** (`localsend/protocol`, commit `62bd3406ec80d62f2ed46269cdc06c4dcc391083`): Copyright (c) Tienisto and LocalSend contributors. Licensed under the Apache License 2.0 (`https://github.com/localsend/protocol/blob/main/LICENSE`). No LocalSend source code is copied or embedded.
 - **ASP.NET Core / Kestrel** (`Microsoft.AspNetCore.App`): Copyright (c) .NET Foundation and Contributors. Licensed under the MIT License (`https://github.com/dotnet/aspnetcore/blob/main/LICENSE.txt`).
+
+---
+
+## 8. PdfPig (EverythingREA Phase 2)
+
+EverythingREA.Core / EverythingREA.DocWorker uses `PdfPig` 0.1.16 (`UglyToad.PdfPig`) exclusively for opt-in native-text extraction from PDF documents inside an isolated worker process (no rendering, JavaScript, forms, attachments, or OCR):
+
+- **PdfPig**: Copyright (c) UglyToad and contributors. Licensed under the Apache License 2.0 (`https://github.com/UglyToad/PdfPig/blob/master/LICENSE`).
+- **DOCX extraction**: implemented directly using built-in .NET `System.IO.Compression.ZipArchive` and `System.Xml.XmlReader` (DTD prohibited, null resolver, no disk extraction, MIT-licensed .NET runtime).

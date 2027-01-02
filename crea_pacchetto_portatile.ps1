@@ -19,6 +19,7 @@ $projects = @(
     "NoreaCli\NoreaCli.csproj",
     "WinSCPREA\WinSCPREA.csproj",
     "EverythingREA\EverythingREA.csproj",
+    "EverythingREA.DocWorker\EverythingREA.DocWorker.csproj",
     "TriliumREA\TriliumREA.csproj",
     "FilesREA\FilesREA.csproj",
     "SettleREA\SettleREA.csproj",

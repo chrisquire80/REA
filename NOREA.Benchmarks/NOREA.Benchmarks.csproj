@@ -10,7 +10,13 @@
   <ItemGroup>
     <ProjectReference Include="..\NotepadREA\NotepadREA.csproj" />
     <ProjectReference Include="..\EverythingREA.Core\EverythingREA.Core.csproj" />
+    <ProjectReference Include="..\EverythingREA.DocWorker\EverythingREA.DocWorker.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SendREA.Core\SendREA.Core.csproj" />
   </ItemGroup>
-
+  <Target Name="CopyEverythingDocWorkerForBench" AfterTargets="Build">
+    <ItemGroup>
+      <_DocWorkerFiles Include="..\EverythingREA.DocWorker\bin\$(Configuration)\net10.0\EverythingREA.DocWorker.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_DocWorkerFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>
