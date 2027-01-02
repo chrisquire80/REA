@@ -66,6 +66,7 @@ public sealed class SendSettings
     public int MaxConcurrentRegistrations { get; set; } = 4;
     public TimeSpan TokenTtl { get; set; } = TimeSpan.FromMinutes(10);
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan PrepareUploadTimeout { get; set; } = TimeSpan.FromSeconds(70);
     public TimeSpan PendingDecisionTimeout { get; set; } = TimeSpan.FromSeconds(60);
     public TimeSpan SessionIdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
     public TimeSpan UploadTimeout { get; set; } = TimeSpan.FromMinutes(15);

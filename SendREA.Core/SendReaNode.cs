@@ -14,6 +14,7 @@ public sealed class SendReaNode : IAsyncDisposable
     private readonly ConcurrentQueue<SessionHistoryEntry> _history = new();
     private readonly ConcurrentDictionary<Task, byte> _trackedTasks = new();
     private readonly SemaphoreSlim _regLimiter;
+    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
     private CancellationTokenSource? _nodeCts;
     private LanScopePolicy? _activeLanPolicy;
@@ -78,42 +79,63 @@ public sealed class SendReaNode : IAsyncDisposable
 
     public async Task StartAsync(IPAddress bindIp, int? httpPortOverride = null, IPAddress? subnetMaskOverride = null, CancellationToken ct = default)
     {
-        await StopAsync(ct).ConfigureAwait(false);
-
-        var lanPolicy = NetworkInterfaceHelper.ResolveLanScope(bindIp, Settings.AllowLoopbackForTests, subnetMaskOverride);
-        var nodeCts = new CancellationTokenSource();
-
-        _activeLanPolicy = lanPolicy;
-        _nodeCts = nodeCts;
-        Client.LanPolicy = lanPolicy;
-        Client.NodeLifetimeToken = nodeCts.Token;
-
+        await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            int targetPort = httpPortOverride ?? Settings.Port;
-            await Server.StartAsync(bindIp, targetPort, subnetMaskOverride, ct).ConfigureAwait(false);
+            await StopCoreAsync(ct).ConfigureAwait(false);
 
-            if (Settings.EnableUdpDiscovery)
+            var lanPolicy = NetworkInterfaceHelper.ResolveLanScope(bindIp, Settings.AllowLoopbackForTests, subnetMaskOverride);
+            var nodeCts = new CancellationTokenSource();
+
+            _activeLanPolicy = lanPolicy;
+            _nodeCts = nodeCts;
+            Client.LanPolicy = lanPolicy;
+            Client.NodeLifetimeToken = nodeCts.Token;
+
+            try
             {
-                try
+                int targetPort = httpPortOverride ?? Settings.Port;
+                await Server.StartAsync(bindIp, targetPort, subnetMaskOverride, ct).ConfigureAwait(false);
+
+                if (Settings.EnableUdpDiscovery)
                 {
-                    Discovery.Start(bindIp, Server.BoundPort, lanPolicy: lanPolicy);
-                    await Discovery.SendAnnouncementAsync(announce: true).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn($"Discovery UDP non disponibile su {bindIp}: {ex.Message}");
+                    try
+                    {
+                        Discovery.Start(bindIp, Server.BoundPort, lanPolicy: lanPolicy);
+                        await Discovery.SendAnnouncementAsync(announce: true).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn($"Discovery UDP non disponibile su {bindIp}: {ex.Message}");
+                    }
                 }
             }
+            catch
+            {
+                await StopCoreAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
         }
-        catch
+        finally
         {
-            await StopAsync(CancellationToken.None).ConfigureAwait(false);
-            throw;
+            _lifecycleLock.Release();
         }
     }
 
     public async Task StopAsync(CancellationToken ct = default)
+    {
+        await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await StopCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+    }
+
+    private async Task StopCoreAsync(CancellationToken ct)
     {
         var nodeCts = Interlocked.Exchange(ref _nodeCts, null);
         if (nodeCts is not null)
@@ -124,6 +146,7 @@ public sealed class SendReaNode : IAsyncDisposable
         Discovery.Stop();
         await Server.StopAsync(ct).ConfigureAwait(false);
 
+        bool trackedDone = true;
         var pending = _trackedTasks.Keys.ToArray();
         if (pending.Length > 0)
         {
@@ -131,13 +154,20 @@ public sealed class SendReaNode : IAsyncDisposable
             {
                 await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
             }
-            catch { }
+            catch
+            {
+                trackedDone = _trackedTasks.IsEmpty;
+            }
         }
+
+        bool clientDone = await Client.WaitForInFlightAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
 
         _activeLanPolicy = null;
         Client.LanPolicy = null;
         Client.NodeLifetimeToken = CancellationToken.None;
-        nodeCts?.Dispose();
+        // Evita ObjectDisposedException se qualche task ritardatario osserva ancora il token.
+        if (trackedDone && clientDone)
+            nodeCts?.Dispose();
     }
 
     public Task<SendSessionResult> SendFilesAsync(
@@ -310,6 +340,7 @@ public sealed class SendReaNode : IAsyncDisposable
     {
         await StopAsync().ConfigureAwait(false);
         _regLimiter.Dispose();
+        _lifecycleLock.Dispose();
         Identity.Dispose();
     }
 }

@@ -570,4 +570,193 @@ public sealed class SendReaHardeningTests : IDisposable
         Assert.False(uncRes.Success);
         Assert.Contains(uncRes.Items, i => i.Status == TransferItemStatus.Uncertain);
     }
+
+    [Fact]
+    public async Task StalledPrepareResponseBody_AndStalledRegisterRequestBody_TimeOutCleanly()
+    {
+        var (sender, _) = CreateNode("S_stall", cfg =>
+        {
+            cfg.RequestTimeout = TimeSpan.FromMilliseconds(250);
+            cfg.PrepareUploadTimeout = TimeSpan.FromSeconds(5);
+        });
+        await using var _s = sender;
+        await sender.StartAsync(IPAddress.Loopback, 0);
+
+        // 1. Mock server invia subito header HTTP 200 per /prepare-upload poi blocca lo streaming del body.
+        var (stallApp, stallPort, stallId) = await StartMockMtlsServerAsync(app =>
+        {
+            app.MapPost($"{LocalSendProtocol.ApiPrefix}/prepare-upload", async ctx =>
+            {
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.WriteAsync("{\"sessionId\":\"s1\",\"files\":{");
+                await ctx.Response.Body.FlushAsync();
+                try { await Task.Delay(TimeSpan.FromSeconds(10), ctx.RequestAborted); } catch { }
+            });
+        });
+        await using var _st = stallApp;
+        using var _stid = stallId;
+
+        string src = Path.Combine(_tempDir, "stall_file.txt");
+        File.WriteAllText(src, "payload");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var res = await sender.SendFilesAsync(IPAddress.Loopback, stallPort, "Stall", [src]);
+        sw.Stop();
+        Assert.False(res.Success);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(4), $"Timeout non scattato in tempo: {sw.Elapsed}");
+
+        // 2. Client invia un body parziale lento a /register -> server risponde 408 Request Timeout.
+        var (receiver, _) = CreateNode("R_stall", cfg => cfg.RequestTimeout = TimeSpan.FromMilliseconds(250));
+        await using var _r = receiver;
+        await receiver.StartAsync(IPAddress.Loopback, 0);
+
+        using var rawHttp = CreateRawMtlsClient(sender.Identity);
+        using var slowContent = new StalledPushContent("{\"alias\":\"slow\"");
+        using var regResp = await rawHttp.PostAsync(
+            $"https://127.0.0.1:{receiver.BoundPort}{LocalSendProtocol.ApiPrefix}/register",
+            slowContent);
+        Assert.Equal(HttpStatusCode.RequestTimeout, regResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task InlineTextAbortAfterSend_IsUncertain_AndMultiFileCancelAfterFlush_AccountsAllItems()
+    {
+        var (sender, _) = CreateNode("S_batch");
+        await using var _s = sender;
+        await sender.StartAsync(IPAddress.Loopback, 0);
+
+        // 1. Messaggio testuale inline: server legge body e interrompe connessione prima di 204 -> Uncertain (non vuoto!).
+        var (txtApp, txtPort, txtId) = await StartMockMtlsServerAsync(app =>
+        {
+            app.MapPost($"{LocalSendProtocol.ApiPrefix}/prepare-upload", async ctx =>
+            {
+                using var ms = new MemoryStream();
+                await ctx.Request.Body.CopyToAsync(ms);
+                ctx.Abort();
+            });
+        });
+        await using var _ta = txtApp;
+        using var _tid = txtId;
+
+        var txtRes = await sender.SendTextAsync(IPAddress.Loopback, txtPort, "TxtDrop", "messaggio_incerto");
+        Assert.False(txtRes.Success);
+        Assert.Single(txtRes.Items);
+        Assert.Equal(TransferItemStatus.Uncertain, txtRes.Items[0].Status);
+
+        // 2. Batch di 3 file: il primo viene annullato dopo il flush completo di tutti i byte -> file 1 Uncertain, file 2-3 Cancelled.
+        var firstFlushed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancelCts = new CancellationTokenSource();
+        var (batchApp, batchPort, batchId) = await StartMockMtlsServerAsync(app =>
+        {
+            app.MapPost($"{LocalSendProtocol.ApiPrefix}/prepare-upload", async ctx =>
+            {
+                var req = await JsonSerializer.DeserializeAsync<PrepareUploadRequestDtoV2>(
+                    ctx.Request.Body, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                ctx.Response.ContentType = "application/json";
+                await JsonSerializer.SerializeAsync(ctx.Response.Body, new PrepareUploadResponseDtoV2
+                {
+                    SessionId = "batch_sess",
+                    Files = req!.Files.Keys.ToDictionary(k => k, k => $"tok_{k}")
+                });
+            });
+            app.MapPost($"{LocalSendProtocol.ApiPrefix}/upload", async ctx =>
+            {
+                using var ms = new MemoryStream();
+                await ctx.Request.Body.CopyToAsync(ms);
+                firstFlushed.TrySetResult();
+                try { await Task.Delay(TimeSpan.FromSeconds(5), ctx.RequestAborted); } catch { }
+            });
+            app.MapPost($"{LocalSendProtocol.ApiPrefix}/cancel", ctx =>
+            {
+                ctx.Response.StatusCode = 200;
+                return Task.CompletedTask;
+            });
+        });
+        await using var _ba = batchApp;
+        using var _bid = batchId;
+
+        string f1 = Path.Combine(_tempDir, "b1.bin");
+        string f2 = Path.Combine(_tempDir, "b2.bin");
+        string f3 = Path.Combine(_tempDir, "b3.bin");
+        File.WriteAllBytes(f1, Encoding.UTF8.GetBytes("uno"));
+        File.WriteAllBytes(f2, Encoding.UTF8.GetBytes("due"));
+        File.WriteAllBytes(f3, Encoding.UTF8.GetBytes("tre"));
+
+        var sendTask = sender.SendFilesAsync(IPAddress.Loopback, batchPort, "BatchDrop", [f1, f2, f3], ct: cancelCts.Token);
+        await firstFlushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(80);
+        cancelCts.Cancel();
+
+        var batchRes = await sendTask;
+        Assert.False(batchRes.Success);
+        Assert.Equal(3, batchRes.Items.Count);
+        Assert.Equal(TransferItemStatus.Uncertain, batchRes.Items[0].Status);
+        Assert.Equal(TransferItemStatus.Cancelled, batchRes.Items[1].Status);
+        Assert.Equal(TransferItemStatus.Cancelled, batchRes.Items[2].Status);
+    }
+
+    [Fact]
+    public async Task LifecycleStress_ConcurrentPrepareStopAndStartStop_NeverThrowsObjectDisposed()
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            var (sender, _) = CreateNode($"S_life_{i}");
+            var (receiver, _) = CreateNode($"R_life_{i}", cfg =>
+            {
+                cfg.PendingDecisionTimeout = TimeSpan.FromMilliseconds(150);
+                cfg.ReaperInterval = TimeSpan.FromMilliseconds(30);
+            });
+            await using var _s = sender;
+            await using var _r = receiver;
+
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            receiver.Server.OnIncomingTransferAsync = async (_, ct) =>
+            {
+                entered.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                return IncomingTransferDecision.Decline;
+            };
+
+            await sender.StartAsync(IPAddress.Loopback, 0);
+            await receiver.StartAsync(IPAddress.Loopback, 0);
+
+            var sendTask = sender.SendTextAsync(IPAddress.Loopback, receiver.BoundPort, "R_life", "race");
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Stop concurrente su ricevente e mittente mentre prepare-upload è in attesa.
+            await Task.WhenAll(receiver.StopAsync(), sender.StopAsync());
+            var res = await sendTask;
+            Assert.False(res.Success);
+            Assert.DoesNotContain("disposed", res.ErrorMessage ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Verifica anche Start/Stop concorrenti sullo stesso nodo e rilascio porta.
+        var (node, _) = CreateNode("N_conc");
+        await using var _n = node;
+        await node.StartAsync(IPAddress.Loopback, 0);
+        int port = node.BoundPort;
+        await Task.WhenAll(node.StopAsync(), node.StopAsync(), node.StartAsync(IPAddress.Loopback, 0));
+        await node.StopAsync();
+
+        using var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, port);
+        probe.Start();
+        probe.Stop();
+    }
+
+    private sealed class StalledPushContent(string partialJson) : HttpContent
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(partialJson);
+            await stream.WriteAsync(bytes);
+            await stream.FlushAsync();
+            await Task.Delay(TimeSpan.FromSeconds(3));
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = -1;
+            return false;
+        }
+    }
 }

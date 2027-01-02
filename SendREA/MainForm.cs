@@ -168,7 +168,7 @@ public sealed class MainForm : Form
         FormClosing += (_, _) =>
         {
             _sendCts?.Cancel();
-            try { _node.StopAsync().GetAwaiter().GetResult(); } catch { }
+            try { Task.Run(() => _node.StopAsync()).Wait(TimeSpan.FromSeconds(5)); } catch { }
         };
         LayoutChrome();
     }

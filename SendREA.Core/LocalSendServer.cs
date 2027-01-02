@@ -146,7 +146,7 @@ public sealed class LocalSendServer : IAsyncDisposable
             try { reaperCts.Cancel(); } catch { }
         }
 
-        await CancelActiveSessionAsync("Server arrestato.").ConfigureAwait(false);
+        ActiveSession? stoppedSession = await CancelActiveSessionAsync("Server arrestato.").ConfigureAwait(false);
 
         var reaperTask = Interlocked.Exchange(ref _reaperTask, null);
         if (reaperTask is not null)
@@ -164,6 +164,28 @@ public sealed class LocalSendServer : IAsyncDisposable
             try { await app.StopAsync(ct).ConfigureAwait(false); } catch { }
             try { await app.DisposeAsync().ConfigureAwait(false); } catch { }
             _log.Info("Server mTLS arrestato e porta rilasciata.");
+        }
+
+        if (stoppedSession is not null)
+        {
+            var drainDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2);
+            while (DateTimeOffset.UtcNow < drainDeadline)
+            {
+                await _sessionLock.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (stoppedSession.ActiveHandlerCount == 0)
+                    {
+                        stoppedSession.DisposeIfIdleLocked();
+                        break;
+                    }
+                }
+                finally
+                {
+                    _sessionLock.Release();
+                }
+                await Task.Delay(25, ct).ConfigureAwait(false);
+            }
         }
     }
 
@@ -205,7 +227,7 @@ public sealed class LocalSendServer : IAsyncDisposable
         {
             reason = "Sessione scaduta (TTL token esaurito).";
         }
-        else if (!cur.IsPendingDecision && cur.ActiveUploadCount == 0 && now - cur.LastActivityUtc > _settings.SessionIdleTimeout)
+        else if (!cur.IsPendingDecision && cur.ActiveHandlerCount == 0 && now - cur.LastActivityUtc > _settings.SessionIdleTimeout)
         {
             reason = "Sessione inattiva scaduta (nessun upload ricevuto).";
         }
@@ -236,8 +258,22 @@ public sealed class LocalSendServer : IAsyncDisposable
             return;
         }
 
-        var (ok, payload, bodyStatus, bodyErr) = await ReadBoundedJsonAsync<RegisterDtoV2>(
-            ctx.Request, _settings.MaxRegisterJsonBytes, ctx.RequestAborted).ConfigureAwait(false);
+        (bool ok, RegisterDtoV2? payload, int bodyStatus, string? bodyErr) bodyRead;
+        using (var readCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted))
+        {
+            readCts.CancelAfter(_settings.RequestTimeout);
+            try
+            {
+                bodyRead = await ReadBoundedJsonAsync<RegisterDtoV2>(
+                    ctx.Request, _settings.MaxRegisterJsonBytes, readCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested)
+            {
+                await WriteStatusAsync(ctx, StatusCodes.Status408RequestTimeout, "JSON request body timeout").ConfigureAwait(false);
+                return;
+            }
+        }
+        var (ok, payload, bodyStatus, bodyErr) = bodyRead;
         if (!ok || payload is null)
         {
             await WriteStatusAsync(ctx, bodyStatus, bodyErr).ConfigureAwait(false);
@@ -308,8 +344,22 @@ public sealed class LocalSendServer : IAsyncDisposable
             }
         }
 
-        var (ok, payload, bodyStatus, bodyErr) = await ReadBoundedJsonAsync<PrepareUploadRequestDtoV2>(
-            ctx.Request, _settings.MaxMetadataJsonBytes, ctx.RequestAborted).ConfigureAwait(false);
+        (bool ok, PrepareUploadRequestDtoV2? payload, int bodyStatus, string? bodyErr) prepBodyRead;
+        using (var readCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted))
+        {
+            readCts.CancelAfter(_settings.RequestTimeout);
+            try
+            {
+                prepBodyRead = await ReadBoundedJsonAsync<PrepareUploadRequestDtoV2>(
+                    ctx.Request, _settings.MaxMetadataJsonBytes, readCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested)
+            {
+                await WriteStatusAsync(ctx, StatusCodes.Status408RequestTimeout, "JSON request body timeout").ConfigureAwait(false);
+                return;
+            }
+        }
+        var (ok, payload, bodyStatus, bodyErr) = prepBodyRead;
         if (!ok || payload is null)
         {
             await WriteStatusAsync(ctx, bodyStatus, bodyErr).ConfigureAwait(false);
@@ -411,6 +461,7 @@ public sealed class LocalSendServer : IAsyncDisposable
             expiresUtc: now.Add(_settings.TokenTtl),
             isPendingDecision: true);
 
+        CancellationTokenSource decisionCts;
         await _sessionLock.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
         try
         {
@@ -430,14 +481,14 @@ public sealed class LocalSendServer : IAsyncDisposable
                 return;
             }
             _currentSession = pending;
+            pending.ActiveHandlerCount++;
+            decisionCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, pending.Cts.Token);
+            decisionCts.CancelAfter(_settings.PendingDecisionTimeout);
         }
         finally
         {
             _sessionLock.Release();
         }
-
-        using var decisionCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, pending.Cts.Token);
-        decisionCts.CancelAfter(_settings.PendingDecisionTimeout);
 
         try
         {
@@ -622,6 +673,11 @@ public sealed class LocalSendServer : IAsyncDisposable
             if (!ctx.Response.HasStarted)
                 await WriteStatusAsync(ctx, StatusCodes.Status500InternalServerError, "Internal error during confirmation").ConfigureAwait(false);
         }
+        finally
+        {
+            decisionCts.Dispose();
+            await ReleaseHandlerAsync(pending).ConfigureAwait(false);
+        }
     }
 
     private async Task HandleUploadAsync(HttpContext ctx)
@@ -686,7 +742,7 @@ public sealed class LocalSendServer : IAsyncDisposable
             }
 
             // Incrementa ref-count e crea linkedCts sotto lock così Cts non può mai essere disposto in corsa.
-            session.ActiveUploadCount++;
+            session.ActiveHandlerCount++;
             session.Touch(UtcNow);
             slot.Status = TransferItemStatus.InProgress;
             linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, session.Cts.Token);
@@ -928,8 +984,8 @@ public sealed class LocalSendServer : IAsyncDisposable
         await _sessionLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (session.ActiveUploadCount > 0)
-                session.ActiveUploadCount--;
+            if (session.ActiveHandlerCount > 0)
+                session.ActiveHandlerCount--;
             slot.Status = status;
             session.Touch(UtcNow);
 
@@ -975,19 +1031,18 @@ public sealed class LocalSendServer : IAsyncDisposable
             _log.Warn($"Ricezione '{slot.Dto.FileName}' terminata con stato {status}: {errorMsg}");
     }
 
-    private async Task CancelActiveSessionAsync(string reason)
+    private async Task<ActiveSession?> CancelActiveSessionAsync(string reason)
     {
-        bool hadSession = false;
+        ActiveSession? cur = null;
         await _sessionLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            var cur = _currentSession;
+            cur = _currentSession;
             if (cur is not null)
             {
                 _currentSession = null;
                 cur.MarkCancelledAndClosed();
                 cur.DisposeIfIdleLocked();
-                hadSession = true;
             }
         }
         finally
@@ -995,8 +1050,24 @@ public sealed class LocalSendServer : IAsyncDisposable
             _sessionLock.Release();
         }
 
-        if (hadSession)
+        if (cur is not null)
             _log.Info($"Sessione attiva interrotta: {reason}");
+        return cur;
+    }
+
+    private async Task ReleaseHandlerAsync(ActiveSession session)
+    {
+        await _sessionLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (session.ActiveHandlerCount > 0)
+                session.ActiveHandlerCount--;
+            session.DisposeIfIdleLocked();
+        }
+        finally
+        {
+            _sessionLock.Release();
+        }
     }
 
     private async Task ClearSessionIfMatchAsync(string sessionId)
@@ -1242,7 +1313,7 @@ public sealed class LocalSendServer : IAsyncDisposable
         public bool IsCancelled { get; set; }
         public bool IsTimedOut { get; set; }
         public bool IsClosed { get; set; }
-        public int ActiveUploadCount { get; set; }
+        public int ActiveHandlerCount { get; set; }
         public CancellationTokenSource Cts { get; }
         public Dictionary<string, SessionFileSlot> Files { get; } = new(StringComparer.Ordinal);
 
@@ -1277,7 +1348,7 @@ public sealed class LocalSendServer : IAsyncDisposable
 
         public void DisposeIfIdleLocked()
         {
-            if (IsClosed && ActiveUploadCount == 0 && !_ctsDisposed)
+            if (IsClosed && ActiveHandlerCount == 0 && !_ctsDisposed)
             {
                 _ctsDisposed = true;
                 Cts.Dispose();
