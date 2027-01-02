@@ -280,6 +280,40 @@ public sealed class MainForm : Form
             catch { }
         };
 
+        _contentIndexService.IndexChanged += _ =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed || _searchMode != SearchMode.Content || _isContentIndexing) return;
+                    Interlocked.Increment(ref _searchGeneration);
+                    SafeCancel(ref _searchCts);
+
+                    var st = _contentIndexService.CurrentStatus;
+                    if (st.IndexedFiles == 0)
+                    {
+                        ClearVisibleContentResults();
+                        UpdateContentStatusText(st);
+                        return;
+                    }
+
+                    if (_selectedEntry is not null)
+                    {
+                        var filter = new ContentPathFilter(_settings);
+                        string? owner = filter.FindOwningRoot(_selectedEntry.FullPath);
+                        if (owner is null || !filter.IsFileAllowed(_selectedEntry.FullPath, owner, out string? _skip))
+                            UpdatePreview(null);
+                    }
+
+                    _liveRefreshDebounce.Stop();
+                    _liveRefreshDebounce.Start();
+                });
+            }
+            catch { }
+        };
+
         FormClosing += (_, _) =>
         {
             CancelActiveOperations();
@@ -951,14 +985,17 @@ public sealed class MainForm : Form
         try
         {
             var result = await _contentIndexService.RebuildOrUpdateAsync(_settings, progress, token).ConfigureAwait(false);
+            Task? refreshTask = null;
             await RunOnUiAsync(() =>
             {
                 if (_searchMode == SearchMode.Content)
                 {
                     UpdateContentStatusText(result);
-                    _ = ExecuteSearchAsync();
+                    refreshTask = ExecuteSearchAsync();
                 }
             }).ConfigureAwait(false);
+            if (refreshTask is not null)
+                await refreshTask.ConfigureAwait(false);
             return result;
         }
         finally
@@ -1224,6 +1261,28 @@ public sealed class MainForm : Form
                 _listView.VirtualListSize = _visibleLimit;
                 _listView.Invalidate();
                 LastSearchOutcome = SearchOutcome.Completed;
+
+                if (_selectedEntry is not null)
+                {
+                    var matchingFresh = found.FirstOrDefault(r =>
+                        string.Equals(r.Entry.FullPath, _selectedEntry.FullPath, StringComparison.OrdinalIgnoreCase));
+                    if (matchingFresh is null)
+                    {
+                        _selectedContentResult = null;
+                        _listView.SelectedIndices.Clear();
+                        UpdatePreview(null);
+                    }
+                    else
+                    {
+                        _selectedContentResult = matchingFresh;
+                        UpdatePreview(matchingFresh.Entry);
+                    }
+                }
+                else if (found.Count == 0 && _selectedContentResult is not null)
+                {
+                    _selectedContentResult = null;
+                    UpdatePreview(null);
+                }
 
                 var st = _contentIndexService.CurrentStatus;
                 if (string.IsNullOrWhiteSpace(query))
@@ -1735,7 +1794,7 @@ public sealed class MainForm : Form
         RefreshStatsLabel();
         btnClearContent.Clicked += (_, _) =>
         {
-            _contentIndexService.ClearIndex();
+            ClearContentIndexAndUi();
             RefreshStatsLabel();
         };
 
@@ -1780,6 +1839,33 @@ public sealed class MainForm : Form
         }
     }
 
+    internal void ClearVisibleContentResults(bool clearPreview = true)
+    {
+        Interlocked.Increment(ref _searchGeneration);
+        SafeCancel(ref _searchCts);
+        _liveRefreshDebounce.Stop();
+        _contentResults = [];
+        _selectedContentResult = null;
+        if (_searchMode == SearchMode.Content)
+        {
+            _results = [];
+            _listView.SelectedIndices.Clear();
+            _listView.VirtualListSize = 0;
+            InvalidateItemCache();
+            _listView.Invalidate();
+            if (clearPreview)
+                UpdatePreview(null);
+        }
+    }
+
+    internal void ClearContentIndexAndUi()
+    {
+        ClearVisibleContentResults();
+        _contentIndexService.ClearIndex();
+        if (_searchMode == SearchMode.Content)
+            UpdateContentStatusText(_contentIndexService.CurrentStatus);
+    }
+
     internal async Task ApplyUpdatedSettingsAsync(EverythingSettings updatedSettings)
     {
         _settings.IndexedRoots = EverythingSettings.NormalizeRoots(updatedSettings.IndexedRoots);
@@ -1793,20 +1879,10 @@ public sealed class MainForm : Form
         _settings.ContentMaxIndexBytes = updatedSettings.ContentMaxIndexBytes;
         _settings.Save();
 
-        // Applica immediatamente il nuovo perimetro di consenso (anche se ci troviamo in modalità Nome).
+        // Applica immediatamente il nuovo perimetro di consenso (anche in modalità Nome)
+        // e invalida subito eventuali risultati/anteprime visibili o ricerche in volo.
+        ClearVisibleContentResults();
         _contentIndexService.EnforceScope(_settings);
-        if (_settings.ContentIndexedRoots.Count == 0)
-        {
-            _contentResults = [];
-            if (_searchMode == SearchMode.Content)
-            {
-                _results = [];
-                _selectedContentResult = null;
-                _listView.VirtualListSize = 0;
-                InvalidateItemCache();
-                UpdatePreview(null);
-            }
-        }
 
         SyncContentFilterCombos();
         UpdateRootsSummary();

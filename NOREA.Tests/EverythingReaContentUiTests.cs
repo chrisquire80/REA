@@ -184,4 +184,112 @@ public sealed class EverythingReaContentUiTests
             }
         }
     }
+
+    [Fact]
+    public void ContentMode_PartialRevocation_AndClearWithInFlightQuery_ClearVisibleListAndPreview()
+    {
+        string tempDir = Directory.CreateTempSubdirectory("norea-ev-sg1-ui-").FullName;
+        string? prevSettings = Environment.GetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH");
+        string? prevCache = Environment.GetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH");
+        string? prevContent = Environment.GetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH");
+        try
+        {
+            string rootA = Path.Combine(tempDir, "root_A");
+            string rootB = Path.Combine(tempDir, "root_B");
+            Directory.CreateDirectory(rootA);
+            Directory.CreateDirectory(rootB);
+            File.WriteAllText(Path.Combine(rootA, "alfa.txt"), "Estratto riservato sentinella_ui_alfa comune_ui.", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(rootB, "beta.txt"), "Estratto attivo sentinella_ui_beta comune_ui.", Encoding.UTF8);
+
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH", Path.Combine(tempDir, "settings.json"));
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH", Path.Combine(tempDir, "index.json"));
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH", Path.Combine(tempDir, "content-index.db"));
+
+            var settingsAB = new EverythingSettings
+            {
+                IndexedRoots = [rootA, rootB],
+                ContentIndexedRoots = [rootA, rootB],
+                ContentIndexingEnabled = true,
+                WatchFileSystem = false
+            };
+
+            RunSta(() =>
+            {
+                using var form = new EverythingREA.MainForm("", settingsAB, autoIndexOnShow: false, initialPalette: NoreaStyles.Dark)
+                {
+                    Opacity = 0,
+                    ShowInTaskbar = false
+                };
+                form.Show();
+                Application.DoEvents();
+
+                Assert.True(form.HandleKeyShortcut(Keys.Alt | Keys.D2));
+                WaitTask(form.RebuildContentIndexAsync());
+                Assert.Equal(2, form.ContentIndex.CurrentStatus.IndexedFiles);
+
+                // Visualizza A nell'anteprima mentre si cerca la parola comune.
+                form.SearchBoxControl.Text = "comune_ui";
+                WaitTask(form.ExecuteSearchAsync());
+                Application.DoEvents();
+                Assert.Equal(2, form.CurrentContentResults.Count);
+
+                int idxA = form.CurrentContentResults.ToList().FindIndex(r => r.Entry.Name == "alfa.txt");
+                Assert.True(idxA >= 0);
+                Assert.True(form.SelectResultIndex(idxA));
+                Application.DoEvents();
+                Assert.Contains("sentinella_ui_alfa", form.PreviewRichTextBox.Text);
+
+                // Revoca parziale di A (mantenendo B): lista e anteprima aperte devono rimuovere subito A!
+                var settingsOnlyB = new EverythingSettings
+                {
+                    IndexedRoots = [rootA, rootB],
+                    ContentIndexedRoots = [rootB],
+                    ContentIndexingEnabled = true,
+                    WatchFileSystem = false
+                };
+                WaitTask(form.ApplyUpdatedSettingsAsync(settingsOnlyB));
+                Application.DoEvents();
+
+                Assert.DoesNotContain(form.CurrentContentResults, r => r.Entry.Name == "alfa.txt");
+                Assert.DoesNotContain("sentinella_ui_alfa", form.PreviewRichTextBox.Text);
+                Assert.Single(form.CurrentContentResults);
+                Assert.Equal("beta.txt", form.CurrentContentResults[0].Entry.Name);
+
+                // Query asincrona in volo sovrapposta a "Svuota indice": il risultato obsoleto deve essere scartato/annullato.
+                var enteredSearch = new ManualResetEventSlim(false);
+                var releaseSearch = new ManualResetEventSlim(false);
+                form.ContentIndex.BeforeSearchForTest = () =>
+                {
+                    enteredSearch.Set();
+                    releaseSearch.Wait(5000);
+                };
+
+                var inFlightSearch = form.ExecuteSearchAsync();
+                Assert.True(enteredSearch.Wait(5000));
+
+                form.ClearContentIndexAndUi();
+                releaseSearch.Set();
+                WaitTask(inFlightSearch);
+                Application.DoEvents();
+
+                Assert.Empty(form.CurrentContentResults);
+                Assert.Equal(0, form.VirtualListSize);
+                Assert.Empty(form.PreviewRichTextBox.Text);
+                Assert.True(form.DiscardedStaleSearchCount + form.CancelledSearchCount > 0);
+                Assert.Equal(0, form.ContentIndex.CurrentStatus.IndexedFiles);
+
+                form.Close();
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH", prevSettings);
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH", prevCache);
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH", prevContent);
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
 }

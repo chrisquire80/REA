@@ -729,4 +729,189 @@ public sealed class EverythingReaContentSearchTests : IDisposable
             Assert.Equal(1, slice.TotalMatchesInSlice);
         }
     }
+
+    private static bool ContainsAsciiBytes(string filePath, string needle)
+    {
+        if (!File.Exists(filePath)) return false;
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var ms = new MemoryStream();
+        fs.CopyTo(ms);
+        byte[] pattern = Encoding.UTF8.GetBytes(needle);
+        return ms.GetBuffer().AsSpan(0, (int)ms.Length).IndexOf(pattern) >= 0;
+    }
+
+    private static long GetDbPlusWalBytes(string dbPath)
+    {
+        long db = File.Exists(dbPath) ? new FileInfo(dbPath).Length : 0;
+        long wal = File.Exists(dbPath + "-wal") ? new FileInfo(dbPath + "-wal").Length : 0;
+        return db + wal;
+    }
+
+    [Fact]
+    public async Task Safeguard1_PartialRevocation_CompactsFtsAndWal_AndReportsCleanupErrors()
+    {
+        string rootA = Path.Combine(_tempDir, "sg1_A");
+        string rootB = Path.Combine(_tempDir, "sg1_B");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+
+        const string sentinelA = "sentinella_revoca_alfa_998877";
+        const string sentinelB = "sentinella_attiva_beta_554433";
+        File.WriteAllText(Path.Combine(rootA, "a.txt"), $"Contenuto riservato {sentinelA} per test compattazione.");
+        File.WriteAllText(Path.Combine(rootB, "b.txt"), $"Contenuto autorizzato {sentinelB} che deve restare.");
+
+        var settingsAB = new EverythingSettings
+        {
+            IndexedRoots = [rootA, rootB],
+            ContentIndexedRoots = [rootA, rootB],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+
+        using (var svc = new ContentIndexService(DbPath))
+        {
+            var st = await svc.RebuildOrUpdateAsync(settingsAB);
+            Assert.Equal(2, st.IndexedFiles);
+            Assert.Single(svc.Search(sentinelA));
+            Assert.Single(svc.Search(sentinelB));
+
+            long changesBefore = svc.DataVersion;
+            var settingsOnlyB = new EverythingSettings
+            {
+                IndexedRoots = [rootA, rootB],
+                ContentIndexedRoots = [rootB],
+                ContentIndexingEnabled = true,
+                WatchFileSystem = false
+            };
+            var stAfter = svc.EnforceScope(settingsOnlyB);
+            Assert.Equal(1, stAfter.IndexedFiles);
+            Assert.False(stAfter.IsIncomplete, stAfter.IncompleteReason);
+            Assert.True(svc.DataVersion > changesBefore);
+            Assert.Empty(svc.Search(sentinelA));
+            Assert.Single(svc.Search(sentinelB));
+        }
+
+        // Verifica assenza byte della sentinella revocata nei file DB/WAL attivi e presenza di B.
+        Assert.False(ContainsAsciiBytes(DbPath, sentinelA), "Il testo revocato non dovrebbe residuare nel DB compattato.");
+        Assert.False(ContainsAsciiBytes(DbPath + "-wal", sentinelA), "Il testo revocato non dovrebbe residuare nel WAL dopo checkpoint TRUNCATE.");
+        long walLen = File.Exists(DbPath + "-wal") ? new FileInfo(DbPath + "-wal").Length : 0;
+        Assert.Equal(0, walLen);
+        Assert.True(ContainsAsciiBytes(DbPath, sentinelB));
+
+        // Simula blocco di compattazione/checkpoint tramite transazione di lettura aperta su seconda connessione.
+        using (var blocker = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={DbPath};Pooling=False"))
+        {
+            blocker.Open();
+            using var beginCmd = blocker.CreateCommand();
+            beginCmd.CommandText = "BEGIN TRANSACTION; SELECT COUNT(*) FROM content_docs;";
+            _ = beginCmd.ExecuteScalar();
+
+            using var svcBlocked = new ContentIndexService(DbPath);
+            svcBlocked.ClearIndex();
+            Assert.Equal(ContentIndexState.Error, svcBlocked.CurrentStatus.State);
+            Assert.True(svcBlocked.CurrentStatus.IsIncomplete);
+            Assert.Contains("Pulizia/compattazione", svcBlocked.CurrentStatus.IncompleteReason, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task Safeguard2_HardDiskBudget_CapsActualDbAndWal_AndPurgesStaleInScanAndWatcher()
+    {
+        const long budgetBytes = 128 * 1024; // 128 KB effettivi (DB + WAL)
+
+        // A. Scansione con molti file + un file singolo molto grande (90 KB).
+        string scanRoot = Path.Combine(_tempDir, "sg2_scan");
+        Directory.CreateDirectory(scanRoot);
+        for (int i = 0; i < 120; i++)
+            File.WriteAllText(Path.Combine(scanRoot, $"s_{i:D3}.txt"), new string('a', 1400) + $" scan_tok_{i}");
+        File.WriteAllText(Path.Combine(scanRoot, "z_huge.txt"), new string('b', 90 * 1024) + " huge_scan_tok");
+
+        string scanDb = Path.Combine(_tempDir, "sg2-scan.db");
+        var scanSettings = new EverythingSettings
+        {
+            IndexedRoots = [scanRoot],
+            ContentIndexedRoots = [scanRoot],
+            ContentMaxFileBytes = 512 * 1024,
+            ContentMaxIndexBytes = budgetBytes,
+            WatchFileSystem = false
+        };
+
+        using (var svcScan = new ContentIndexService(scanDb))
+        {
+            var st = await svcScan.RebuildOrUpdateAsync(scanSettings);
+            Assert.True(st.IsIncomplete);
+            Assert.True(st.SkippedLimitReached > 0);
+            Assert.True(st.IndexedFiles > 0);
+            Assert.Empty(svcScan.Search("huge_scan_tok"));
+            Assert.True(GetDbPlusWalBytes(scanDb) <= budgetBytes, $"DB+WAL ha superato il budget: {GetDbPlusWalBytes(scanDb)} > {budgetBytes}");
+        }
+
+        // B. Aggiornamento singolo via watcher: un file piccolo già indicizzato cresce oltre il budget ->
+        // rollback pre-commit, vecchio estratto rimosso, stato incompleto persistente e DB+WAL <= budget.
+        string watchRoot = Path.Combine(_tempDir, "sg2_watch");
+        Directory.CreateDirectory(watchRoot);
+        string growFile = Path.Combine(watchRoot, "grow.txt");
+        File.WriteAllText(growFile, "estratto_vecchio_piccolo da rimuovere se cresce troppo");
+
+        string watchDb = Path.Combine(_tempDir, "sg2-watch.db");
+        var watchSettings = new EverythingSettings
+        {
+            IndexedRoots = [watchRoot],
+            ContentIndexedRoots = [watchRoot],
+            ContentMaxFileBytes = 512 * 1024,
+            ContentMaxIndexBytes = budgetBytes,
+            WatchFileSystem = false
+        };
+
+        using (var svcWatch = new ContentIndexService(watchDb))
+        {
+            var st1 = await svcWatch.RebuildOrUpdateAsync(watchSettings);
+            Assert.Equal(1, st1.IndexedFiles);
+            Assert.Single(svcWatch.Search("estratto_vecchio_piccolo"));
+            Assert.True(GetDbPlusWalBytes(watchDb) <= budgetBytes);
+
+            // Crescita improvvisa oltre il budget (100 KB).
+            File.WriteAllText(growFile, new string('c', 100 * 1024) + " estratto_nuovo_enorme");
+            svcWatch.ApplySingleFileUpdate(growFile, watchSettings);
+
+            Assert.True(svcWatch.CurrentStatus.IsIncomplete);
+            Assert.True(svcWatch.CurrentStatus.SkippedLimitReached > 0);
+            Assert.Empty(svcWatch.Search("estratto_vecchio_piccolo"));
+            Assert.Empty(svcWatch.Search("estratto_nuovo_enorme"));
+            Assert.True(GetDbPlusWalBytes(watchDb) <= budgetBytes, $"DB+WAL watcher ha superato il budget: {GetDbPlusWalBytes(watchDb)} > {budgetBytes}");
+        }
+
+        using (var reopenedWatch = new ContentIndexService(watchDb))
+        {
+            Assert.True(reopenedWatch.CurrentStatus.IsIncomplete);
+            Assert.Empty(reopenedWatch.Search("estratto_vecchio_piccolo"));
+            Assert.Empty(reopenedWatch.Search("estratto_nuovo_enorme"));
+        }
+
+        // C. Riconciliazione di sottocartella grande oltre il budget.
+        string subRoot = Path.Combine(_tempDir, "sg2_subtree");
+        string subDir = Path.Combine(subRoot, "grande");
+        Directory.CreateDirectory(subDir);
+        for (int i = 0; i < 150; i++)
+            File.WriteAllText(Path.Combine(subDir, $"sub_{i:D3}.txt"), new string('d', 1500) + $" sub_tok_{i}");
+
+        string subDb = Path.Combine(_tempDir, "sg2-sub.db");
+        var subSettings = new EverythingSettings
+        {
+            IndexedRoots = [subRoot],
+            ContentIndexedRoots = [subRoot],
+            ContentMaxFileBytes = 512 * 1024,
+            ContentMaxIndexBytes = budgetBytes,
+            WatchFileSystem = false
+        };
+
+        using (var svcSub = new ContentIndexService(subDb, subSettings))
+        {
+            await svcSub.TriggerSubtreeReconcileForTestAsync(subDir, subSettings);
+            await svcSub.WaitForBackgroundJobsForTestAsync();
+            Assert.True(svcSub.CurrentStatus.IsIncomplete);
+            Assert.True(svcSub.CurrentStatus.SkippedLimitReached > 0);
+            Assert.True(GetDbPlusWalBytes(subDb) <= budgetBytes, $"DB+WAL subtree ha superato il budget: {GetDbPlusWalBytes(subDb)} > {budgetBytes}");
+        }
+    }
 }
