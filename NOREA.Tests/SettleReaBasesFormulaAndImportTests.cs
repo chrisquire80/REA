@@ -254,4 +254,88 @@ public sealed class SettleReaBasesFormulaAndImportTests : IDisposable
         // Nessuna nota .md è stata toccata.
         Assert.Equal(noteHash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(notePath))));
     }
+
+    [Fact]
+    public void ObsidianBaseImporter_AppliesColumnOrderMultiKeySortGlobalAndViewFiltersAndBlocksUnsupported()
+    {
+        string baseFile = Path.Combine(_tempDir, "portfolio.base");
+        string yaml = """
+            filters:
+              and:
+                - file.inFolder("Progetti")
+                - file.hasTag("it")
+            properties:
+              owner:
+                displayName: "Responsabile"
+              budget:
+                displayName: "Budget EUR"
+            views:
+              - type: table
+                name: "Attivi Ordinati"
+                filters:
+                  - 'status != "Completato"'
+                order:
+                  - file.name
+                  - owner
+                  - budget
+                  - status
+                sort:
+                  - property: budget
+                    direction: DESC
+                  - property: file.name
+                    direction: ASC
+              - type: table
+                name: "Bloccata Positiva"
+                filters:
+                  - 'file.hasLink("Spec")'
+              - type: table
+                name: "Bloccata Negata"
+                filters:
+                  - '!file.hasLink("Spec")'
+            """;
+        File.WriteAllText(baseFile, yaml, Encoding.UTF8);
+        string hashBefore = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(baseFile)));
+        var mtimeBefore = File.GetLastWriteTimeUtc(baseFile);
+
+        var imported = ObsidianBaseImporter.ImportFromFile(baseFile);
+        Assert.Equal(3, imported.Definition.Views.Count);
+        Assert.Equal("Responsabile", imported.Definition.GetDisplayName("owner"));
+        Assert.Equal("Budget EUR", imported.Definition.GetDisplayName("budget"));
+        Assert.Contains(imported.UnsupportedFeatures, u => u.Contains("hasLink", StringComparison.OrdinalIgnoreCase));
+
+        var view1 = imported.Definition.Views[0];
+        Assert.Equal(["file.name", "owner", "budget", "status"], view1.VisibleColumns);
+        Assert.Equal(2, view1.SortRules.Count);
+        Assert.Equal("budget", view1.SortRules[0].Field);
+        Assert.True(view1.SortRules[0].Descending);
+        Assert.Equal("file.name", view1.SortRules[1].Field);
+        Assert.False(view1.SortRules[1].Descending);
+
+        var notes = new[]
+        {
+            MakeNote("alpha.md", "Progetti", ("title", PropertyValue.FromString("Alpha")), ("tags", PropertyValue.FromList(["it"])), ("status", PropertyValue.FromString("In corso")), ("budget", PropertyValue.FromNumber(50000))),
+            MakeNote("beta.md", "Progetti", ("title", PropertyValue.FromString("Beta")), ("tags", PropertyValue.FromList(["it"])), ("status", PropertyValue.FromString("Da fare")), ("budget", PropertyValue.FromNumber(80000))),
+            MakeNote("gamma.md", "Progetti", ("title", PropertyValue.FromString("Gamma")), ("tags", PropertyValue.FromList(["it"])), ("status", PropertyValue.FromString("In corso")), ("budget", PropertyValue.FromNumber(80000))),
+            MakeNote("done.md", "Progetti", ("title", PropertyValue.FromString("Done")), ("tags", PropertyValue.FromList(["it"])), ("status", PropertyValue.FromString("Completato")), ("budget", PropertyValue.FromNumber(999999))),
+            MakeNote("outside.md", "Altro", ("title", PropertyValue.FromString("Outside")), ("tags", PropertyValue.FromList(["it"])), ("status", PropertyValue.FromString("Da fare")), ("budget", PropertyValue.FromNumber(900000))),
+            MakeNote("notag.md", "Progetti", ("title", PropertyValue.FromString("NoTag")), ("tags", PropertyValue.FromList(["hr"])), ("status", PropertyValue.FromString("Da fare")), ("budget", PropertyValue.FromNumber(900000)))
+        };
+
+        var q1 = BaseQueryEngine.Execute(imported.Definition, view1, notes);
+        Assert.False(q1.HasFailClosedRules);
+        Assert.Equal(["beta.md", "gamma.md", "alpha.md"], q1.Rows.Select(r => r.FileName).ToArray());
+
+        // Sia file.hasLink(...) positivo sia !file.hasLink(...) negato devono restare bloccanti (fail-closed).
+        var qBlockedPos = BaseQueryEngine.Execute(imported.Definition, imported.Definition.Views[1], notes);
+        Assert.True(qBlockedPos.HasFailClosedRules);
+        Assert.Empty(qBlockedPos.Rows);
+
+        var qBlockedNeg = BaseQueryEngine.Execute(imported.Definition, imported.Definition.Views[2], notes);
+        Assert.True(qBlockedNeg.HasFailClosedRules);
+        Assert.Empty(qBlockedNeg.Rows);
+
+        // File .base originale intatto byte-per-byte.
+        Assert.Equal(hashBefore, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(baseFile))));
+        Assert.Equal(mtimeBefore, File.GetLastWriteTimeUtc(baseFile));
+    }
 }

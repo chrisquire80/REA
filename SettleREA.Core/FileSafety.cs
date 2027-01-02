@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
@@ -19,11 +20,50 @@ public sealed record NoteDiskSnapshot(
     public static NoteDiskSnapshot Capture(string fullPath)
     {
         string normalized = Path.GetFullPath(fullPath);
-        byte[] bytes = File.ReadAllBytes(normalized);
-        var info = new FileInfo(normalized);
-        string sha = Convert.ToHexString(SHA256.HashData(bytes));
-        var (volSerial, fileIndex) = TryGetFileIdentity(normalized);
-        return new NoteDiskSnapshot(normalized, bytes.LongLength, info.LastWriteTimeUtc, sha, volSerial, fileIndex);
+        using var stream = new FileStream(
+            normalized,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 8192,
+            options: FileOptions.SequentialScan);
+        return CaptureFromOpenStream(normalized, stream, out _);
+    }
+
+    internal static NoteDiskSnapshot CaptureFromOpenStream(
+        string normalizedFullPath,
+        FileStream stream,
+        out byte[]? prefixBytes,
+        int maxPrefixBytes = 0)
+    {
+        var (volSerial, fileIndex, length, lastWriteUtc) = GetHandleMetadata(stream);
+        stream.Position = 0;
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(16384);
+        MemoryStream? prefixStream = maxPrefixBytes > 0 ? new MemoryStream(Math.Min(maxPrefixBytes, (int)Math.Min(length, 4096))) : null;
+        try
+        {
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            int read;
+            while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                hasher.AppendData(buffer, 0, read);
+                if (prefixStream is not null && prefixStream.Length < maxPrefixBytes)
+                {
+                    int toCopy = Math.Min(read, maxPrefixBytes - (int)prefixStream.Length);
+                    prefixStream.Write(buffer, 0, toCopy);
+                }
+            }
+
+            string sha = Convert.ToHexString(hasher.GetHashAndReset());
+            prefixBytes = prefixStream?.ToArray();
+            return new NoteDiskSnapshot(normalizedFullPath, length, lastWriteUtc, sha, volSerial, fileIndex);
+        }
+        finally
+        {
+            prefixStream?.Dispose();
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     public static NoteDiskSnapshot CaptureFromBytes(string fullPath, byte[] bytes)
@@ -41,6 +81,11 @@ public sealed record NoteDiskSnapshot(
             return false;
 
         var current = Capture(fullPath);
+        return MatchesSnapshot(current);
+    }
+
+    public bool MatchesSnapshot(NoteDiskSnapshot current)
+    {
         if (current.Length != Length) return false;
         if (current.LastWriteUtc != LastWriteUtc) return false;
         if (!string.Equals(current.Sha256, Sha256, StringComparison.OrdinalIgnoreCase)) return false;
@@ -52,6 +97,21 @@ public sealed record NoteDiskSnapshot(
         }
 
         return true;
+    }
+
+    private static (uint VolumeSerial, ulong FileIndex, long Length, DateTime LastWriteUtc) GetHandleMetadata(FileStream stream)
+    {
+        if (OperatingSystem.IsWindows() && GetFileInformationByHandle(stream.SafeFileHandle, out var info))
+        {
+            ulong index = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+            long len = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
+            long fileTime = ((long)info.LastWriteTime.dwHighDateTime << 32) | (uint)info.LastWriteTime.dwLowDateTime;
+            DateTime mtime = DateTime.FromFileTimeUtc(fileTime);
+            return (info.VolumeSerialNumber, index, len, mtime);
+        }
+
+        var fi = new FileInfo(stream.Name);
+        return (0, 0, stream.Length, fi.LastWriteTimeUtc);
     }
 
     private static (uint VolumeSerial, ulong FileIndex) TryGetFileIdentity(string fullPath)

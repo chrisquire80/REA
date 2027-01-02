@@ -163,6 +163,33 @@ public sealed class PropertyValue : IEquatable<PropertyValue>
         return sawDigit;
     }
 
+    private static bool IsNumericOrLeadingZeroCode(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        int start = text[0] is '+' or '-' ? 1 : 0;
+        if (start >= text.Length) return false;
+
+        bool sawDigit = false;
+        bool sawDot = false;
+        for (int i = start; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsAsciiDigit(c))
+            {
+                sawDigit = true;
+            }
+            else if (c == '.' && !sawDot)
+            {
+                sawDot = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        return sawDigit;
+    }
+
     /// <summary>
     /// Converte un testo inserito dall'utente (es. cella tabella o editor proprietà) in PropertyValue tipizzato.
     /// Una stringa vuota produce <see cref="Missing"/>.
@@ -293,7 +320,7 @@ public sealed class PropertyValue : IEquatable<PropertyValue>
                 value.Equals("null", StringComparison.OrdinalIgnoreCase) ||
                 value == "~" ||
                 DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _) ||
-                (LooksLikeYamlNumber(value) && decimal.TryParse(value, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out _)))
+                IsNumericOrLeadingZeroCode(value))
             {
                 needsQuotes = true;
             }

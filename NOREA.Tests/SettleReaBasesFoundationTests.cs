@@ -230,4 +230,114 @@ public sealed class SettleReaBasesFoundationTests : IDisposable
             ws.SetNoteTypedProperty("nested.md", "meta", PropertyValue.FromString("flat")));
         Assert.Equal(originalHash, Sha256Hex(path));
     }
+
+    [Fact]
+    public void ByteForBytePatch_PreservesBomCrlfCommentsListsComplexYamlAndQuotedCode001()
+    {
+        string path = Path.Combine(_tempDir, "full-byte-check.md");
+        string originalText =
+            "---\r\n" +
+            "# Commento di intestazione\r\n" +
+            "title: \"Progetto: Alpha\"\r\n" +
+            "code: \"001\"  # codice stringa con zeri iniziali\r\n" +
+            "status: Da fare  # inline da preservare\r\n" +
+            "# Lista a blocchi YAML\r\n" +
+            "tags:\r\n" +
+            "  - it\r\n" +
+            "  - cloud\r\n" +
+            "reviewers: [alice, bob]\r\n" +
+            "# Sezione YAML complessa\r\n" +
+            "meta:\r\n" +
+            "  region: EMEA\r\n" +
+            "  tiers:\r\n" +
+            "    - id: T1\r\n" +
+            "      active: true\r\n" +
+            "---\r\n\r\n" +
+            "# Alpha\r\n\r\nTesto con  spazi   multipli e CRLF.\r\n";
+
+        byte[] bom = [0xEF, 0xBB, 0xBF];
+        byte[] originalBytes = [.. bom, .. Encoding.UTF8.GetBytes(originalText)];
+        File.WriteAllBytes(path, originalBytes);
+
+        var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+        var updated = ws.SetNoteTypedProperty("full-byte-check.md", "status", PropertyValue.FromString("In corso"));
+        Assert.NotNull(updated);
+        Assert.True(updated.HasBom);
+        Assert.Equal("\r\n", updated.EolSequence);
+        Assert.Equal(PropertyValueKind.String, updated.TypedProperties["code"].Kind);
+        Assert.Equal("001", updated.TypedProperties["code"].StringValue);
+
+        string expectedText = originalText.Replace("status: Da fare  # inline da preservare", "status: In corso  # inline da preservare");
+        byte[] expectedBytes = [.. bom, .. Encoding.UTF8.GetBytes(expectedText)];
+        byte[] actualBytes = File.ReadAllBytes(path);
+        Assert.Equal(expectedBytes, actualBytes);
+
+        // Modifica del codice stringa "001" -> "002": deve restare quotato come stringa YAML.
+        var updatedCode = ws.SetNoteTypedProperty("full-byte-check.md", "code", PropertyValue.FromString("002"), updated.DiskSnapshot);
+        Assert.NotNull(updatedCode);
+        Assert.Equal(PropertyValueKind.String, updatedCode.TypedProperties["code"].Kind);
+        Assert.Equal("002", updatedCode.TypedProperties["code"].StringValue);
+        byte[] expectedCodeBytes = [.. bom, .. Encoding.UTF8.GetBytes(expectedText.Replace("code: \"001\"", "code: \"002\""))];
+        Assert.Equal(expectedCodeBytes, File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public void ExternalChange_WithSameLengthAndTimestamp_InvalidatesIndexAndBlocksOverwrite()
+    {
+        string path = Path.Combine(_tempDir, "same-len-mtime.md");
+        string v1 = "---\ntitle: Nota\nbudget: 1000\nstatus: Da fare\n---\n\nCorpo V1\n";
+        string v2 = "---\ntitle: Nota\nbudget: 2000\nstatus: Da fare\n---\n\nCorpo V1\n";
+        byte[] bytesV1 = new UTF8Encoding(false).GetBytes(v1);
+        byte[] bytesV2 = new UTF8Encoding(false).GetBytes(v2);
+        Assert.Equal(bytesV1.Length, bytesV2.Length);
+
+        File.WriteAllBytes(path, bytesV1);
+        DateTime fixedMtime = new(2027, 1, 2, 9, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(path, fixedMtime);
+
+        var ws = new SettleWorkspace(_tempDir, seedIfEmpty: false);
+        var firstLoad = ws.LoadNotesForFolders(headerOnly: true);
+        Assert.Single(firstLoad);
+        var staleNote = firstLoad[0];
+        Assert.NotNull(staleNote.DiskSnapshot);
+        Assert.Equal(1000m, staleNote.TypedProperties["budget"].NumberValue);
+
+        // Sovrascrittura esterna con stessa identica lunghezza in byte e stesso timestamp UTC.
+        File.WriteAllBytes(path, bytesV2);
+        File.SetLastWriteTimeUtc(path, fixedMtime);
+        string externalSha = Sha256Hex(path);
+
+        // 1. La scrittura basata sullo snapshot obsoleto deve essere bloccata.
+        Assert.Throws<ExternalNoteChangedException>(() =>
+            ws.SetNoteTypedProperty("same-len-mtime.md", "budget", PropertyValue.FromNumber(9999m), expectedSnapshot: staleNote.DiskSnapshot));
+        Assert.Equal(externalSha, Sha256Hex(path));
+
+        // 2. La cache dell'indice deve invalidare e restituire il nuovo valore esterno (2000, non 1000).
+        var secondLoad = ws.LoadNotesForFolders(headerOnly: true);
+        Assert.Single(secondLoad);
+        Assert.Equal(2000m, secondLoad[0].TypedProperties["budget"].NumberValue);
+        Assert.Equal(externalSha, secondLoad[0].DiskSnapshot!.Sha256);
+    }
+
+    [Fact]
+    public void OpenWorkspace_WithOnlySubfolderNotes_DoesNotGenerateSampleNotes()
+    {
+        string subDir = Path.Combine(_tempDir, "Progetti", "Q1");
+        Directory.CreateDirectory(subDir);
+        string nestedPath = Path.Combine(subDir, "unica.md");
+        File.WriteAllText(nestedPath, "---\ntitle: Unica Nota\nstatus: In corso\n---\n\nSolo sottocartella.\n", new UTF8Encoding(false));
+
+        string originalHash = Sha256Hex(nestedPath);
+        DateTime originalMtime = File.GetLastWriteTimeUtc(nestedPath);
+
+        // Apertura con default seedIfEmpty: true -> NON deve creare note di esempio nella root.
+        var ws = new SettleWorkspace(_tempDir);
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.md"));
+        Assert.Equal(originalHash, Sha256Hex(nestedPath));
+        Assert.Equal(originalMtime, File.GetLastWriteTimeUtc(nestedPath));
+
+        var headers = ws.LoadNotesForFolders(headerOnly: true);
+        Assert.Single(headers);
+        Assert.Equal("Progetti/Q1/unica.md", headers[0].RelativePath);
+    }
 }

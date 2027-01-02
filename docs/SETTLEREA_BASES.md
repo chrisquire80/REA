@@ -10,7 +10,7 @@ Evoluzione local-first di **SettleREA** ispirata a [Obsidian Bases](https://obsi
 
 ### Proprietà tipizzate (`SettleREA.Core/PropertyValue.cs`)
 Ogni chiave YAML del frontmatter è rappresentata come `PropertyValue` con tipo esplicito:
-- `Missing` (assente / `null` / `~` / vuoto non quotato) — **strettamente distinto da `0`, `false` e `""`**
+- **Proprietà tipizzate**: ogni chiave YAML è rappresentata come `PropertyValue` (`Missing`, `String`, `Number`, `Boolean`, `Date`, `List`, `Complex`), con `Missing` rigorosamente distinto da `0`, `false` e `""`. Le stringhe numeriche o con zeri iniziali (es. `"001"`) vengono sempre quotate in scrittura per evitare coercion da parte di parser YAML 1.1/1.2.
 - `String` (inclusi codici con zeri iniziali come `"00123"` e valori quotati)
 - `Number` (`decimal`, cultura invariante)
 - `Boolean` (`true` / `false`)
@@ -30,9 +30,15 @@ Ogni chiave YAML del frontmatter è rappresentata come `PropertyValue` con tipo 
 - **Patch singola proprietà** (`SetNoteTypedProperty`): la modifica da tabella editabile o spostamento Kanban altera esclusivamente lo span della proprietà interessata e ri-valida lo YAML risultante prima del commit.
 - **Sola lettura con avviso esplicito**: file con frontmatter non chiuso, YAML malformato, radice non-mapping, chiavi duplicate, merge key (`<<`) o anchor/alias (`&`/`*`) vengono aperti con `IsReadOnlyDueToFormat = true` e `FormatWarning` valorizzato (banner nell'Editor, modifica/salvataggio disabilitati, scrittura bloccata da `ReadOnlyNoteException`).
 
+### Indice incrementale con verifica SHA-256 completa (`SettleREA.Core/BaseNoteIndex.cs`)
+- Legge esclusivamente il blocco frontmatter (fino al delimiter di chiusura `---`).
+- Ogni cache hit è verificato su singolo handle OS tramite snapshot completo: **`Length` + `LastWriteUtc` + `SHA-256` dell'intero file + identità fisica NTFS (`VolumeSerialNumber`, `FileIndex`)**.
+- Anche una modifica esterna con **identica lunghezza in byte e identico timestamp UTC** invalida immediatamente la cache e blocca sovrascritture silenziose (`ExternalNoteChangedException`).
+- Ogni `MarkdownNote` restituito dall'indice include sempre un `NoteDiskSnapshot` reale per la protezione di edit tabella inline e spostamenti Kanban.
+
 ### Snapshot concorrenti, scrittura atomica e rollback (`SettleREA.Core/FileSafety.cs`)
-- `NoteDiskSnapshot`: registra `Length`, `LastWriteUtc`, `SHA-256` e identità fisica NTFS (`VolumeSerialNumber`, `FileIndex`).
-- Modifiche esterne concorrenti rispetto allo snapshot di apertura bloccano il salvataggio lanciando `ExternalNoteChangedException` (nessuna sovrascrittura silenziosa).
+- `NoteDiskSnapshot`: acquisito su singolo handle `FileStream` (`FileShare.ReadWrite | FileShare.Delete`) con `IncrementalHash` SHA-256 e `GetFileInformationByHandle`.
+- Verifica anticipata dello snapshot prima di controlli di scrittura o patch, così le modifiche esterne concorrenti lanciano sempre `ExternalNoteChangedException`.
 - `SafeAtomicFileWriter`: scrittura su file temporaneo `.tmp` con `FileOptions.WriteThrough` e `Flush(true)`, doppia verifica snapshot prima del commit, `File.Replace` con backup `.bak`, verifica dimensione post-scrittura e rollback automatico in caso di errore (conservando il `.bak` se il rollback dovesse fallire).
 - Preservati integralmente: blocco cancellazione AI/CLI/MCP (`allowHumanDelete: false`) e `GitCheckpointService`.
 
@@ -92,14 +98,14 @@ Il file `.base` originale viene aperto esclusivamente in lettura e **non viene m
 
 Workspace sintetici temporanei con 3 cartelle (`Progetti`, `Operazioni`, `Archivio`), frontmatter completo tipizzato e corpo Markdown ~2 KB per nota (`BaseNoteIndex` header-only vs lettura integrale):
 
-| Note | FullRead (integrale) | HeaderCold (`BaseNoteIndex`) | HeaderWarm (cache `(mtime, size)`) | Query AND/OR + Formule + Sort + KPI | Righe filtrate |
+| Note | FullRead (integrale + SHA-256) | HeaderCold (`BaseNoteIndex` parallelo) | HeaderWarm (cache verificata SHA-256) | Query AND/OR + Formule + Sort + KPI | Righe filtrate |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1.000** | 256 ms | 95 ms | 3 ms | 8 ms | 534 |
-| **10.000** | 2.885 ms | 1.095 ms | 34 ms | 115 ms | 5.334 |
+| **1.000** | 3.367 ms | 202 ms | 80 ms | 24 ms | 534 |
+| **10.000** | 10.235 ms | 1.094 ms | 489 ms | 246 ms | 5.334 |
 
-- **Riduzione lettura a freddo**: ~2,6×–2,7× più veloce rispetto al caricamento integrale del corpo Markdown.
-- **Refresh a caldo**: ~85× più veloce grazie alla cache incrementale per `(FullPath, LastWriteUtc, Length)`.
-- **Interattività**: query completa con filtri AND/OR, 3 formule calcolate, ordinamento multi-chiave e 4 KPI su 10.000 note completata in **115 ms**.
+- **Lettura a freddo**: ~9,4×–16,7× più veloce rispetto a `FullRead` integrale sequenziale (lettura *header-only* + verifica snapshot parallela con `ArrayPool<byte>`).
+- **Refresh a caldo verificato**: **489 ms** su 10.000 note (incluso calcolo **SHA-256** completo di ogni file su singolo handle OS), garantendo zero dati obsoleti anche con modifiche esterne a parità di lunghezza e timestamp.
+- **Interattività**: query completa con filtri AND/OR, 3 formule calcolate, ordinamento multi-chiave e 4 KPI su 10.000 note completata in **246 ms**.
 
 ---
 

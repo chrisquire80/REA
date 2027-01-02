@@ -231,6 +231,12 @@ public sealed class SettleWorkspace
             : SlugifyFileName(cleanTitle) + ".md";
 
         string fullPath = ResolveSafePathOrThrow(fileName);
+        if (File.Exists(fullPath) && expectedSnapshot is not null && !forceOverwrite)
+        {
+            if (!expectedSnapshot.MatchesDisk(fullPath))
+                throw new ExternalNoteChangedException(fullPath);
+        }
+
         byte[]? existingBytes = File.Exists(fullPath) ? File.ReadAllBytes(fullPath) : null;
 
         var editedTyped = new Dictionary<string, PropertyValue>(StringComparer.OrdinalIgnoreCase);
@@ -319,10 +325,16 @@ public sealed class SettleWorkspace
         var note = GetNote(fileNameOrRelativeOrTitle);
         if (note is null) return null;
 
+        var snapshotToVerify = expectedSnapshot ?? note.DiskSnapshot;
+        if (File.Exists(note.FullPath) && snapshotToVerify is not null && !forceOverwrite)
+        {
+            if (!snapshotToVerify.MatchesDisk(note.FullPath))
+                throw new ExternalNoteChangedException(note.FullPath);
+        }
+
         if (note.IsReadOnlyDueToFormat)
             throw new ReadOnlyNoteException(note.FullPath, note.FormatWarning ?? "Formato YAML non modificabile senza perdita.");
 
-        var snapshotToVerify = expectedSnapshot ?? note.DiskSnapshot;
         byte[] originalBytes = File.ReadAllBytes(note.FullPath);
         byte[] patchedBytes = FrontmatterCodec.PatchSingleProperty(originalBytes, key.Trim(), value, note.FullPath);
 
