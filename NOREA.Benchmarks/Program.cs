@@ -9,6 +9,12 @@ if (args.Length > 0 && args[0].Equals("everything", StringComparison.OrdinalIgno
     return;
 }
 
+if (args.Length > 0 && args[0].Equals("everything-content", StringComparison.OrdinalIgnoreCase))
+{
+    Environment.ExitCode = RunEverythingContentBenchmark(args.Skip(1).ToArray());
+    return;
+}
+
 int[] sizesMb = args.Length > 0
     ? args[0].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
         .Select(value => int.Parse(value, System.Globalization.CultureInfo.InvariantCulture))
@@ -137,6 +143,129 @@ static int RunEverythingBenchmark(string[] benchmarkArgs)
         return 2;
     }
     return 0;
+}
+
+static int RunEverythingContentBenchmark(string[] benchmarkArgs)
+{
+    int requestedFiles = benchmarkArgs.Length > 0
+        ? int.Parse(benchmarkArgs[0], System.Globalization.CultureInfo.InvariantCulture)
+        : 10_000;
+    int queryIterations = benchmarkArgs.Length > 1
+        ? int.Parse(benchmarkArgs[1], System.Globalization.CultureInfo.InvariantCulture)
+        : 20;
+
+    const int filesPerDir = 250;
+    int dirs = Math.Max(1, requestedFiles / filesPerDir);
+    int actualFiles = dirs * filesPerDir;
+
+    string tempRoot = Path.Combine(Path.GetTempPath(), $"norea-ev-content-bench-{Guid.NewGuid():N}");
+    string corpusDir = Path.Combine(tempRoot, "corpus");
+    string settingsPath = Path.Combine(tempRoot, "settings.json");
+    string nameCachePath = Path.Combine(tempRoot, "index.json");
+    string contentDbPath = Path.Combine(tempRoot, "content-index.db");
+    Directory.CreateDirectory(corpusDir);
+
+    string? prevSettings = Environment.GetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH");
+    string? prevCache = Environment.GetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH");
+    string? prevContent = Environment.GetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH");
+    Environment.SetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH", settingsPath);
+    Environment.SetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH", nameCachePath);
+    Environment.SetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH", contentDbPath);
+
+    try
+    {
+        for (int d = 0; d < dirs; d++)
+        {
+            string dir = Path.Combine(corpusDir, $"sec_{d:D4}");
+            Directory.CreateDirectory(dir);
+            for (int f = 0; f < filesPerDir; f++)
+            {
+                int idx = d * filesPerDir + f;
+                string ext = (idx % 3 == 0) ? ".md" : ".txt";
+                string special = (idx % 50 == 0) ? " clausola rinnovo prioritaria" : "";
+                string accent = (idx % 20 == 0) ? " attività amministrativa città di Milano perché è urgente." : "";
+                File.WriteAllText(
+                    Path.Combine(dir, $"doc_{idx:D6}{ext}"),
+                    $"Documento sintetico numero {idx}. Riepilogo operativo Trimestre {(idx % 4) + 1}.{special}{accent}\nDettagli aggiuntivi standard per verifica ricerca full-text locale.",
+                    new UTF8Encoding(false));
+            }
+        }
+
+        var settings = new EverythingSettings
+        {
+            IndexedRoots = [corpusDir],
+            ContentIndexedRoots = [corpusDir],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+
+        // Baseline: FileIndexService (nome)
+        using var nameIdx = new FileIndexService();
+        var swName = Stopwatch.StartNew();
+        int nameCount = nameIdx.RebuildIndexAsync(settings).GetAwaiter().GetResult();
+        swName.Stop();
+        nameIdx.SaveCache();
+        long nameCacheBytes = File.Exists(nameCachePath) ? new FileInfo(nameCachePath).Length : 0;
+
+        var nameQueryTimes = new double[queryIterations];
+        for (int i = 0; i < queryIterations; i++)
+        {
+            var qsw = Stopwatch.StartNew();
+            _ = nameIdx.Search("doc_0005 ext:txt");
+            qsw.Stop();
+            nameQueryTimes[i] = qsw.Elapsed.TotalMilliseconds;
+        }
+        Array.Sort(nameQueryTimes);
+        double nameP95 = nameQueryTimes[(int)Math.Min(queryIterations - 1, Math.Ceiling(queryIterations * 0.95) - 1)];
+        long nameRamMb = Process.GetCurrentProcess().PeakWorkingSet64 / (1024 * 1024);
+
+        // Candidato: ContentIndexService (SQLite FTS5)
+        using var contentIdx = new ContentIndexService(contentDbPath);
+        var swContent = Stopwatch.StartNew();
+        var contentStatus = contentIdx.RebuildOrUpdateAsync(settings).GetAwaiter().GetResult();
+        swContent.Stop();
+
+        var contentQueryTimes = new double[queryIterations];
+        int lastHits = 0;
+        for (int i = 0; i < queryIterations; i++)
+        {
+            var qsw = Stopwatch.StartNew();
+            var hits = contentIdx.Search(i % 2 == 0 ? "\"clausola rinnovo\"" : "attivita citta", new ContentSearchOptions(MaxResults: 200));
+            qsw.Stop();
+            lastHits = hits.Count;
+            contentQueryTimes[i] = qsw.Elapsed.TotalMilliseconds;
+        }
+        Array.Sort(contentQueryTimes);
+        double contentP95 = contentQueryTimes[(int)Math.Min(queryIterations - 1, Math.Ceiling(queryIterations * 0.95) - 1)];
+
+        // Latenza aggiornamento incrementale singolo file
+        string targetUpdate = Path.Combine(corpusDir, "sec_0000", "doc_000000.md");
+        File.WriteAllText(targetUpdate, "Aggiornamento incrementale con nuova parola chiave univoca_bench_77.");
+        var swUpd = Stopwatch.StartNew();
+        contentIdx.ApplySingleFileUpdate(targetUpdate, settings);
+        swUpd.Stop();
+        var updHit = contentIdx.Search("univoca_bench_77");
+        long totalRamMb = Process.GetCurrentProcess().PeakWorkingSet64 / (1024 * 1024);
+
+        Console.WriteLine($"CORPUS={actualFiles} files (NameIndexed={nameCount}, ContentIndexed={contentStatus.IndexedFiles}, Incomplete={contentStatus.IsIncomplete})");
+        Console.WriteLine($"BASELINE_NAME: IndexMs={swName.ElapsedMilliseconds} | QueryP95Ms={nameP95:F2} | CacheMB={nameCacheBytes / (1024d * 1024d):F2} | PeakWsMB={nameRamMb}");
+        Console.WriteLine($"CONTENT_FTS5:  IndexMs={swContent.ElapsedMilliseconds} | QueryP95Ms={contentP95:F2} | SingleUpdateMs={swUpd.Elapsed.TotalMilliseconds:F2} | DbMB={contentStatus.IndexSizeBytes / (1024d * 1024d):F2} | PeakWsMB={totalRamMb} | Hits={lastHits} | UpdateHit={updHit.Count}");
+        return 0;
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH", prevSettings);
+        Environment.SetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH", prevCache);
+        Environment.SetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH", prevContent);
+        if (Directory.Exists(tempRoot))
+        {
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                try { Directory.Delete(tempRoot, recursive: true); break; }
+                catch { Thread.Sleep(150 * (attempt + 1)); }
+            }
+        }
+    }
 }
 
 static void Report(int sizeMb, string operationName, Action operation, int iterations)
