@@ -54,11 +54,21 @@ public sealed class EverythingSettings
     public bool WatchFileSystem { get; set; } = true;
     public bool IncludeHidden { get; set; } = false;
 
+    public static readonly IReadOnlyList<string> SupportedContentExtensions = [".txt", ".md", ".pdf", ".docx"];
+
     // Ricerca nel contenuto (SQLite FTS5): disattivata e con cartelle vuote di default.
+    // PDF e DOCX restano disabilitati di default anche sui profili migrati.
     public bool ContentIndexingEnabled { get; set; } = false;
     public List<string> ContentIndexedRoots { get; set; } = [];
     public List<string> ContentExtensions { get; set; } = [".txt", ".md"];
     public long ContentMaxFileBytes { get; set; } = 2L * 1024 * 1024;
+    public long ContentMaxRichFileBytes { get; set; } = 20L * 1024 * 1024;
+    public int ContentMaxPdfPages { get; set; } = 200;
+    public long ContentMaxDocxXmlBytes { get; set; } = 32L * 1024 * 1024;
+    public int ContentMaxExtractedTextBytes { get; set; } = 2 * 1024 * 1024;
+    public int ContentExtractionTimeoutSeconds { get; set; } = 15;
+    public int ContentMaxWorkers { get; set; } = 2;
+    public long ContentWorkerMaxMemoryBytes { get; set; } = 384L * 1024 * 1024;
     public long ContentMaxIndexBytes { get; set; } = 256L * 1024 * 1024;
 
     public static string SettingsPath
@@ -109,10 +119,24 @@ public sealed class EverythingSettings
                         loaded.IndexedRoots = GetDefaultRoots();
 
                     // ContentIndexedRoots resta intenzionalmente VUOTO finché l'utente non seleziona cartelle esplicite.
+                    // ContentExtensions non attiva mai PDF/DOCX sui profili migrati e rispetta un eventuale [] esplicito.
                     loaded.ContentIndexedRoots = NormalizeRoots(loaded.ContentIndexedRoots);
-                    loaded.ContentExtensions = NormalizeExtensions(loaded.ContentExtensions);
+                    loaded.ContentExtensions = NormalizeExtensions(loaded.ContentExtensions, fallbackToDefaultWhenNull: true);
                     if (loaded.ContentMaxFileBytes < 1024)
                         loaded.ContentMaxFileBytes = 2L * 1024 * 1024;
+                    if (loaded.ContentMaxRichFileBytes < 1024)
+                        loaded.ContentMaxRichFileBytes = 20L * 1024 * 1024;
+                    if (loaded.ContentMaxPdfPages < 1)
+                        loaded.ContentMaxPdfPages = 200;
+                    if (loaded.ContentMaxDocxXmlBytes < 64L * 1024)
+                        loaded.ContentMaxDocxXmlBytes = 32L * 1024 * 1024;
+                    if (loaded.ContentMaxExtractedTextBytes < 1024)
+                        loaded.ContentMaxExtractedTextBytes = 2 * 1024 * 1024;
+                    if (loaded.ContentExtractionTimeoutSeconds < 1)
+                        loaded.ContentExtractionTimeoutSeconds = 15;
+                    loaded.ContentMaxWorkers = Math.Clamp(loaded.ContentMaxWorkers, 1, 2);
+                    if (loaded.ContentWorkerMaxMemoryBytes < 64L * 1024 * 1024)
+                        loaded.ContentWorkerMaxMemoryBytes = 384L * 1024 * 1024;
                     if (loaded.ContentMaxIndexBytes < 64L * 1024)
                         loaded.ContentMaxIndexBytes = 256L * 1024 * 1024;
                     return loaded;
@@ -179,22 +203,39 @@ public sealed class EverythingSettings
         return result;
     }
 
-    public static List<string> NormalizeExtensions(IEnumerable<string>? extensions)
+    public bool HasContentExtension(string extension)
     {
+        if (string.IsNullOrWhiteSpace(extension)) return false;
+        string norm = extension.Trim().ToLowerInvariant();
+        if (!norm.StartsWith('.')) norm = "." + norm;
+        return ContentExtensions.Contains(norm, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public long GetMaxFileBytesForExtension(string extension)
+    {
+        string norm = (extension ?? "").Trim().ToLowerInvariant();
+        if (!norm.StartsWith('.') && norm.Length > 0) norm = "." + norm;
+        return norm is ".pdf" or ".docx"
+            ? Math.Max(1024L, ContentMaxRichFileBytes)
+            : Math.Max(1024L, ContentMaxFileBytes);
+    }
+
+    public static List<string> NormalizeExtensions(IEnumerable<string>? extensions, bool fallbackToDefaultWhenNull = true)
+    {
+        if (extensions is null)
+            return fallbackToDefaultWhenNull ? [".txt", ".md"] : [];
+
         var result = new List<string>();
-        if (extensions is not null)
+        foreach (string raw in extensions)
         {
-            foreach (string raw in extensions)
-            {
-                if (string.IsNullOrWhiteSpace(raw)) continue;
-                string ext = raw.Trim().ToLowerInvariant();
-                if (!ext.StartsWith('.')) ext = "." + ext;
-                if (!result.Contains(ext, StringComparer.OrdinalIgnoreCase))
-                    result.Add(ext);
-            }
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string ext = raw.Trim().ToLowerInvariant();
+            if (!ext.StartsWith('.')) ext = "." + ext;
+            if (!SupportedContentExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
+                continue;
+            if (!result.Contains(ext, StringComparer.OrdinalIgnoreCase))
+                result.Add(ext);
         }
-        if (result.Count == 0)
-            result.AddRange([".txt", ".md"]);
         return result;
     }
 }

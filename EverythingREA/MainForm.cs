@@ -51,11 +51,14 @@ public sealed class MainForm : Form
     private bool _isSearching;
     private bool _syncingContentCombos;
     private int _searchGeneration;
+    private int _previewGeneration;
 
     private CancellationTokenSource? _indexCts;
     private CancellationTokenSource? _contentIndexCts;
     private CancellationTokenSource? _searchCts;
+    private CancellationTokenSource? _previewCts;
     private Task? _activeSearchTask;
+    private Task? _activePreviewTask;
     private FileIndexEntry? _selectedEntry;
     private ContentSearchResult? _selectedContentResult;
 
@@ -88,7 +91,7 @@ public sealed class MainForm : Form
     // Filter card
     private readonly NoreaCardPanel _filterCard = new() { CornerRadius = 10 };
     private readonly NoreaFluentButton _btnModeName = new() { Kind = NoreaButtonKind.Pill, Text = "Nome", IsActive = true, AccessibleName = "Modalità ricerca per nome (Alt+1)" };
-    private readonly NoreaFluentButton _btnModeContent = new() { Kind = NoreaButtonKind.Pill, Text = "Contenuto", IsActive = false, AccessibleName = "Modalità ricerca nel contenuto TXT/MD (Alt+2)" };
+    private readonly NoreaFluentButton _btnModeContent = new() { Kind = NoreaButtonKind.Pill, Text = "Contenuto", IsActive = false, AccessibleName = "Modalità ricerca nel contenuto TXT/MD/PDF/DOCX (Alt+2)" };
     private readonly Panel _modeSeparator = new();
     private readonly Dictionary<QuickCategory, NoreaFluentButton> _categoryButtons = [];
     private readonly NoreaFluentButton _btnMatchCase = new() { Kind = NoreaButtonKind.Secondary, Text = "Maiuscole", AccessibleName = "Distinzione maiuscole e minuscole" };
@@ -188,6 +191,7 @@ public sealed class MainForm : Form
     internal ComboBox ContentFolderCombo => _contentFolderCombo;
     internal ComboBox ContentTypeCombo => _contentTypeCombo;
     internal bool IsContentIndexing => _isContentIndexing;
+    internal Task? ActivePreviewTask => _activePreviewTask;
     internal NoreaFluentButton PreviewToggleButton => _btnPreview;
     internal ListView ResultsListView => _listView;
 
@@ -435,7 +439,7 @@ public sealed class MainForm : Form
         _lblContentType.Font = _metaFont;
         _contentFolderCombo.Font = _metaFont;
         _contentTypeCombo.Font = _metaFont;
-        _contentTypeCombo.Items.AddRange(["Tutti (TXT, MD)", ".txt", ".md"]);
+        _contentTypeCombo.Items.AddRange(["Tutti i tipi", ".txt", ".md", ".pdf", ".docx"]);
         _contentTypeCombo.SelectedIndex = 0;
         _contentFolderCombo.SelectedIndexChanged += (_, _) =>
         {
@@ -658,7 +662,7 @@ public sealed class MainForm : Form
                 && _selectedContentResult is { MatchedTerms.Count: > 0 } activeHit
                 && File.Exists(activeHit.Entry.FullPath))
             {
-                RenderHighlightedContentPreview(activeHit.Entry.FullPath, activeHit.MatchedTerms);
+                _ = RenderHighlightedContentPreviewAsync(activeHit.Entry.FullPath, activeHit.MatchedTerms, activeHit.MatchLocation);
             }
             else
             {
@@ -880,7 +884,8 @@ public sealed class MainForm : Form
 
         if (mode == SearchMode.Content)
         {
-            _searchBox.PlaceholderText = "Cerca parole o \"frasi esatte\" nel contenuto (TXT, MD)...";
+            string activeFmts = FormatActiveExtensionsLabel();
+            _searchBox.PlaceholderText = $"Cerca parole o \"frasi esatte\" nel contenuto ({activeFmts})...";
             _listView.Columns[1].Text = "Estratto";
             SyncContentFilterCombos();
             UpdateContentStatusText(_contentIndexService.CurrentStatus);
@@ -916,26 +921,49 @@ public sealed class MainForm : Form
         }
     }
 
+    private string FormatActiveExtensionsLabel()
+    {
+        if (_settings.ContentExtensions.Count == 0)
+            return "nessun formato attivo";
+        return string.Join(", ", _settings.ContentExtensions.Select(e => e.TrimStart('.').ToUpperInvariant()));
+    }
+
     private void UpdateContentStatusText(ContentIndexStatus status)
     {
         if (_settings.ContentIndexedRoots.Count == 0 && status.IndexedFiles == 0)
         {
-            _statusLabel.Text = "Nessuna cartella contenuto selezionata. Clicca «Cartelle...» per scegliere quali documenti TXT/MD indicizzare.";
+            _statusLabel.Text = "Nessuna cartella contenuto selezionata. Clicca «Cartelle...» per scegliere cartelle e formati (TXT, MD, PDF, DOCX).";
+            return;
+        }
+        if (_settings.ContentExtensions.Count == 0)
+        {
+            _statusLabel.Text = "Nessun formato contenuto abilitato. Apri «Cartelle...» per selezionare TXT, MD, PDF o DOCX.";
             return;
         }
 
+        string fmts = FormatActiveExtensionsLabel();
         string baseText = status.State switch
         {
-            ContentIndexState.Indexing => $"Indicizzazione contenuto: {status.IndexedFiles:N0} file…",
+            ContentIndexState.Indexing => $"Indicizzazione contenuto ({fmts}): {status.IndexedFiles:N0} file…",
             ContentIndexState.Paused => $"Indicizzazione contenuto in pausa ({status.IndexedFiles:N0} file).",
             ContentIndexState.Cancelled => $"Indicizzazione interrotta ({status.IndexedFiles:N0} file — risultati parziali).",
             ContentIndexState.Error => $"Errore indice contenuto: {status.ErrorMessage}",
-            _ => $"Indice contenuto: {status.IndexedFiles:N0} file TXT/MD · {SearchSession.FormatSize(status.IndexSizeBytes)}"
+            _ => $"Indice contenuto ({fmts}): {status.IndexedFiles:N0} file · {SearchSession.FormatSize(status.IndexSizeBytes)}"
         };
         if (status.SkippedTooLarge > 0 && status.State != ContentIndexState.Error)
-            baseText += $" · {status.SkippedTooLarge} file > limite saltati";
+            baseText += $" · {status.SkippedTooLarge} troppo grandi";
+        if (status.SkippedNoText > 0 && status.State != ContentIndexState.Error)
+            baseText += $" · {status.SkippedNoText} senza testo";
+        if (status.SkippedEncrypted > 0 && status.State != ContentIndexState.Error)
+            baseText += $" · {status.SkippedEncrypted} cifrati";
+        if (status.SkippedCorrupted > 0 && status.State != ContentIndexState.Error)
+            baseText += $" · {status.SkippedCorrupted} corrotti";
+        if (status.SkippedTimeout > 0 && status.State != ContentIndexState.Error)
+            baseText += $" · {status.SkippedTimeout} timeout";
+        if (status.SkippedWorkerErrors > 0 && status.State != ContentIndexState.Error)
+            baseText += $" · {status.SkippedWorkerErrors} errori worker";
         if (status.IsIncomplete && !string.IsNullOrWhiteSpace(status.IncompleteReason) && status.State != ContentIndexState.Error)
-            baseText += $" · ⚠ {status.IncompleteReason}";
+            baseText += $" · ⚠ Indice incompleto ({status.IncompleteReason})";
         _statusLabel.Text = baseText;
     }
 
@@ -1171,6 +1199,7 @@ public sealed class MainForm : Form
         SafeCancel(ref _indexCts);
         SafeCancel(ref _contentIndexCts);
         SafeCancel(ref _searchCts);
+        SafeCancel(ref _previewCts);
         _contentIndexService.Resume();
         _isSearching = false;
         _btnCancelSearch.Visible = false;
@@ -1213,6 +1242,8 @@ public sealed class MainForm : Form
         {
             1 => ".txt",
             2 => ".md",
+            3 => ".pdf",
+            4 => ".docx",
             _ => null
         };
         var contentOptions = new ContentSearchOptions(contentFolder, contentExt, 500);
@@ -1437,9 +1468,17 @@ public sealed class MainForm : Form
     private ListViewItem BuildListViewItem(int index, FileIndexEntry entry)
     {
         string name = entry.IsDirectory ? $"▸ {entry.Name}" : entry.Name;
-        string secondCol = _searchMode == SearchMode.Content && index >= 0 && index < _contentResults.Count
-            ? _contentResults[index].Snippet.Replace("\r", " ").Replace("\n", " ")
-            : entry.Directory;
+        string secondCol;
+        if (_searchMode == SearchMode.Content && index >= 0 && index < _contentResults.Count)
+        {
+            var hit = _contentResults[index];
+            string rawSnip = hit.Snippet.Replace("\r", " ").Replace("\n", " ");
+            secondCol = string.IsNullOrWhiteSpace(hit.MatchLocation) ? rawSnip : $"[{hit.MatchLocation}] {rawSnip}";
+        }
+        else
+        {
+            secondCol = entry.Directory;
+        }
         string sizeText = entry.IsDirectory ? "<DIR>" : SearchSession.FormatSize(entry.SizeBytes);
         string dateText = entry.ModifiedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
         string typeText = entry.IsDirectory ? "Cartella" : (string.IsNullOrEmpty(entry.Extension) ? "File" : entry.Extension.TrimStart('.').ToUpperInvariant());
@@ -1534,32 +1573,36 @@ public sealed class MainForm : Form
         {
             if (entry.IsDirectory)
             {
+                SafeCancel(ref _previewCts);
                 _previewText.Text = "Cartella indicizzata.\r\nPremi Invio o doppio clic per aprirla.";
             }
             else if (PreviewImageExtensions.Contains(entry.Extension) && entry.SizeBytes <= MaxPreviewImageBytes && File.Exists(entry.FullPath))
             {
+                SafeCancel(ref _previewCts);
                 using var fs = File.OpenRead(entry.FullPath);
                 _previewImage.Image = Image.FromStream(fs);
                 _previewImage.Visible = true;
                 _previewText.Text = "[Anteprima immagine]";
             }
+            else if (_searchMode == SearchMode.Content
+                && _selectedContentResult is { MatchedTerms.Count: > 0 } contentHit
+                && EverythingSettings.SupportedContentExtensions.Contains(entry.Extension, StringComparer.OrdinalIgnoreCase)
+                && File.Exists(entry.FullPath))
+            {
+                _ = RenderHighlightedContentPreviewAsync(entry.FullPath, contentHit.MatchedTerms, contentHit.MatchLocation);
+            }
             else if (PreviewTextExtensions.Contains(entry.Extension) && File.Exists(entry.FullPath))
             {
-                if (_searchMode == SearchMode.Content && _selectedContentResult is { MatchedTerms.Count: > 0 } contentHit)
-                {
-                    RenderHighlightedContentPreview(entry.FullPath, contentHit.MatchedTerms);
-                }
-                else
-                {
-                    using var fs = new FileStream(entry.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    byte[] buffer = new byte[Math.Min(MaxPreviewTextBytes, (int)Math.Min(fs.Length, MaxPreviewTextBytes))];
-                    int read = fs.Read(buffer, 0, buffer.Length);
-                    _previewText.Text = ContentIndexService.DecodeTextPreservingUnicode(buffer.AsSpan(0, read)).Replace("\n", "\r\n").Replace("\r\r\n", "\r\n");
-                    ResetPreviewTextStyle();
-                }
+                SafeCancel(ref _previewCts);
+                using var fs = new FileStream(entry.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                byte[] buffer = new byte[Math.Min(MaxPreviewTextBytes, (int)Math.Min(fs.Length, MaxPreviewTextBytes))];
+                int read = fs.Read(buffer, 0, buffer.Length);
+                _previewText.Text = ContentIndexService.DecodeTextPreservingUnicode(buffer.AsSpan(0, read)).Replace("\n", "\r\n").Replace("\r\r\n", "\r\n");
+                ResetPreviewTextStyle();
             }
             else
             {
+                SafeCancel(ref _previewCts);
                 _previewText.Text = "[File binario — usa Apri o Cartella]";
             }
         }
@@ -1580,80 +1623,112 @@ public sealed class MainForm : Form
         _previewText.Select(0, 0);
     }
 
-    private void RenderHighlightedContentPreview(string fullPath, IReadOnlyList<string> terms)
+    private Task RenderHighlightedContentPreviewAsync(string fullPath, IReadOnlyList<string> terms, string? initialLocation)
     {
-        var filter = new ContentPathFilter(_settings);
-        FileStream? fs;
-        string? skipReason;
-        try
-        {
-            if (!filter.TryOpenVerifiedReadStream(fullPath, out fs, out skipReason) || fs is null)
-            {
-                _previewText.Text = $"Anteprima bloccata: percorso fuori dal perimetro autorizzato o collegamento/junction non consentito ({skipReason ?? "non autorizzato"}).";
-                ResetPreviewTextStyle();
-                return;
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            _previewText.Text = $"Impossibile leggere l'anteprima (file bloccato o accesso negato): {ex.Message}";
-            ResetPreviewTextStyle();
-            return;
-        }
+        SafeCancel(ref _previewCts);
+        int gen = Interlocked.Increment(ref _previewGeneration);
+        var cts = new CancellationTokenSource();
+        _previewCts = cts;
+        var token = cts.Token;
 
-        ContentPreviewSlice slice;
-        using (fs)
-        {
-            slice = ContentIndexService.BuildPreviewFromStream(fs, _settings.ContentMaxFileBytes, terms);
-        }
-
-        string fullText = slice.Text;
-        _previewText.Text = fullText;
+        _previewText.Text = Path.GetExtension(fullPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+            || Path.GetExtension(fullPath).Equals(".docx", StringComparison.OrdinalIgnoreCase)
+            ? "Estrazione anteprima testuale isolata in corso…"
+            : "Caricamento anteprima…";
         ResetPreviewTextStyle();
 
-        var compareInfo = System.Globalization.CultureInfo.InvariantCulture.CompareInfo;
-        const System.Globalization.CompareOptions opts = System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.IgnoreNonSpace;
-        Color hlBg = _palette.IsDark ? Color.FromArgb(160, 110, 22) : Color.FromArgb(255, 224, 130);
-        Color hlFg = _palette.IsDark ? Color.White : Color.FromArgb(20, 20, 20);
-        using var boldFont = new Font(_monoFont, FontStyle.Bold);
+        var task = RunPreviewCoreAsync(gen, fullPath, terms, initialLocation, cts, token);
+        _activePreviewTask = task;
+        return task;
+    }
 
-        int firstHit = -1;
-        int totalHits = 0;
-        foreach (string term in terms.Where(t => !string.IsNullOrWhiteSpace(t)).OrderByDescending(t => t.Length))
+    private async Task RunPreviewCoreAsync(
+        int gen,
+        string fullPath,
+        IReadOnlyList<string> terms,
+        string? initialLocation,
+        CancellationTokenSource cts,
+        CancellationToken token)
+    {
+        try
         {
-            int idx = 0;
-            while (idx < fullText.Length)
+            var (ok, slice, err) = await Task.Run(
+                () => _contentIndexService.BuildPreviewForVerifiedFileAsync(fullPath, _settings, terms, token),
+                token).ConfigureAwait(false);
+
+            await RunOnUiAsync(() =>
             {
-                int found = compareInfo.IndexOf(fullText, term, idx, opts);
-                if (found < 0) break;
-                int len = Math.Min(term.Length, fullText.Length - found);
-                _previewText.Select(found, len);
-                _previewText.SelectionBackColor = hlBg;
-                _previewText.SelectionColor = hlFg;
-                _previewText.SelectionFont = boldFont;
-                if (firstHit < 0 || found < firstHit) firstHit = found;
-                totalHits++;
-                idx = found + Math.Max(1, len);
-            }
-        }
+                if (gen != _previewGeneration || token.IsCancellationRequested || IsDisposed)
+                    return;
 
-        if (firstHit >= 0)
-        {
-            _previewText.Select(firstHit, 0);
-            _previewText.ScrollToCaret();
-        }
-        else
-        {
-            _previewText.Select(0, 0);
-        }
+                if (!ok || slice is null)
+                {
+                    _previewText.Text = err ?? "Anteprima non disponibile.";
+                    ResetPreviewTextStyle();
+                    return;
+                }
 
-        if (totalHits > 0)
+                string fullText = slice.Text;
+                _previewText.Text = fullText;
+                ResetPreviewTextStyle();
+
+                var compareInfo = System.Globalization.CultureInfo.InvariantCulture.CompareInfo;
+                const System.Globalization.CompareOptions opts = System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.IgnoreNonSpace;
+                Color hlBg = _palette.IsDark ? Color.FromArgb(160, 110, 22) : Color.FromArgb(255, 224, 130);
+                Color hlFg = _palette.IsDark ? Color.White : Color.FromArgb(20, 20, 20);
+                using var boldFont = new Font(_monoFont, FontStyle.Bold);
+
+                int firstHit = -1;
+                int totalHits = 0;
+                foreach (string term in terms.Where(t => !string.IsNullOrWhiteSpace(t)).OrderByDescending(t => t.Length))
+                {
+                    int idx = 0;
+                    while (idx < fullText.Length)
+                    {
+                        int found = compareInfo.IndexOf(fullText, term, idx, opts);
+                        if (found < 0) break;
+                        int len = Math.Min(term.Length, fullText.Length - found);
+                        _previewText.Select(found, len);
+                        _previewText.SelectionBackColor = hlBg;
+                        _previewText.SelectionColor = hlFg;
+                        _previewText.SelectionFont = boldFont;
+                        if (firstHit < 0 || found < firstHit) firstHit = found;
+                        totalHits++;
+                        idx = found + Math.Max(1, len);
+                    }
+                }
+
+                if (firstHit >= 0)
+                {
+                    _previewText.Select(firstHit, 0);
+                    _previewText.ScrollToCaret();
+                }
+                else
+                {
+                    _previewText.Select(0, 0);
+                }
+
+                const string marker = "\nCorrispondenze evidenziate:";
+                int existing = _previewMeta.Text.IndexOf(marker, StringComparison.Ordinal);
+                string baseMeta = existing >= 0 ? _previewMeta.Text[..existing] : _previewMeta.Text;
+                string? loc = !string.IsNullOrWhiteSpace(slice.MatchLocation) ? slice.MatchLocation : initialLocation;
+                string locPart = string.IsNullOrWhiteSpace(loc) ? "" : $"\nPosizione: {loc}";
+                string windowNote = slice.IsWindowed ? $" (finestra su {slice.TotalDocumentChars:N0} caratteri)" : "";
+                if (totalHits > 0)
+                    _previewMeta.Text = $"{baseMeta}{marker} {totalHits}{windowNote}{locPart}";
+                else if (!string.IsNullOrWhiteSpace(loc))
+                    _previewMeta.Text = $"{baseMeta}{locPart}";
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        finally
         {
-            const string marker = "\nCorrispondenze evidenziate:";
-            int existing = _previewMeta.Text.IndexOf(marker, StringComparison.Ordinal);
-            string baseMeta = existing >= 0 ? _previewMeta.Text[..existing] : _previewMeta.Text;
-            string windowNote = slice.IsWindowed ? $" (finestra su {slice.TotalDocumentChars:N0} caratteri)" : "";
-            _previewMeta.Text = $"{baseMeta}{marker} {totalHits}{windowNote}";
+            await RunOnUiAsync(() =>
+            {
+                if (ReferenceEquals(_previewCts, cts))
+                    _previewCts = null;
+            }).ConfigureAwait(false);
+            cts.Dispose();
         }
     }
 
@@ -1768,13 +1843,13 @@ public sealed class MainForm : Form
         tabName.Controls.AddRange([lblRoots, rootsCard, lblExcl, exclCard, chkWatch, chkHidden, btnAddFolder]);
 
         // Tab 2: Contenuto (SQLite FTS5)
-        var tabContent = new TabPage("Contenuto (TXT/MD)") { BackColor = _palette.Bg, ForeColor = _palette.TextPrimary };
+        var tabContent = new TabPage("Contenuto (TXT/MD/PDF/DOCX)") { BackColor = _palette.Bg, ForeColor = _palette.TextPrimary };
         var lblContentInfo = new Label { Text = "Cartelle da indicizzare per contenuto (vuote di default — locale, SQLite FTS5):", Location = new Point((int)(12 * s), (int)(12 * s)), AutoSize = true, ForeColor = _palette.TextSecondary, BackColor = _palette.Bg };
-        var contentRootsCard = new NoreaCardPanel { CornerRadius = 6, FillColor = _palette.InputBg, BorderColor = _palette.BorderStrong, Bounds = new Rectangle((int)(12 * s), (int)(36 * s), (int)(596 * s), (int)(148 * s)) };
+        var contentRootsCard = new NoreaCardPanel { CornerRadius = 6, FillColor = _palette.InputBg, BorderColor = _palette.BorderStrong, Bounds = new Rectangle((int)(12 * s), (int)(34 * s), (int)(596 * s), (int)(110 * s)) };
         var txtContentRoots = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, Font = _monoFont, BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary, Text = string.Join(Environment.NewLine, _settings.ContentIndexedRoots), AccessibleName = "Cartelle indicizzate per contenuto", Bounds = new Rectangle((int)(8 * s), (int)(8 * s), contentRootsCard.Width - (int)(16 * s), contentRootsCard.Height - (int)(16 * s)) };
         contentRootsCard.Controls.Add(txtContentRoots);
 
-        var btnAddContentFolder = new NoreaFluentButton { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Aggiungi cartella...", Font = _btnFont, Bounds = new Rectangle((int)(12 * s), (int)(194 * s), (int)(150 * s), (int)(30 * s)) };
+        var btnAddContentFolder = new NoreaFluentButton { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Aggiungi cartella...", Font = _btnFont, Bounds = new Rectangle((int)(12 * s), (int)(152 * s), (int)(150 * s), (int)(30 * s)) };
         btnAddContentFolder.ApplyPalette(_palette);
         btnAddContentFolder.Clicked += (_, _) =>
         {
@@ -1783,13 +1858,23 @@ public sealed class MainForm : Form
                 txtContentRoots.AppendText((txtContentRoots.TextLength > 0 ? Environment.NewLine : "") + fbd.SelectedPath);
         };
 
-        var btnClearContent = new NoreaFluentButton { Kind = NoreaButtonKind.Danger, IconGlyph = "close", Text = "Svuota indice", Font = _btnFont, Bounds = new Rectangle((int)(478 * s), (int)(194 * s), (int)(130 * s), (int)(30 * s)) };
+        var btnClearContent = new NoreaFluentButton { Kind = NoreaButtonKind.Danger, IconGlyph = "close", Text = "Svuota indice", Font = _btnFont, Bounds = new Rectangle((int)(478 * s), (int)(152 * s), (int)(130 * s), (int)(30 * s)) };
         btnClearContent.ApplyPalette(_palette);
-        var lblContentStats = new Label { Location = new Point((int)(12 * s), (int)(318 * s)), Size = new Size((int)(596 * s), (int)(54 * s)), ForeColor = _palette.TextMuted, BackColor = _palette.Bg };
+
+        var lblFormats = new Label { Text = "Formati abilitati (whitelist esplicita; PDF/DOCX disattivati di default, worker isolato):", Location = new Point((int)(12 * s), (int)(192 * s)), AutoSize = true, ForeColor = _palette.TextSecondary, BackColor = _palette.Bg };
+        var chkTxt = new CheckBox { Text = "TXT", AutoSize = true, Checked = _settings.HasContentExtension(".txt"), ForeColor = _palette.TextPrimary, BackColor = _palette.Bg, Location = new Point((int)(14 * s), (int)(214 * s)), AccessibleName = "Abilita indicizzazione file TXT" };
+        var chkMd = new CheckBox { Text = "MD", AutoSize = true, Checked = _settings.HasContentExtension(".md"), ForeColor = _palette.TextPrimary, BackColor = _palette.Bg, Location = new Point((int)(88 * s), (int)(214 * s)), AccessibleName = "Abilita indicizzazione file Markdown" };
+        var chkPdf = new CheckBox { Text = "PDF (testo nativo)", AutoSize = true, Checked = _settings.HasContentExtension(".pdf"), ForeColor = _palette.TextPrimary, BackColor = _palette.Bg, Location = new Point((int)(162 * s), (int)(214 * s)), AccessibleName = "Abilita indicizzazione PDF con testo nativo" };
+        var chkDocx = new CheckBox { Text = "DOCX (corpo Word)", AutoSize = true, Checked = _settings.HasContentExtension(".docx"), ForeColor = _palette.TextPrimary, BackColor = _palette.Bg, Location = new Point((int)(328 * s), (int)(214 * s)), AccessibleName = "Abilita indicizzazione DOCX" };
+
+        var lblContentStats = new Label { Location = new Point((int)(12 * s), (int)(326 * s)), Size = new Size((int)(596 * s), (int)(60 * s)), ForeColor = _palette.TextMuted, BackColor = _palette.Bg };
         void RefreshStatsLabel()
         {
             var st = _contentIndexService.CurrentStatus;
-            lblContentStats.Text = $"Indice separato: {_contentIndexService.DatabasePath}\nFile indicizzati: {st.IndexedFiles:N0} · Spazio: {SearchSession.FormatSize(st.IndexSizeBytes)} · Saltati troppo grandi: {st.SkippedTooLarge} · Bloccati: {st.SkippedLocked}";
+            lblContentStats.Text =
+                $"Indice separato: {_contentIndexService.DatabasePath}\n" +
+                $"Indicizzati: {st.IndexedFiles:N0} · Spazio: {SearchSession.FormatSize(st.IndexSizeBytes)} · Troppo grandi: {st.SkippedTooLarge} · Bloccati: {st.SkippedLocked}\n" +
+                $"Senza testo: {st.SkippedNoText} · Cifrati: {st.SkippedEncrypted} · Corrotti: {st.SkippedCorrupted} · Timeout: {st.SkippedTimeout} · Worker: {st.SkippedWorkerErrors}";
         }
         RefreshStatsLabel();
         btnClearContent.Clicked += (_, _) =>
@@ -1798,12 +1883,18 @@ public sealed class MainForm : Form
             RefreshStatsLabel();
         };
 
-        var lblMaxFile = new Label { Text = "Dimensione max singolo file (MB):", Location = new Point((int)(12 * s), (int)(242 * s)), AutoSize = true, ForeColor = _palette.TextPrimary, BackColor = _palette.Bg };
-        var numMaxFile = new NumericUpDown { Minimum = 1, Maximum = 100, Value = Math.Clamp((int)Math.Ceiling(_settings.ContentMaxFileBytes / (1024d * 1024d)), 1, 100), Location = new Point((int)(240 * s), (int)(238 * s)), Width = (int)(80 * s), BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary };
-        var lblMaxIdx = new Label { Text = "Limite spazio disco indice (MB):", Location = new Point((int)(12 * s), (int)(278 * s)), AutoSize = true, ForeColor = _palette.TextPrimary, BackColor = _palette.Bg };
-        var numMaxIdx = new NumericUpDown { Minimum = 16, Maximum = 4096, Value = Math.Clamp((int)Math.Ceiling(_settings.ContentMaxIndexBytes / (1024d * 1024d)), 16, 4096), Location = new Point((int)(240 * s), (int)(274 * s)), Width = (int)(80 * s), BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary };
+        var lblMaxFile = new Label { Text = "Max TXT/MD (MB):", Location = new Point((int)(12 * s), (int)(252 * s)), AutoSize = true, ForeColor = _palette.TextPrimary, BackColor = _palette.Bg };
+        var numMaxFile = new NumericUpDown { Minimum = 1, Maximum = 100, Value = Math.Clamp((int)Math.Ceiling(_settings.ContentMaxFileBytes / (1024d * 1024d)), 1, 100), Location = new Point((int)(152 * s), (int)(248 * s)), Width = (int)(70 * s), BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary };
+        var lblMaxRich = new Label { Text = "Max PDF/DOCX (MB):", Location = new Point((int)(250 * s), (int)(252 * s)), AutoSize = true, ForeColor = _palette.TextPrimary, BackColor = _palette.Bg };
+        var numMaxRich = new NumericUpDown { Minimum = 1, Maximum = 100, Value = Math.Clamp((int)Math.Ceiling(_settings.ContentMaxRichFileBytes / (1024d * 1024d)), 1, 100), Location = new Point((int)(404 * s), (int)(248 * s)), Width = (int)(70 * s), BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary };
+        var lblMaxIdx = new Label { Text = "Budget indice FTS5 (MB):", Location = new Point((int)(12 * s), (int)(288 * s)), AutoSize = true, ForeColor = _palette.TextPrimary, BackColor = _palette.Bg };
+        var numMaxIdx = new NumericUpDown { Minimum = 16, Maximum = 4096, Value = Math.Clamp((int)Math.Ceiling(_settings.ContentMaxIndexBytes / (1024d * 1024d)), 16, 4096), Location = new Point((int)(180 * s), (int)(284 * s)), Width = (int)(80 * s), BackColor = _palette.InputBg, ForeColor = _palette.TextPrimary };
 
-        tabContent.Controls.AddRange([lblContentInfo, contentRootsCard, btnAddContentFolder, btnClearContent, lblMaxFile, numMaxFile, lblMaxIdx, numMaxIdx, lblContentStats]);
+        tabContent.Controls.AddRange([
+            lblContentInfo, contentRootsCard, btnAddContentFolder, btnClearContent,
+            lblFormats, chkTxt, chkMd, chkPdf, chkDocx,
+            lblMaxFile, numMaxFile, lblMaxRich, numMaxRich, lblMaxIdx, numMaxIdx, lblContentStats
+        ]);
         tabs.TabPages.AddRange([tabName, tabContent]);
         tabs.SelectedIndex = Math.Clamp(initialTab, 0, 1);
 
@@ -1831,9 +1922,17 @@ public sealed class MainForm : Form
             _settings.WatchFileSystem = chkWatch.Checked;
             _settings.IncludeHidden = chkHidden.Checked;
 
+            var chosenExts = new List<string>();
+            if (chkTxt.Checked) chosenExts.Add(".txt");
+            if (chkMd.Checked) chosenExts.Add(".md");
+            if (chkPdf.Checked) chosenExts.Add(".pdf");
+            if (chkDocx.Checked) chosenExts.Add(".docx");
+
             _settings.ContentIndexedRoots = EverythingSettings.NormalizeRoots(txtContentRoots.Lines);
-            _settings.ContentIndexingEnabled = _settings.ContentIndexedRoots.Count > 0;
+            _settings.ContentExtensions = EverythingSettings.NormalizeExtensions(chosenExts, fallbackToDefaultWhenNull: false);
+            _settings.ContentIndexingEnabled = _settings.ContentIndexedRoots.Count > 0 && _settings.ContentExtensions.Count > 0;
             _settings.ContentMaxFileBytes = (long)numMaxFile.Value * 1024L * 1024L;
+            _settings.ContentMaxRichFileBytes = (long)numMaxRich.Value * 1024L * 1024L;
             _settings.ContentMaxIndexBytes = (long)numMaxIdx.Value * 1024L * 1024L;
             await ApplyUpdatedSettingsAsync(_settings);
         }
@@ -1873,9 +1972,10 @@ public sealed class MainForm : Form
         _settings.WatchFileSystem = updatedSettings.WatchFileSystem;
         _settings.IncludeHidden = updatedSettings.IncludeHidden;
         _settings.ContentIndexedRoots = EverythingSettings.NormalizeRoots(updatedSettings.ContentIndexedRoots);
-        _settings.ContentIndexingEnabled = _settings.ContentIndexedRoots.Count > 0;
-        _settings.ContentExtensions = EverythingSettings.NormalizeExtensions(updatedSettings.ContentExtensions);
+        _settings.ContentExtensions = EverythingSettings.NormalizeExtensions(updatedSettings.ContentExtensions, fallbackToDefaultWhenNull: false);
+        _settings.ContentIndexingEnabled = _settings.ContentIndexedRoots.Count > 0 && _settings.ContentExtensions.Count > 0;
         _settings.ContentMaxFileBytes = updatedSettings.ContentMaxFileBytes;
+        _settings.ContentMaxRichFileBytes = updatedSettings.ContentMaxRichFileBytes;
         _settings.ContentMaxIndexBytes = updatedSettings.ContentMaxIndexBytes;
         _settings.Save();
 
@@ -1888,7 +1988,7 @@ public sealed class MainForm : Form
         UpdateRootsSummary();
         if (_searchMode == SearchMode.Content)
         {
-            if (_settings.ContentIndexedRoots.Count > 0)
+            if (_settings.ContentIndexedRoots.Count > 0 && _settings.ContentExtensions.Count > 0)
                 await RebuildContentIndexAsync();
             else
                 UpdateContentStatusText(_contentIndexService.CurrentStatus);
@@ -1917,15 +2017,48 @@ public sealed class MainForm : Form
             Thread.Sleep(20);
         }
         Application.DoEvents();
-        if (_results.Count > 0) SelectResultIndex(0);
+        if (_results.Count > 0)
+        {
+            SelectResultIndex(0);
+            var pTask = _activePreviewTask;
+            if (pTask is not null)
+            {
+                var sw = Stopwatch.StartNew();
+                while (!pTask.IsCompleted && sw.Elapsed < TimeSpan.FromSeconds(10))
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(20);
+                }
+            }
+        }
 
         ApplyTheme(NoreaStyles.Dark);
         LayoutChrome();
+        var darkPreview = _activePreviewTask;
+        if (darkPreview is not null)
+        {
+            var sw = Stopwatch.StartNew();
+            while (!darkPreview.IsCompleted && sw.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                Application.DoEvents();
+                Thread.Sleep(20);
+            }
+        }
         Application.DoEvents();
         NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "everythingrea_content_dark.png"));
 
         ApplyTheme(NoreaStyles.Light);
         LayoutChrome();
+        var lightPreview = _activePreviewTask;
+        if (lightPreview is not null)
+        {
+            var sw = Stopwatch.StartNew();
+            while (!lightPreview.IsCompleted && sw.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                Application.DoEvents();
+                Thread.Sleep(20);
+            }
+        }
         Application.DoEvents();
         NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "everythingrea_content_light.png"));
     }
@@ -2030,13 +2163,72 @@ public sealed class MainForm : Form
         else flags |= TextFormatFlags.Left | TextFormatFlags.EndEllipsis;
 
         var textRect = Rectangle.Inflate(e.Bounds, -S(8), 0);
+        if (_searchMode == SearchMode.Content && e.ColumnIndex == 1 && e.SubItem.Text.Contains('«'))
+        {
+            DrawHighlightedSnippet(e.Graphics, e.SubItem.Text, textRect, fgColor);
+            return;
+        }
         TextRenderer.DrawText(e.Graphics, e.SubItem.Text, _metaFont, textRect, fgColor, flags);
+    }
+
+    private void DrawHighlightedSnippet(Graphics g, string text, Rectangle bounds, Color baseFg)
+    {
+        Color hlBg = _palette.IsDark ? Color.FromArgb(148, 102, 20) : Color.FromArgb(255, 224, 130);
+        Color hlFg = _palette.IsDark ? Color.White : Color.FromArgb(20, 20, 20);
+        using var boldFont = new Font(_metaFont, FontStyle.Bold);
+        using var hlBrush = new SolidBrush(hlBg);
+
+        int x = bounds.Left;
+        int maxRight = bounds.Right;
+        int pos = 0;
+        const TextFormatFlags measFlags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
+
+        while (pos < text.Length && x < maxRight)
+        {
+            int open = text.IndexOf('«', pos);
+            if (open < 0)
+            {
+                string tail = text[pos..];
+                TextRenderer.DrawText(g, tail, _metaFont, new Rectangle(x, bounds.Top, Math.Max(0, maxRight - x), bounds.Height), baseFg, measFlags | TextFormatFlags.EndEllipsis);
+                break;
+            }
+
+            if (open > pos)
+            {
+                string pre = text[pos..open];
+                int preW = TextRenderer.MeasureText(g, pre, _metaFont, new Size(int.MaxValue, bounds.Height), measFlags).Width;
+                TextRenderer.DrawText(g, pre, _metaFont, new Rectangle(x, bounds.Top, Math.Max(0, Math.Min(preW, maxRight - x)), bounds.Height), baseFg, measFlags);
+                x += preW;
+                if (x >= maxRight) break;
+            }
+
+            int close = text.IndexOf('»', open + 1);
+            if (close < 0)
+            {
+                string rest = text[(open + 1)..];
+                TextRenderer.DrawText(g, rest, boldFont, new Rectangle(x, bounds.Top, Math.Max(0, maxRight - x), bounds.Height), hlFg, measFlags | TextFormatFlags.EndEllipsis);
+                break;
+            }
+
+            string hit = text[(open + 1)..close];
+            if (hit.Length > 0)
+            {
+                int hitW = TextRenderer.MeasureText(g, hit, boldFont, new Size(int.MaxValue, bounds.Height), measFlags).Width;
+                int drawW = Math.Max(0, Math.Min(hitW + S(2), maxRight - x));
+                g.FillRectangle(hlBrush, x, bounds.Top + S(3), drawW, Math.Max(4, bounds.Height - S(6)));
+                TextRenderer.DrawText(g, hit, boldFont, new Rectangle(x + 1, bounds.Top, drawW, bounds.Height), hlFg, measFlags);
+                x += hitW + S(2);
+            }
+            pos = close + 1;
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            SafeCancel(ref _previewCts);
+            _contentIndexService.Dispose();
             _searchDebounce.Dispose();
             _liveRefreshDebounce.Dispose();
             _progressiveTimer.Dispose();

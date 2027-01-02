@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace EverythingREA;
@@ -9,26 +10,29 @@ namespace EverythingREA;
 /// <summary>
 /// Motore locale di ricerca nel contenuto basato su SQLite FTS5
 /// (unicode61 remove_diacritics 2), separato dalla cache dei nomi.
-/// - Solo ricerca nella colonna body (separata da Nome).
-/// - Revoca consenso immediata (EnforceScope / ClearIndex) con epoch,
-///   cancellazione lavori background, arresto watcher e WAL checkpoint + VACUUM.
-/// - Letture in sola lettura tramite handle verificato (ContentPathFilter).
-/// - Pipeline di scrittura unificata con limiti RAM/disco/WAL proattivi,
-///   rimozione estratti obsoleti per file bloccati e persistenza stato incompleto.
+/// Fase 2: supporta TXT/MD (in-process) e PDF/DOCX con solo testo nativo (worker isolato),
+/// con whitelist opt-in, migrazione transazionale, TOCTOU guard, revoca immediata
+/// con drain dei worker, compattazione FTS/DB/WAL e budget reale sul testo estratto.
 /// </summary>
 public sealed class ContentIndexService : IDisposable
 {
     private const int MaxBatchDocs = 250;
     private const int CheckpointEveryBatches = 10;
+    private const int MaxMidExtractionRetries = 2;
+    private const string CurrentSchemaVersion = "2";
+
+    private static readonly JsonSerializerOptions SectionsJsonOptions = new();
 
     private readonly string _dbPath;
     private readonly object _dbGate = new();
     private readonly object _statusGate = new();
     private readonly object _bgTasksGate = new();
+    private readonly object _workerGate = new();
     private readonly List<FileSystemWatcher> _watchers = [];
     private readonly HashSet<Task> _bgTasks = [];
     private readonly ManualResetEventSlim _pauseGate = new(initialState: true);
 
+    private IsolatedDocumentWorkerPool? _workerPool;
     private ContentPathFilter? _activeFilter;
     private EverythingSettings? _activeSettings;
     private ContentIndexStatus _status = ContentIndexStatus.Empty;
@@ -40,15 +44,16 @@ public sealed class ContentIndexService : IDisposable
 
     internal Action<string>? BeforeReadFileForTest { get; set; }
     internal Action<string>? BeforeSubtreeFileForTest { get; set; }
+    internal Action<string>? AfterWorkerExtractBeforeCommitForTest { get; set; }
+    internal Action<string>? AfterPreviewWorkerExtractBeforeVerifyForTest { get; set; }
     internal Action? BeforeSearchForTest { get; set; }
+    internal long PeakWorkerWorkingSetBytes => _workerPool?.PeakWorkerWorkingSetBytes ?? 0;
 
     public event Action<ContentIndexStatus>? StatusChanged;
     public event Action<long>? IndexChanged;
 
     public long DataVersion => Volatile.Read(ref _dataVersion);
-
     public string DatabasePath => _dbPath;
-
     public bool IsPaused => !_pauseGate.IsSet;
 
     public ContentIndexStatus CurrentStatus
@@ -65,6 +70,17 @@ public sealed class ContentIndexService : IDisposable
         TryLoadExistingMetadata();
         if (initialSettings is not null)
             EnforceScope(initialSettings);
+    }
+
+    internal IsolatedDocumentWorkerPool EnsureWorkerPool(EverythingSettings settings)
+    {
+        lock (_workerGate)
+        {
+            _workerPool ??= new IsolatedDocumentWorkerPool(
+                settings.ContentMaxWorkers,
+                settings.ContentWorkerMaxMemoryBytes);
+            return _workerPool;
+        }
     }
 
     public void Pause()
@@ -84,7 +100,7 @@ public sealed class ContentIndexService : IDisposable
     }
 
     /// <summary>
-    /// Svuota l'indice, ferma tutti i watcher e annulla ogni lavoro in corso
+    /// Svuota l'indice, ferma tutti i watcher, termina i worker e annulla ogni lavoro in corso
     /// (inclusi quelli in pausa) impedendo che ripopolino il database.
     /// Non tocca mai i documenti originali.
     /// </summary>
@@ -141,9 +157,10 @@ public sealed class ContentIndexService : IDisposable
     }
 
     /// <summary>
-    /// Applica immediatamente il perimetro di consenso corrente: ferma watcher e lavori precedenti,
-    /// elimina dal database (con rebuild FTS5, VACUUM e checkpoint WAL verificato anche su revoca parziale)
-    /// qualsiasi documento non più autorizzato, oppure svuota l'intero indice se nessuna cartella è selezionata.
+    /// Applica immediatamente il perimetro di consenso corrente (cartelle e formati):
+    /// annulla lavori e drena i worker, rimuove i contenuti non più autorizzati con rebuild FTS5,
+    /// VACUUM e checkpoint WAL verificato. Se nessuna cartella o nessun formato è autorizzato,
+    /// svuota l'intero indice.
     /// </summary>
     public ContentIndexStatus EnforceScope(EverythingSettings settings)
     {
@@ -154,7 +171,7 @@ public sealed class ContentIndexService : IDisposable
         _activeSettings = settings;
         _activeFilter = filter;
 
-        if (filter.CanonicalRoots.Count == 0)
+        if (filter.CanonicalRoots.Count == 0 || !filter.HasAnyAllowedExtension)
         {
             Exception? wipeError = null;
             lock (_dbGate)
@@ -296,7 +313,7 @@ public sealed class ContentIndexService : IDisposable
         ArgumentNullException.ThrowIfNull(settings);
 
         var filter = new ContentPathFilter(settings);
-        if (filter.CanonicalRoots.Count == 0)
+        if (filter.CanonicalRoots.Count == 0 || !filter.HasAnyAllowedExtension)
         {
             var revoked = EnforceScope(settings);
             progress?.Report(revoked);
@@ -320,167 +337,129 @@ public sealed class ContentIndexService : IDisposable
         SetStatus(initial);
         progress?.Report(initial);
 
-        int skippedTooLarge = 0;
-        int skippedLocked = 0;
-        int skippedLimit = 0;
-        int skippedExcluded = 0;
+        var counters = new SkipCounters();
         int indexedCount = 0;
         bool hitDiskLimit = false;
         var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
-            await Task.Run(() =>
+            await Task.Run(async () =>
             {
+                Dictionary<string, ExistingDocMeta> existing;
+                long maxIndexBytes = Math.Max(64L * 1024L, settings.ContentMaxIndexBytes);
+                long maxBatchTextBytes = ComputeMaxBatchTextBytes(maxIndexBytes);
                 lock (_dbGate)
                 {
                     if (Volatile.Read(ref _epoch) != myEpoch)
                         token.ThrowIfCancellationRequested();
+                    using var conn = OpenConnection();
+                    EnsureSchema(conn);
+                    existing = LoadExistingDocMetadata(conn);
+                }
+
+                var pendingUpserts = new List<PendingDoc>(MaxBatchDocs);
+                long pendingBytes = 0;
+                int batchesFlushed = 0;
+
+                foreach (string root in filter.CanonicalRoots)
+                {
+                    foreach (var fi in filter.EnumerateEligibleFilesSafe(root, () => Interlocked.Increment(ref counters.ExcludedOrLink), _pauseGate, token))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        _pauseGate.Wait(token);
+                        if (Volatile.Read(ref _epoch) != myEpoch)
+                            throw new OperationCanceledException(token);
+
+                        string fullPath = fi.FullName;
+                        if (!seenPaths.Add(fullPath))
+                            continue;
+
+                        long maxFileBytes = settings.GetMaxFileBytesForExtension(fi.Extension);
+                        long fileLen;
+                        long mtimeTicks;
+                        try
+                        {
+                            fileLen = fi.Length;
+                            mtimeTicks = fi.LastWriteTimeUtc.Ticks;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            RemoveExistingDocFromDb(myEpoch, existing, fullPath);
+                            counters.Locked++;
+                            continue;
+                        }
+
+                        if (fileLen > maxFileBytes)
+                        {
+                            counters.TooLarge++;
+                            RemoveExistingDocFromDb(myEpoch, existing, fullPath);
+                            continue;
+                        }
+
+                        if (hitDiskLimit)
+                        {
+                            RemoveExistingDocFromDb(myEpoch, existing, fullPath);
+                            counters.LimitReached++;
+                            continue;
+                        }
+
+                        var outcome = await ExtractVerifiedDocumentAsync(
+                            filter, settings, fullPath, maxFileBytes, existing, myEpoch, token).ConfigureAwait(false);
+
+                        if (outcome.SkipReason is not null)
+                        {
+                            RemoveExistingDocFromDb(myEpoch, existing, fullPath);
+                            counters.Add(outcome.Outcome);
+                            continue;
+                        }
+
+                        if (outcome.UnchangedExistingPath is not null)
+                        {
+                            seenPaths.Add(outcome.UnchangedExistingPath);
+                            continue;
+                        }
+
+                        var extracted = outcome.Document!;
+                        seenPaths.Add(extracted.FullPath);
+
+                        long incomingEstimate = EstimateDocBytes(extracted.Body, extracted.SectionsJson);
+                        if (pendingUpserts.Count > 0 && pendingBytes + incomingEstimate >= maxBatchTextBytes)
+                        {
+                            FlushPendingIntoDb(myEpoch, pendingUpserts, maxIndexBytes, ref batchesFlushed, ref hitDiskLimit, counters, ref indexedCount, progress);
+                            pendingUpserts.Clear();
+                            pendingBytes = 0;
+                        }
+
+                        if (hitDiskLimit)
+                        {
+                            RemoveExistingDocFromDb(myEpoch, existing, extracted.FullPath);
+                            counters.LimitReached++;
+                            continue;
+                        }
+
+                        pendingUpserts.Add(extracted);
+                        pendingBytes += incomingEstimate;
+
+                        if (pendingUpserts.Count >= MaxBatchDocs || pendingBytes >= maxBatchTextBytes)
+                        {
+                            FlushPendingIntoDb(myEpoch, pendingUpserts, maxIndexBytes, ref batchesFlushed, ref hitDiskLimit, counters, ref indexedCount, progress);
+                            pendingUpserts.Clear();
+                            pendingBytes = 0;
+                        }
+                    }
+                }
+
+                if (Volatile.Read(ref _epoch) != myEpoch)
+                    throw new OperationCanceledException(token);
+
+                lock (_dbGate)
+                {
+                    if (Volatile.Read(ref _epoch) != myEpoch)
+                        throw new OperationCanceledException(token);
 
                     using var conn = OpenConnection();
                     EnsureSchema(conn);
-
-                    var existing = LoadExistingDocMetadata(conn);
-                    long maxFileBytes = Math.Max(1024L, settings.ContentMaxFileBytes);
-                    long maxIndexBytes = Math.Max(64L * 1024L, settings.ContentMaxIndexBytes);
-                    long maxBatchTextBytes = ComputeMaxBatchTextBytes(maxIndexBytes);
-                    var pendingUpserts = new List<PendingDoc>(MaxBatchDocs);
-                    long pendingBytes = 0;
-                    int batchesFlushed = 0;
-
-                    foreach (string root in filter.CanonicalRoots)
-                    {
-                        foreach (var fi in filter.EnumerateEligibleFilesSafe(root, () => Interlocked.Increment(ref skippedExcluded), _pauseGate, token))
-                        {
-                            token.ThrowIfCancellationRequested();
-                            _pauseGate.Wait(token);
-                            if (Volatile.Read(ref _epoch) != myEpoch)
-                                throw new OperationCanceledException(token);
-
-                            string fullPath = fi.FullName;
-                            if (!seenPaths.Add(fullPath))
-                                continue;
-
-                            long fileLen;
-                            long mtimeTicks;
-                            try
-                            {
-                                fileLen = fi.Length;
-                                mtimeTicks = fi.LastWriteTimeUtc.Ticks;
-                            }
-                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                            {
-                                RemoveDocIfExists(conn, existing, fullPath);
-                                skippedLocked++;
-                                continue;
-                            }
-
-                            if (fileLen > maxFileBytes)
-                            {
-                                skippedTooLarge++;
-                                RemoveDocIfExists(conn, existing, fullPath);
-                                continue;
-                            }
-
-                            if (hitDiskLimit)
-                            {
-                                RemoveDocIfExists(conn, existing, fullPath);
-                                skippedLimit++;
-                                continue;
-                            }
-
-                            VerifiedFileRead? readResult;
-                            try
-                            {
-                                readResult = ReadVerifiedFileBytesAndSha256(filter, fullPath, maxFileBytes, out _);
-                            }
-                            catch (FileTooLargeException)
-                            {
-                                skippedTooLarge++;
-                                RemoveDocIfExists(conn, existing, fullPath);
-                                continue;
-                            }
-                            catch (FileNotFoundException)
-                            {
-                                RemoveDocIfExists(conn, existing, fullPath);
-                                continue;
-                            }
-                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                            {
-                                // Non presentare un estratto obsoleto come attuale se il file ora è bloccato.
-                                RemoveDocIfExists(conn, existing, fullPath);
-                                skippedLocked++;
-                                continue;
-                            }
-
-                            if (readResult is null)
-                            {
-                                skippedExcluded++;
-                                RemoveDocIfExists(conn, existing, fullPath);
-                                continue;
-                            }
-
-                            var (rawBytes, sha256, finalPath, finalDir, finalName, finalExt) = readResult;
-                            if (!seenPaths.Contains(finalPath))
-                                seenPaths.Add(finalPath);
-
-                            // Verifica completa: size + mtime + SHA-256 (rileva modifiche anche a parità di lunghezza e timestamp).
-                            if (existing.TryGetValue(finalPath, out var exDoc) &&
-                                exDoc.SizeBytes == rawBytes.LongLength &&
-                                exDoc.ModifiedUtcTicks == mtimeTicks &&
-                                string.Equals(exDoc.Sha256, sha256, StringComparison.OrdinalIgnoreCase))
-                            {
-                                continue;
-                            }
-
-                            long incomingEstimate = EstimateDocBytes(rawBytes.LongLength);
-                            if (pendingUpserts.Count > 0 && pendingBytes + incomingEstimate >= maxBatchTextBytes)
-                            {
-                                if (!TryWriteDocsWithinBudget(conn, myEpoch, pendingUpserts, maxIndexBytes, ref batchesFlushed, out _, out int skippedBatch))
-                                {
-                                    hitDiskLimit = true;
-                                    skippedLimit += skippedBatch;
-                                }
-                                pendingUpserts.Clear();
-                                pendingBytes = 0;
-                                ReportMidProgress(conn, ref indexedCount, skippedTooLarge, skippedLocked, skippedLimit, skippedExcluded, hitDiskLimit, progress);
-                            }
-
-                            if (hitDiskLimit)
-                            {
-                                RemoveDocIfExists(conn, existing, finalPath);
-                                skippedLimit++;
-                                continue;
-                            }
-
-                            string text = DecodeTextPreservingUnicode(rawBytes);
-                            pendingUpserts.Add(new PendingDoc(
-                                finalPath,
-                                finalDir,
-                                finalName,
-                                finalExt,
-                                rawBytes.LongLength,
-                                mtimeTicks,
-                                sha256,
-                                text));
-                            pendingBytes += incomingEstimate;
-
-                            if (pendingUpserts.Count >= MaxBatchDocs || pendingBytes >= maxBatchTextBytes)
-                            {
-                                if (!TryWriteDocsWithinBudget(conn, myEpoch, pendingUpserts, maxIndexBytes, ref batchesFlushed, out _, out int skippedBatch))
-                                {
-                                    hitDiskLimit = true;
-                                    skippedLimit += skippedBatch;
-                                }
-                                pendingUpserts.Clear();
-                                pendingBytes = 0;
-                                ReportMidProgress(conn, ref indexedCount, skippedTooLarge, skippedLocked, skippedLimit, skippedExcluded, hitDiskLimit, progress);
-                            }
-                        }
-                    }
-
-                    if (Volatile.Read(ref _epoch) != myEpoch)
-                        throw new OperationCanceledException(token);
 
                     if (pendingUpserts.Count > 0)
                     {
@@ -489,7 +468,7 @@ public sealed class ContentIndexService : IDisposable
                             if (!TryWriteDocsWithinBudget(conn, myEpoch, pendingUpserts, maxIndexBytes, ref batchesFlushed, out _, out int skippedBatch))
                             {
                                 hitDiskLimit = true;
-                                skippedLimit += skippedBatch;
+                                counters.LimitReached += skippedBatch;
                             }
                         }
                         else
@@ -497,12 +476,12 @@ public sealed class ContentIndexService : IDisposable
                             ResetMaxPageCount(conn);
                             foreach (var doc in pendingUpserts)
                                 RemoveDocIfExists(conn, existing, doc.FullPath);
-                            skippedLimit += pendingUpserts.Count;
+                            counters.LimitReached += pendingUpserts.Count;
                         }
                         pendingUpserts.Clear();
                     }
 
-                    // Rimozione file eliminati, spostati o usciti dai filtri/root selezionate.
+                    // Rimozione file eliminati, spostati o usciti dai filtri/root/formati selezionati.
                     var staleIds = existing
                         .Where(kv => !seenPaths.Contains(kv.Key))
                         .Select(kv => kv.Value.DocId)
@@ -521,9 +500,9 @@ public sealed class ContentIndexService : IDisposable
                         hitDiskLimit = true;
 
                     indexedCount = CountDocs(conn);
-                    bool incomplete = hitDiskLimit || skippedLocked > 0;
-                    string? reason = BuildIncompleteReason(false, hitDiskLimit, skippedLocked);
-                    SaveMetadata(conn, incomplete, reason, DateTime.UtcNow, skippedLocked, skippedTooLarge, skippedLimit);
+                    bool incomplete = hitDiskLimit || counters.HasIncompleteCondition;
+                    string? reason = BuildIncompleteReason(false, hitDiskLimit, counters);
+                    SaveMetadata(conn, incomplete, reason, DateTime.UtcNow, counters);
                     CheckpointWal(conn, truncate: true);
                 }
             }, token).ConfigureAwait(false);
@@ -533,15 +512,11 @@ public sealed class ContentIndexService : IDisposable
 
             ConfigureWatchers(settings, filter, myEpoch);
 
-            bool isIncomplete = hitDiskLimit || skippedLocked > 0;
-            string? incompleteReason = BuildIncompleteReason(false, hitDiskLimit, skippedLocked);
-            var finalStatus = new ContentIndexStatus(
+            bool isIncomplete = hitDiskLimit || counters.HasIncompleteCondition;
+            string? incompleteReason = BuildIncompleteReason(false, hitDiskLimit, counters);
+            var finalStatus = counters.ToStatus(
                 isIncomplete ? ContentIndexState.Incomplete : ContentIndexState.Idle,
                 indexedCount,
-                skippedTooLarge,
-                skippedLocked,
-                skippedLimit,
-                skippedExcluded,
                 DateTime.UtcNow,
                 GetDatabaseSizeBytes(),
                 isIncomplete,
@@ -557,6 +532,7 @@ public sealed class ContentIndexService : IDisposable
                 return CurrentStatus;
 
             int countNow = 0;
+            string cancelReason = "Indicizzazione interrotta dall'utente (risultati parziali).";
             lock (_dbGate)
             {
                 if (File.Exists(_dbPath))
@@ -564,22 +540,18 @@ public sealed class ContentIndexService : IDisposable
                     using var conn = OpenConnection();
                     EnsureSchema(conn);
                     countNow = CountDocs(conn);
-                    SaveMetadata(conn, true, "Indicizzazione interrotta dall'utente (risultati parziali).", DateTime.UtcNow, skippedLocked, skippedTooLarge, skippedLimit);
+                    SaveMetadata(conn, true, cancelReason, DateTime.UtcNow, counters);
                     CheckpointWal(conn, truncate: true);
                 }
             }
 
-            var cancelled = new ContentIndexStatus(
+            var cancelled = counters.ToStatus(
                 ContentIndexState.Cancelled,
                 countNow,
-                skippedTooLarge,
-                skippedLocked,
-                skippedLimit,
-                skippedExcluded,
                 DateTime.UtcNow,
                 GetDatabaseSizeBytes(),
-                IsIncomplete: true,
-                IncompleteReason: "Indicizzazione interrotta dall'utente (risultati parziali).");
+                isIncomplete: true,
+                cancelReason);
             SetStatus(cancelled);
             progress?.Report(cancelled);
             return cancelled;
@@ -590,7 +562,7 @@ public sealed class ContentIndexService : IDisposable
                 return CurrentStatus;
 
             string errReason = $"Errore indicizzazione: {ex.Message}";
-            PersistIncompleteErrorSafe(errReason, skippedLocked, skippedTooLarge, skippedLimit);
+            PersistIncompleteErrorSafe(errReason, counters);
             var err = CurrentStatus with
             {
                 State = ContentIndexState.Error,
@@ -617,7 +589,7 @@ public sealed class ContentIndexService : IDisposable
             return [];
 
         var activeFilter = _activeFilter;
-        if (activeFilter is not null && activeFilter.CanonicalRoots.Count == 0)
+        if (activeFilter is not null && (activeFilter.CanonicalRoots.Count == 0 || !activeFilter.HasAnyAllowedExtension))
             return [];
 
         string ftsQuery = BuildSafeFtsQuery(query ?? "", out var terms);
@@ -640,7 +612,9 @@ public sealed class ContentIndexService : IDisposable
             var sql = new StringBuilder("""
                 SELECT d.full_path, d.directory, d.name, d.extension, d.size_bytes, d.modified_utc_ticks,
                        snippet(content_fts, 1, '«', '»', '…', 20) AS snip,
-                       bm25(content_fts, 0.0, 1.0) AS rank_score
+                       bm25(content_fts, 0.0, 1.0) AS rank_score,
+                       d.sections_json,
+                       CASE WHEN d.sections_json <> '' THEN content_fts.body ELSE '' END AS doc_body
                 FROM content_fts
                 JOIN content_docs d ON d.doc_id = content_fts.rowid
                 WHERE content_fts MATCH $q
@@ -659,6 +633,8 @@ public sealed class ContentIndexService : IDisposable
             {
                 string ext = options.ExtensionFilter.Trim().ToLowerInvariant();
                 if (!ext.StartsWith('.')) ext = "." + ext;
+                if (activeFilter is not null && !activeFilter.IsExtensionAllowed("x" + ext))
+                    return [];
                 sql.Append(" AND d.extension = $ext");
                 cmd.Parameters.AddWithValue("$ext", ext);
             }
@@ -672,8 +648,12 @@ public sealed class ContentIndexService : IDisposable
             {
                 ct.ThrowIfCancellationRequested();
                 string fullPath = reader.GetString(0);
-                if (activeFilter is not null && activeFilter.FindOwningRoot(fullPath) is null)
-                    continue;
+                if (activeFilter is not null)
+                {
+                    string? owner = activeFilter.FindOwningRoot(fullPath);
+                    if (owner is null || !activeFilter.IsExtensionAllowed(fullPath))
+                        continue;
+                }
 
                 string dir = reader.GetString(1);
                 string name = reader.GetString(2);
@@ -682,13 +662,113 @@ public sealed class ContentIndexService : IDisposable
                 long mtimeTicks = reader.GetInt64(5);
                 string snippet = reader.IsDBNull(6) ? "" : reader.GetString(6);
                 double rank = reader.IsDBNull(7) ? 0d : reader.GetDouble(7);
+                string sectionsJson = reader.IsDBNull(8) ? "" : reader.GetString(8);
+                string docBody = reader.IsDBNull(9) ? "" : reader.GetString(9);
+
+                string? location = null;
+                if (sectionsJson.Length > 0 && docBody.Length > 0)
+                    location = ResolveMatchLocation(docBody, DeserializeSections(sectionsJson), terms);
 
                 var entry = new FileIndexEntry(name, dir, fullPath, false, size, new DateTime(mtimeTicks, DateTimeKind.Utc), ext);
-                results.Add(new ContentSearchResult(entry, snippet, terms, rank, status.IsIncomplete, status.IncompleteReason));
+                results.Add(new ContentSearchResult(entry, snippet, terms, rank, status.IsIncomplete, status.IncompleteReason, location));
             }
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// Pipeline unificata per l'anteprima testuale locale (TXT/MD/PDF/DOCX):
+    /// riapre sempre il file tramite TryOpenVerifiedReadStream e utilizza lo stesso estrattore/worker.
+    /// </summary>
+    public async Task<(bool Ok, ContentPreviewSlice? Slice, string? Error)> BuildPreviewForVerifiedFileAsync(
+        string fullPath,
+        EverythingSettings settings,
+        IReadOnlyList<string> terms,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        long startEpoch = Volatile.Read(ref _epoch);
+        var filter = new ContentPathFilter(settings);
+        string? owner = filter.FindOwningRoot(fullPath);
+        string? skip = null;
+        if (owner is null || !filter.IsFileAllowed(fullPath, owner, out skip))
+            return (false, null, $"Anteprima bloccata: percorso o formato non autorizzato ({skip ?? "non autorizzato"}).");
+
+        var currentActive = _activeFilter;
+        if (currentActive is not null)
+        {
+            string? activeOwner = currentActive.FindOwningRoot(fullPath);
+            if (activeOwner is null || !currentActive.IsExtensionAllowed(fullPath))
+                return (false, null, "Anteprima bloccata: percorso o formato non più autorizzato.");
+        }
+
+        string ext = Path.GetExtension(fullPath);
+        long maxFileBytes = settings.GetMaxFileBytesForExtension(ext);
+        VerifiedFileRead? read;
+        try
+        {
+            read = ReadVerifiedFileBytesAndSha256(filter, fullPath, maxFileBytes, out string? readSkip);
+            if (read is null)
+                return (false, null, $"Anteprima bloccata: {readSkip ?? "percorso non verificabile"}.");
+        }
+        catch (FileTooLargeException)
+        {
+            return (false, null, "Anteprima non disponibile: file oltre il limite di dimensione configurato.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FileNotFoundException)
+        {
+            return (false, null, $"Impossibile leggere il file (bloccato o rimosso): {ex.Message}");
+        }
+
+        var limits = DocumentExtractionLimits.FromSettings(settings);
+        DocumentExtractionResult extracted;
+        try
+        {
+            if (ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+            {
+                extracted = await EnsureWorkerPool(settings)
+                    .ExtractAsync(WorkerDocumentFormat.Pdf, read.Bytes, limits, TimeSpan.FromSeconds(Math.Max(1, settings.ContentExtractionTimeoutSeconds)), ct)
+                    .ConfigureAwait(false);
+            }
+            else if (ext.Equals(".docx", StringComparison.OrdinalIgnoreCase))
+            {
+                extracted = await EnsureWorkerPool(settings)
+                    .ExtractAsync(WorkerDocumentFormat.Docx, read.Bytes, limits, TimeSpan.FromSeconds(Math.Max(1, settings.ContentExtractionTimeoutSeconds)), ct)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                extracted = PlainTextContentExtractor.Extract(read.Bytes, limits);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && Volatile.Read(ref _epoch) != startEpoch)
+        {
+            return (false, null, "Anteprima scartata: consenso o indice modificato durante l'estrazione.");
+        }
+
+        if (extracted.Outcome != ContentExtractionOutcome.Success)
+            return (false, null, extracted.Detail ?? $"Estrazione non riuscita ({extracted.Outcome}).");
+
+        AfterPreviewWorkerExtractBeforeVerifyForTest?.Invoke(read.FinalPath);
+
+        if (Volatile.Read(ref _epoch) != startEpoch)
+            return (false, null, "Anteprima scartata: consenso o indice modificato durante l'estrazione.");
+
+        var activeAfter = _activeFilter;
+        if (activeAfter is not null)
+        {
+            string? activeOwnerAfter = activeAfter.FindOwningRoot(fullPath);
+            if (activeOwnerAfter is null || !activeAfter.IsExtensionAllowed(fullPath))
+                return (false, null, "Anteprima scartata: consenso revocato durante l'estrazione.");
+        }
+
+        var (unchanged, verifyReason) = ReverifyVerifiedRead(filter, fullPath, maxFileBytes, read);
+        if (!unchanged)
+            return (false, null, $"Anteprima scartata: file modificato o non più verificabile ({verifyReason}).");
+
+        var slice = BuildPreviewSliceFromText(extracted.Text, read.Bytes.LongLength, terms, extracted.Sections);
+        return (true, slice, null);
     }
 
     /// <summary>
@@ -748,9 +828,7 @@ public sealed class ContentIndexService : IDisposable
         foreach (char c in text)
         {
             if (char.IsLetterOrDigit(c) || c == '_')
-            {
                 sb.Append(c);
-            }
             else if (sb.Length > 0)
             {
                 list.Add(sb.ToString());
@@ -811,10 +889,18 @@ public sealed class ContentIndexService : IDisposable
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
-        string fullText = DecodeTextPreservingUnicode(ms.GetBuffer().AsSpan(0, (int)ms.Length))
-            .Replace("\r\n", "\n")
-            .Replace("\r", "\n");
+        string fullText = DecodeTextPreservingUnicode(ms.GetBuffer().AsSpan(0, (int)ms.Length));
+        return BuildPreviewSliceFromText(fullText, fileSize, terms, sections: null, maxPreviewChars);
+    }
 
+    public static ContentPreviewSlice BuildPreviewSliceFromText(
+        string rawText,
+        long fileSize,
+        IReadOnlyList<string> terms,
+        IReadOnlyList<DocumentSectionSpan>? sections,
+        int maxPreviewChars = 32_768)
+    {
+        string fullText = rawText.Replace("\r\n", "\n").Replace("\r", "\n");
         var compareInfo = CultureInfo.InvariantCulture.CompareInfo;
         const CompareOptions opts = CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace;
         var orderedTerms = terms.Where(t => !string.IsNullOrWhiteSpace(t)).OrderByDescending(t => t.Length).ToList();
@@ -826,6 +912,10 @@ public sealed class ContentIndexService : IDisposable
             if (found >= 0 && (firstGlobalHit < 0 || found < firstGlobalHit))
                 firstGlobalHit = found;
         }
+
+        string? matchLocation = firstGlobalHit >= 0 && sections is { Count: > 0 }
+            ? FindSectionLabelForOffset(sections, firstGlobalHit)
+            : null;
 
         string sliceText;
         bool isWindowed = false;
@@ -871,7 +961,7 @@ public sealed class ContentIndexService : IDisposable
             }
         }
 
-        return new ContentPreviewSlice(sliceText, firstSliceHit, totalMatches, isWindowed, fullText.Length, fileSize);
+        return new ContentPreviewSlice(sliceText, firstSliceHit, totalMatches, isWindowed, fullText.Length, fileSize, matchLocation);
     }
 
     internal Task SimulateWatcherOverflowAsync(EverythingSettings? settingsOverride = null)
@@ -925,43 +1015,32 @@ public sealed class ContentIndexService : IDisposable
             return;
         }
 
-        long maxFileBytes = Math.Max(1024L, settings.ContentMaxFileBytes);
+        long maxFileBytes = settings.GetMaxFileBytesForExtension(Path.GetExtension(fullPath));
         long maxIndexBytes = Math.Max(64L * 1024L, settings.ContentMaxIndexBytes);
 
-        VerifiedFileRead? readResult;
-        try
-        {
-            readResult = ReadVerifiedFileBytesAndSha256(filter, fullPath, maxFileBytes, out _);
-        }
-        catch (FileTooLargeException)
-        {
-            RemovePathOrSubtree(fullPath, expectedEpoch);
-            MarkAndPersistIncomplete(expectedEpoch, "Risultati parziali: file oltre limite dimensione.", addLocked: 0, addTooLarge: 1, addLimit: 0);
+        var extract = ExtractVerifiedDocumentAsync(
+            filter, settings, fullPath, maxFileBytes, existing: null, expectedEpoch, _workCts.Token)
+            .GetAwaiter().GetResult();
+
+        if (Volatile.Read(ref _epoch) != expectedEpoch)
             return;
-        }
-        catch (FileNotFoundException)
+
+        if (extract.SkipReason is not null)
         {
             RemovePathOrSubtree(fullPath, expectedEpoch);
-            return;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            RemovePathOrSubtree(fullPath, expectedEpoch);
-            MarkAndPersistIncomplete(expectedEpoch, $"Risultati parziali: file bloccato o non leggibile ({Path.GetFileName(fullPath)}).", addLocked: 1, addTooLarge: 0, addLimit: 0);
+            if (extract.Outcome is not ContentExtractionOutcome.Success)
+            {
+                var c = new SkipCounters();
+                c.Add(extract.Outcome);
+                MarkAndPersistIncomplete(
+                    expectedEpoch,
+                    $"Risultati parziali: {extract.SkipReason} ({Path.GetFileName(fullPath)}).",
+                    c);
+            }
             return;
         }
 
-        if (readResult is null)
-        {
-            RemovePathOrSubtree(fullPath, expectedEpoch);
-            return;
-        }
-
-        var (bytes, sha, finalPath, finalDir, finalName, finalExt) = readResult;
-        long mtimeTicks;
-        try { mtimeTicks = File.GetLastWriteTimeUtc(finalPath).Ticks; }
-        catch { mtimeTicks = DateTime.UtcNow.Ticks; }
-
+        var doc = extract.Document!;
         lock (_dbGate)
         {
             if (Volatile.Read(ref _epoch) != expectedEpoch)
@@ -970,8 +1049,6 @@ public sealed class ContentIndexService : IDisposable
             using var conn = OpenConnection();
             EnsureSchema(conn);
 
-            string text = DecodeTextPreservingUnicode(bytes);
-            var doc = new PendingDoc(finalPath, finalDir, finalName, finalExt, bytes.LongLength, mtimeTicks, sha, text);
             int batchesFlushed = 0;
             bool withinBudget = TryWriteDocsWithinBudget(conn, expectedEpoch, [doc], maxIndexBytes, ref batchesFlushed, out _, out int skippedByBudget);
             CheckpointWal(conn, truncate: true);
@@ -980,20 +1057,12 @@ public sealed class ContentIndexService : IDisposable
             var cur = CurrentStatus;
             if (!withinBudget || skippedByBudget > 0 || GetDbAndWalBytes() > maxIndexBytes)
             {
-                int newLimit = cur.SkippedLimitReached + Math.Max(1, skippedByBudget);
+                var c = SkipCounters.FromStatus(cur);
+                c.LimitReached += Math.Max(1, skippedByBudget);
                 string reason = "Risultati parziali: limite spazio disco indice raggiunto.";
-                SaveMetadata(conn, true, reason, DateTime.UtcNow, cur.SkippedLocked, cur.SkippedTooLarge, newLimit);
+                SaveMetadata(conn, true, reason, DateTime.UtcNow, c);
                 CheckpointWal(conn, truncate: true);
-                SetStatus(cur with
-                {
-                    State = ContentIndexState.Incomplete,
-                    IndexedFiles = count,
-                    SkippedLimitReached = newLimit,
-                    IsIncomplete = true,
-                    IncompleteReason = reason,
-                    LastIndexedUtc = DateTime.UtcNow,
-                    IndexSizeBytes = GetDatabaseSizeBytes()
-                });
+                SetStatus(c.ToStatus(ContentIndexState.Incomplete, count, DateTime.UtcNow, GetDatabaseSizeBytes(), true, reason));
             }
             else
             {
@@ -1070,7 +1139,8 @@ public sealed class ContentIndexService : IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             RemovePathOrSubtree(fullPath, watcherEpoch);
-            MarkAndPersistIncomplete(watcherEpoch, $"Risultati parziali: file bloccato durante aggiornamento live ({Path.GetFileName(fullPath)}).", addLocked: 1, addTooLarge: 0, addLimit: 0);
+            var c = new SkipCounters { Locked = 1 };
+            MarkAndPersistIncomplete(watcherEpoch, $"Risultati parziali: file bloccato durante aggiornamento live ({Path.GetFileName(fullPath)}).", c);
         }
         catch { }
     }
@@ -1109,17 +1179,14 @@ public sealed class ContentIndexService : IDisposable
         if (_disposed || filter is null || settings is null || Volatile.Read(ref _epoch) != expectedEpoch || workToken.IsCancellationRequested)
             return Task.CompletedTask;
 
-        Task task = Task.Run(() =>
+        Task task = Task.Run(async () =>
         {
-            int skippedTooLarge = 0;
-            int skippedLocked = 0;
-            int skippedLimit = 0;
+            var counters = new SkipCounters();
             bool hitDiskLimit = false;
             int batchesFlushed = 0;
 
             try
             {
-                long maxFileBytes = Math.Max(1024L, settings.ContentMaxFileBytes);
                 long maxIndexBytes = Math.Max(64L * 1024L, settings.ContentMaxIndexBytes);
                 long maxBatchTextBytes = ComputeMaxBatchTextBytes(maxIndexBytes);
                 var pending = new List<PendingDoc>(MaxBatchDocs);
@@ -1141,65 +1208,42 @@ public sealed class ContentIndexService : IDisposable
                     if (!filter.IsFileAllowed(fi.FullName, root, out _))
                         continue;
 
+                    long maxFileBytes = settings.GetMaxFileBytesForExtension(fi.Extension);
                     long fileLen;
-                    long mtimeTicks;
-                    try
-                    {
-                        fileLen = fi.Length;
-                        mtimeTicks = fi.LastWriteTimeUtc.Ticks;
-                    }
+                    try { fileLen = fi.Length; }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
                         RemovePathOrSubtree(fi.FullName, expectedEpoch);
-                        skippedLocked++;
+                        counters.Locked++;
                         continue;
                     }
 
                     if (fileLen > maxFileBytes)
                     {
                         RemovePathOrSubtree(fi.FullName, expectedEpoch);
-                        skippedTooLarge++;
+                        counters.TooLarge++;
                         continue;
                     }
 
                     if (hitDiskLimit)
                     {
                         RemovePathOrSubtree(fi.FullName, expectedEpoch);
-                        skippedLimit++;
+                        counters.LimitReached++;
                         continue;
                     }
 
-                    VerifiedFileRead? readResult;
-                    try
-                    {
-                        readResult = ReadVerifiedFileBytesAndSha256(filter, fi.FullName, maxFileBytes, out _);
-                    }
-                    catch (FileTooLargeException)
+                    var extract = await ExtractVerifiedDocumentAsync(
+                        filter, settings, fi.FullName, maxFileBytes, existing: null, expectedEpoch, workToken).ConfigureAwait(false);
+
+                    if (extract.SkipReason is not null)
                     {
                         RemovePathOrSubtree(fi.FullName, expectedEpoch);
-                        skippedTooLarge++;
-                        continue;
-                    }
-                    catch (FileNotFoundException)
-                    {
-                        RemovePathOrSubtree(fi.FullName, expectedEpoch);
-                        continue;
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    {
-                        RemovePathOrSubtree(fi.FullName, expectedEpoch);
-                        skippedLocked++;
+                        counters.Add(extract.Outcome);
                         continue;
                     }
 
-                    if (readResult is null)
-                    {
-                        RemovePathOrSubtree(fi.FullName, expectedEpoch);
-                        continue;
-                    }
-
-                    var (bytes, sha, finalPath, finalDir, finalName, finalExt) = readResult;
-                    long estimate = EstimateDocBytes(bytes.LongLength);
+                    var doc = extract.Document!;
+                    long estimate = EstimateDocBytes(doc.Body, doc.SectionsJson);
 
                     if (pending.Count > 0 && pendingBytes + estimate >= maxBatchTextBytes)
                     {
@@ -1212,7 +1256,7 @@ public sealed class ContentIndexService : IDisposable
                             if (!TryWriteDocsWithinBudget(conn, expectedEpoch, pending, maxIndexBytes, ref batchesFlushed, out _, out int skippedBatch))
                             {
                                 hitDiskLimit = true;
-                                skippedLimit += skippedBatch;
+                                counters.LimitReached += skippedBatch;
                             }
                         }
                         pending.Clear();
@@ -1221,12 +1265,12 @@ public sealed class ContentIndexService : IDisposable
 
                     if (hitDiskLimit)
                     {
-                        RemovePathOrSubtree(finalPath, expectedEpoch);
-                        skippedLimit++;
+                        RemovePathOrSubtree(doc.FullPath, expectedEpoch);
+                        counters.LimitReached++;
                         continue;
                     }
 
-                    pending.Add(new PendingDoc(finalPath, finalDir, finalName, finalExt, bytes.LongLength, mtimeTicks, sha, DecodeTextPreservingUnicode(bytes)));
+                    pending.Add(doc);
                     pendingBytes += estimate;
 
                     if (pending.Count >= MaxBatchDocs || pendingBytes >= maxBatchTextBytes)
@@ -1240,7 +1284,7 @@ public sealed class ContentIndexService : IDisposable
                             if (!TryWriteDocsWithinBudget(conn, expectedEpoch, pending, maxIndexBytes, ref batchesFlushed, out _, out int skippedBatch))
                             {
                                 hitDiskLimit = true;
-                                skippedLimit += skippedBatch;
+                                counters.LimitReached += skippedBatch;
                             }
                         }
                         pending.Clear();
@@ -1263,7 +1307,7 @@ public sealed class ContentIndexService : IDisposable
                             if (!TryWriteDocsWithinBudget(conn, expectedEpoch, pending, maxIndexBytes, ref batchesFlushed, out _, out int skippedBatch))
                             {
                                 hitDiskLimit = true;
-                                skippedLimit += skippedBatch;
+                                counters.LimitReached += skippedBatch;
                             }
                         }
                         else
@@ -1271,7 +1315,7 @@ public sealed class ContentIndexService : IDisposable
                             ResetMaxPageCount(conn);
                             foreach (var doc in pending)
                                 DeleteDocByPath(conn, doc.FullPath);
-                            skippedLimit += pending.Count;
+                            counters.LimitReached += pending.Count;
                         }
                         pending.Clear();
                     }
@@ -1282,28 +1326,21 @@ public sealed class ContentIndexService : IDisposable
 
                     int count = CountDocs(conn);
                     var cur = CurrentStatus;
-                    int totalLocked = cur.SkippedLocked + skippedLocked;
-                    int totalLarge = cur.SkippedTooLarge + skippedTooLarge;
-                    int totalLimit = cur.SkippedLimitReached + skippedLimit;
-                    bool incomplete = cur.IsIncomplete || hitDiskLimit || skippedLocked > 0;
+                    var merged = SkipCounters.Merge(SkipCounters.FromStatus(cur), counters);
+                    bool incomplete = cur.IsIncomplete || hitDiskLimit || merged.HasIncompleteCondition;
                     string? reason = incomplete
-                        ? BuildIncompleteReason(false, hitDiskLimit || totalLimit > 0, totalLocked)
+                        ? BuildIncompleteReason(false, hitDiskLimit || merged.LimitReached > 0, merged)
                         : null;
 
-                    SaveMetadata(conn, incomplete, reason, DateTime.UtcNow, totalLocked, totalLarge, totalLimit);
+                    SaveMetadata(conn, incomplete, reason, DateTime.UtcNow, merged);
                     CheckpointWal(conn, truncate: true);
-                    SetStatus(cur with
-                    {
-                        State = incomplete ? ContentIndexState.Incomplete : ContentIndexState.Idle,
-                        IndexedFiles = count,
-                        SkippedTooLarge = totalLarge,
-                        SkippedLocked = totalLocked,
-                        SkippedLimitReached = totalLimit,
-                        LastIndexedUtc = DateTime.UtcNow,
-                        IndexSizeBytes = GetDatabaseSizeBytes(),
-                        IsIncomplete = incomplete,
-                        IncompleteReason = reason
-                    });
+                    SetStatus(merged.ToStatus(
+                        incomplete ? ContentIndexState.Incomplete : ContentIndexState.Idle,
+                        count,
+                        DateTime.UtcNow,
+                        GetDatabaseSizeBytes(),
+                        incomplete,
+                        reason));
                 }
                 NotifyIndexChanged();
             }
@@ -1311,18 +1348,170 @@ public sealed class ContentIndexService : IDisposable
             {
                 if (Volatile.Read(ref _epoch) != expectedEpoch)
                     return;
-                MarkAndPersistIncomplete(expectedEpoch, "Riconciliazione sottocartella interrotta (risultati parziali).", skippedLocked, skippedTooLarge, skippedLimit);
+                MarkAndPersistIncomplete(expectedEpoch, "Riconciliazione sottocartella interrotta (risultati parziali).", counters);
             }
             catch (Exception ex)
             {
                 if (Volatile.Read(ref _epoch) != expectedEpoch)
                     return;
-                MarkAndPersistIncomplete(expectedEpoch, $"Errore riconciliazione sottocartella: {ex.Message}", skippedLocked, skippedTooLarge, skippedLimit);
+                MarkAndPersistIncomplete(expectedEpoch, $"Errore riconciliazione sottocartella: {ex.Message}", counters);
             }
         });
 
         TrackBackgroundTask(task);
         return task;
+    }
+
+    private async Task<ExtractOutcome> ExtractVerifiedDocumentAsync(
+        ContentPathFilter filter,
+        EverythingSettings settings,
+        string fullPath,
+        long maxFileBytes,
+        Dictionary<string, ExistingDocMeta>? existing,
+        long expectedEpoch,
+        CancellationToken ct)
+    {
+        string ext = Path.GetExtension(fullPath);
+        bool isRich = ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".docx", StringComparison.OrdinalIgnoreCase);
+        var limits = DocumentExtractionLimits.FromSettings(settings);
+        var timeout = TimeSpan.FromSeconds(Math.Max(1, settings.ContentExtractionTimeoutSeconds));
+
+        for (int attempt = 0; attempt <= MaxMidExtractionRetries; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (Volatile.Read(ref _epoch) != expectedEpoch)
+                throw new OperationCanceledException(ct);
+
+            VerifiedFileRead? read;
+            try
+            {
+                read = ReadVerifiedFileBytesAndSha256(filter, fullPath, maxFileBytes, out string? skipReason);
+                if (read is null)
+                    return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, skipReason ?? "excluded");
+            }
+            catch (FileTooLargeException)
+            {
+                return new ExtractOutcome(null, null, ContentExtractionOutcome.TooLarge, "file_too_large");
+            }
+            catch (FileNotFoundException)
+            {
+                return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, "file_removed");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, ex.Message);
+            }
+
+            if (existing is not null &&
+                existing.TryGetValue(read.FinalPath, out var exDoc) &&
+                exDoc.SizeBytes == read.Bytes.LongLength &&
+                exDoc.ModifiedUtcTicks == read.ModifiedUtcTicks &&
+                string.Equals(exDoc.Sha256, read.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return new ExtractOutcome(null, read.FinalPath, ContentExtractionOutcome.Success, null);
+            }
+
+            DocumentExtractionResult extracted;
+            if (ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+            {
+                extracted = await EnsureWorkerPool(settings)
+                    .ExtractAsync(WorkerDocumentFormat.Pdf, read.Bytes, limits, timeout, ct)
+                    .ConfigureAwait(false);
+            }
+            else if (ext.Equals(".docx", StringComparison.OrdinalIgnoreCase))
+            {
+                extracted = await EnsureWorkerPool(settings)
+                    .ExtractAsync(WorkerDocumentFormat.Docx, read.Bytes, limits, timeout, ct)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                extracted = PlainTextContentExtractor.Extract(read.Bytes, limits);
+            }
+
+            if (Volatile.Read(ref _epoch) != expectedEpoch)
+                throw new OperationCanceledException(ct);
+
+            if (extracted.Outcome != ContentExtractionOutcome.Success)
+                return new ExtractOutcome(null, null, extracted.Outcome, extracted.Detail ?? extracted.Outcome.ToString());
+
+            AfterWorkerExtractBeforeCommitForTest?.Invoke(read.FinalPath);
+
+            // Verifica TOCTOU post-worker per PDF/DOCX: se il file è cambiato o è diventato link,
+            // scarta l'estratto obsoleto e riprova (o rimuove la voce se non più autorizzato).
+            if (isRich)
+            {
+                var (unchanged, verifyReason) = ReverifyVerifiedRead(filter, fullPath, maxFileBytes, read);
+                if (!unchanged)
+                {
+                    if (verifyReason is "file_mutated_during_extraction" && attempt < MaxMidExtractionRetries)
+                        continue;
+                    if (verifyReason is "file_too_large_after_extract")
+                        return new ExtractOutcome(null, null, ContentExtractionOutcome.TooLarge, verifyReason);
+                    return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, verifyReason ?? "revoked_during_extract");
+                }
+            }
+
+            string sectionsJson = extracted.Sections.Count > 0
+                ? JsonSerializer.Serialize(extracted.Sections, SectionsJsonOptions)
+                : "";
+
+            var doc = new PendingDoc(
+                read.FinalPath,
+                read.FinalDir,
+                read.FinalName,
+                read.FinalExt,
+                read.Bytes.LongLength,
+                read.ModifiedUtcTicks,
+                read.Sha256,
+                extracted.Text,
+                sectionsJson);
+            return new ExtractOutcome(doc, null, ContentExtractionOutcome.Success, null);
+        }
+
+        return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, "file_mutated_during_extraction");
+    }
+
+    private void FlushPendingIntoDb(
+        long myEpoch,
+        List<PendingDoc> pendingUpserts,
+        long maxIndexBytes,
+        ref int batchesFlushed,
+        ref bool hitDiskLimit,
+        SkipCounters counters,
+        ref int indexedCount,
+        IProgress<ContentIndexStatus>? progress)
+    {
+        lock (_dbGate)
+        {
+            if (Volatile.Read(ref _epoch) != myEpoch)
+                throw new OperationCanceledException();
+
+            using var conn = OpenConnection();
+            EnsureSchema(conn);
+            if (!TryWriteDocsWithinBudget(conn, myEpoch, pendingUpserts, maxIndexBytes, ref batchesFlushed, out _, out int skippedBatch))
+            {
+                hitDiskLimit = true;
+                counters.LimitReached += skippedBatch;
+            }
+            ReportMidProgress(conn, ref indexedCount, counters, hitDiskLimit, progress);
+        }
+    }
+
+    private void RemoveExistingDocFromDb(long myEpoch, Dictionary<string, ExistingDocMeta> existing, string fullPath)
+    {
+        if (!existing.ContainsKey(fullPath))
+            return;
+
+        lock (_dbGate)
+        {
+            if (Volatile.Read(ref _epoch) != myEpoch || !File.Exists(_dbPath))
+                return;
+            using var conn = OpenConnection();
+            EnsureSchema(conn);
+            RemoveDocIfExists(conn, existing, fullPath);
+        }
     }
 
     private Task TriggerReconciliationAsync(string reason)
@@ -1338,8 +1527,6 @@ public sealed class ContentIndexService : IDisposable
             IncompleteReason = reason
         });
 
-        // RebuildOrUpdateAsync invoca AdvanceEpochAndCancelWork(), che annulla automaticamente
-        // eventuali riconciliazioni/lavori precedenti senza auto-annullarsi.
         return RebuildOrUpdateAsync(settings, progress: null, ct: CancellationToken.None);
     }
 
@@ -1396,7 +1583,7 @@ public sealed class ContentIndexService : IDisposable
     /// <summary>
     /// Scrive un batch di documenti rispettando rigorosamente il budget DB+WAL tramite
     /// PRAGMA max_page_count (rollback pre-commit su SQLITE_FULL), margine WAL e checkpoint.
-    /// Per ogni documento saltato perché non rientra nel budget rimuove l'eventuale estratto obsoleto.
+    /// Contabilizza il testo estratto effettivo e le sezioni JSON (non solo il peso compresso).
     /// </summary>
     private bool TryWriteDocsWithinBudget(
         SqliteConnection conn,
@@ -1424,7 +1611,6 @@ public sealed class ContentIndexService : IDisposable
             ? Math.Max(4L * 1024, maxIndexBytes - 44L * 1024)
             : Math.Max(4L * 1024, maxIndexBytes - walReserve - 44L * 1024);
 
-        // Mantieni WAL sotto la riserva prima di tentare nuove scritture.
         if (GetFileSizeSafe(_dbPath + "-wal") > Math.Max(16L * 1024, walReserve / 2))
             CheckpointWal(conn, truncate: true);
 
@@ -1432,7 +1618,7 @@ public sealed class ContentIndexService : IDisposable
         var candidates = new List<PendingDoc>(docs.Count);
         foreach (var doc in docs)
         {
-            if (EstimateDocBytes(doc.SizeBytes) > singleDocCeiling)
+            if (EstimateDocBytes(doc.Body, doc.SectionsJson) > singleDocCeiling)
             {
                 ResetMaxPageCount(conn);
                 DeleteDocByPath(conn, doc.FullPath);
@@ -1486,7 +1672,7 @@ public sealed class ContentIndexService : IDisposable
                     budgetExhausted = true;
             }
         }
-        catch (SqliteException ex) when (ex.SqliteErrorCode == 13) // SQLITE_FULL: limite max_page_count prima del commit
+        catch (SqliteException ex) when (ex.SqliteErrorCode == 13)
         {
             budgetExhausted = true;
             ResetMaxPageCount(conn);
@@ -1500,7 +1686,6 @@ public sealed class ContentIndexService : IDisposable
                 return false;
             }
 
-            // Fallback per singolo documento: inserisce finché c'è spazio e rimuove eventuali vecchi estratti dei saltati.
             for (int i = 0; i < candidates.Count; i++)
             {
                 if (Volatile.Read(ref _epoch) != expectedEpoch)
@@ -1540,6 +1725,47 @@ public sealed class ContentIndexService : IDisposable
         }
 
         return !budgetExhausted;
+    }
+
+    private static string? ResolveMatchLocation(string docBody, IReadOnlyList<DocumentSectionSpan> sections, IReadOnlyList<string> terms)
+    {
+        if (sections.Count == 0 || terms.Count == 0)
+            return null;
+
+        var compareInfo = CultureInfo.InvariantCulture.CompareInfo;
+        const CompareOptions opts = CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace;
+        int firstHit = -1;
+        foreach (string term in terms.Where(t => !string.IsNullOrWhiteSpace(t)).OrderByDescending(t => t.Length))
+        {
+            int found = compareInfo.IndexOf(docBody, term, 0, opts);
+            if (found >= 0 && (firstHit < 0 || found < firstHit))
+                firstHit = found;
+        }
+        return firstHit >= 0 ? FindSectionLabelForOffset(sections, firstHit) : null;
+    }
+
+    private static string? FindSectionLabelForOffset(IReadOnlyList<DocumentSectionSpan> sections, int offset)
+    {
+        foreach (var sec in sections)
+        {
+            if (offset >= sec.StartChar && offset <= sec.EndChar)
+                return sec.Label;
+        }
+        return null;
+    }
+
+    private static List<DocumentSectionSpan> DeserializeSections(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return [];
+        try
+        {
+            return JsonSerializer.Deserialize<List<DocumentSectionSpan>>(json, SectionsJsonOptions) ?? [];
+        }
+        catch
+        {
+            return [];
+        }
     }
 
     private static void DeleteDocByPath(SqliteConnection conn, string fullPath)
@@ -1621,30 +1847,24 @@ public sealed class ContentIndexService : IDisposable
     private void ReportMidProgress(
         SqliteConnection conn,
         ref int indexedCount,
-        int skippedTooLarge,
-        int skippedLocked,
-        int skippedLimit,
-        int skippedExcluded,
+        SkipCounters counters,
         bool hitDiskLimit,
         IProgress<ContentIndexStatus>? progress)
     {
         indexedCount = CountDocs(conn);
-        var mid = new ContentIndexStatus(
+        bool incomplete = hitDiskLimit || counters.HasIncompleteCondition;
+        var mid = counters.ToStatus(
             IsPaused ? ContentIndexState.Paused : ContentIndexState.Indexing,
             indexedCount,
-            skippedTooLarge,
-            skippedLocked,
-            skippedLimit,
-            skippedExcluded,
             null,
             GetDatabaseSizeBytes(),
-            hitDiskLimit || skippedLocked > 0,
-            BuildIncompleteReason(false, hitDiskLimit, skippedLocked));
+            incomplete,
+            BuildIncompleteReason(false, hitDiskLimit, counters));
         SetStatus(mid);
         progress?.Report(mid);
     }
 
-    private void MarkAndPersistIncomplete(long expectedEpoch, string reason, int addLocked, int addTooLarge, int addLimit)
+    private void MarkAndPersistIncomplete(long expectedEpoch, string reason, SkipCounters delta)
     {
         if (Volatile.Read(ref _epoch) != expectedEpoch)
             return;
@@ -1655,9 +1875,7 @@ public sealed class ContentIndexService : IDisposable
                 return;
 
             var s = CurrentStatus;
-            int totalLocked = s.SkippedLocked + addLocked;
-            int totalLarge = s.SkippedTooLarge + addTooLarge;
-            int totalLimit = s.SkippedLimitReached + addLimit;
+            var merged = SkipCounters.Merge(SkipCounters.FromStatus(s), delta);
 
             if (File.Exists(_dbPath))
             {
@@ -1665,26 +1883,17 @@ public sealed class ContentIndexService : IDisposable
                 {
                     using var conn = OpenConnection();
                     EnsureSchema(conn);
-                    SaveMetadata(conn, true, reason, DateTime.UtcNow, totalLocked, totalLarge, totalLimit);
+                    SaveMetadata(conn, true, reason, DateTime.UtcNow, merged);
                     CheckpointWal(conn, truncate: false);
                 }
                 catch { }
             }
 
-            SetStatus(s with
-            {
-                State = ContentIndexState.Incomplete,
-                SkippedLocked = totalLocked,
-                SkippedTooLarge = totalLarge,
-                SkippedLimitReached = totalLimit,
-                IsIncomplete = true,
-                IncompleteReason = reason,
-                IndexSizeBytes = GetDatabaseSizeBytes()
-            });
+            SetStatus(merged.ToStatus(ContentIndexState.Incomplete, s.IndexedFiles, s.LastIndexedUtc, GetDatabaseSizeBytes(), true, reason));
         }
     }
 
-    private void PersistIncompleteErrorSafe(string reason, int skippedLocked, int skippedTooLarge, int skippedLimit)
+    private void PersistIncompleteErrorSafe(string reason, SkipCounters counters)
     {
         try
         {
@@ -1692,7 +1901,7 @@ public sealed class ContentIndexService : IDisposable
             {
                 using var conn = OpenConnection();
                 EnsureSchema(conn);
-                SaveMetadata(conn, true, reason, DateTime.UtcNow, skippedLocked, skippedTooLarge, skippedLimit);
+                SaveMetadata(conn, true, reason, DateTime.UtcNow, counters);
                 CheckpointWal(conn, truncate: true);
             }
         }
@@ -1719,11 +1928,6 @@ public sealed class ContentIndexService : IDisposable
         CompactAndVerifyCheckpoint(conn, rebuildFts: false);
     }
 
-    /// <summary>
-    /// Compatta le pagine attive del database (e ricostruisce l'indice FTS5 quando restano documenti
-    /// autorizzati) e verifica che il checkpoint WAL TRUNCATE sia completato senza pagine bloccate.
-    /// Non sostituisce una cancellazione forense su supporto fisico.
-    /// </summary>
     private static void CompactAndVerifyCheckpoint(SqliteConnection conn, bool rebuildFts)
     {
         using (var bt = conn.CreateCommand())
@@ -1782,6 +1986,7 @@ public sealed class ContentIndexService : IDisposable
         try { prevWork.Cancel(); } catch { }
         try { prevWork.Dispose(); } catch { }
         _pauseGate.Set();
+        _workerPool?.CancelAndDrainAllWorkers();
         return next;
     }
 
@@ -1823,34 +2028,67 @@ public sealed class ContentIndexService : IDisposable
         return conn;
     }
 
+    /// <summary>
+    /// Crea lo schema e migra transazionalmente i database Fase 1 aggiungendo sections_json
+    /// senza mai modificare le impostazioni né abilitare PDF/DOCX.
+    /// </summary>
     private static void EnsureSchema(SqliteConnection conn)
     {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            CREATE TABLE IF NOT EXISTS content_docs (
-                doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                full_path TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                directory TEXT NOT NULL COLLATE NOCASE,
-                name TEXT NOT NULL COLLATE NOCASE,
-                extension TEXT NOT NULL COLLATE NOCASE,
-                size_bytes INTEGER NOT NULL,
-                modified_utc_ticks INTEGER NOT NULL,
-                content_sha256 TEXT NOT NULL,
-                indexed_utc_ticks INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_content_docs_dir ON content_docs(directory);
-            CREATE INDEX IF NOT EXISTS idx_content_docs_ext ON content_docs(extension);
-            CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(
-                name,
-                body,
-                tokenize='unicode61 remove_diacritics 2'
-            );
-            CREATE TABLE IF NOT EXISTS content_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            """;
-        cmd.ExecuteNonQuery();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE TABLE IF NOT EXISTS content_docs (
+                    doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    full_path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    directory TEXT NOT NULL COLLATE NOCASE,
+                    name TEXT NOT NULL COLLATE NOCASE,
+                    extension TEXT NOT NULL COLLATE NOCASE,
+                    size_bytes INTEGER NOT NULL,
+                    modified_utc_ticks INTEGER NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    indexed_utc_ticks INTEGER NOT NULL,
+                    sections_json TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_content_docs_dir ON content_docs(directory);
+                CREATE INDEX IF NOT EXISTS idx_content_docs_ext ON content_docs(extension);
+                CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(
+                    name,
+                    body,
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+                CREATE TABLE IF NOT EXISTS content_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        bool hasSectionsColumn = false;
+        using (var info = conn.CreateCommand())
+        {
+            info.CommandText = "PRAGMA table_info(content_docs);";
+            using var reader = info.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), "sections_json", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasSectionsColumn = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasSectionsColumn)
+        {
+            using var tx = conn.BeginTransaction();
+            using var alter = conn.CreateCommand();
+            alter.Transaction = tx;
+            alter.CommandText = "ALTER TABLE content_docs ADD COLUMN sections_json TEXT NOT NULL DEFAULT '';";
+            alter.ExecuteNonQuery();
+            SetMeta(conn, "schema_version", CurrentSchemaVersion, tx);
+            tx.Commit();
+        }
     }
 
     private static Dictionary<string, ExistingDocMeta> LoadExistingDocMetadata(SqliteConnection conn)
@@ -1885,8 +2123,8 @@ public sealed class ContentIndexService : IDisposable
         using var insDoc = conn.CreateCommand();
         insDoc.Transaction = tx;
         insDoc.CommandText = """
-            INSERT INTO content_docs (full_path, directory, name, extension, size_bytes, modified_utc_ticks, content_sha256, indexed_utc_ticks)
-            VALUES ($p, $d, $n, $e, $s, $m, $h, $i);
+            INSERT INTO content_docs (full_path, directory, name, extension, size_bytes, modified_utc_ticks, content_sha256, indexed_utc_ticks, sections_json)
+            VALUES ($p, $d, $n, $e, $s, $m, $h, $i, $sec);
             SELECT last_insert_rowid();
             """;
         var piP = insDoc.Parameters.Add("$p", SqliteType.Text);
@@ -1897,12 +2135,13 @@ public sealed class ContentIndexService : IDisposable
         var piM = insDoc.Parameters.Add("$m", SqliteType.Integer);
         var piH = insDoc.Parameters.Add("$h", SqliteType.Text);
         var piI = insDoc.Parameters.Add("$i", SqliteType.Integer);
+        var piSec = insDoc.Parameters.Add("$sec", SqliteType.Text);
 
         using var updDoc = conn.CreateCommand();
         updDoc.Transaction = tx;
         updDoc.CommandText = """
             UPDATE content_docs
-            SET directory=$d, name=$n, extension=$e, size_bytes=$s, modified_utc_ticks=$m, content_sha256=$h, indexed_utc_ticks=$i
+            SET directory=$d, name=$n, extension=$e, size_bytes=$s, modified_utc_ticks=$m, content_sha256=$h, indexed_utc_ticks=$i, sections_json=$sec
             WHERE doc_id=$id
             """;
         var puId = updDoc.Parameters.Add("$id", SqliteType.Integer);
@@ -1913,6 +2152,7 @@ public sealed class ContentIndexService : IDisposable
         var puM = updDoc.Parameters.Add("$m", SqliteType.Integer);
         var puH = updDoc.Parameters.Add("$h", SqliteType.Text);
         var puI = updDoc.Parameters.Add("$i", SqliteType.Integer);
+        var puSec = updDoc.Parameters.Add("$sec", SqliteType.Text);
 
         using var delFts = conn.CreateCommand();
         delFts.Transaction = tx;
@@ -1942,6 +2182,7 @@ public sealed class ContentIndexService : IDisposable
                 puM.Value = doc.ModifiedUtcTicks;
                 puH.Value = doc.Sha256;
                 puI.Value = nowTicks;
+                puSec.Value = doc.SectionsJson;
                 updDoc.ExecuteNonQuery();
 
                 pdId.Value = id;
@@ -1957,6 +2198,7 @@ public sealed class ContentIndexService : IDisposable
                 piM.Value = doc.ModifiedUtcTicks;
                 piH.Value = doc.Sha256;
                 piI.Value = nowTicks;
+                piSec.Value = doc.SectionsJson;
                 docId = (long)insDoc.ExecuteScalar()!;
             }
 
@@ -1996,21 +2238,26 @@ public sealed class ContentIndexService : IDisposable
         bool isIncomplete,
         string? reason,
         DateTime lastIndexedUtc,
-        int skippedLocked,
-        int skippedTooLarge,
-        int skippedLimit)
+        SkipCounters counters)
     {
+        SetMeta(conn, "schema_version", CurrentSchemaVersion);
         SetMeta(conn, "is_incomplete", isIncomplete ? "1" : "0");
         SetMeta(conn, "incomplete_reason", reason ?? "");
         SetMeta(conn, "last_indexed_utc", lastIndexedUtc.Ticks.ToString(CultureInfo.InvariantCulture));
-        SetMeta(conn, "skipped_locked", skippedLocked.ToString(CultureInfo.InvariantCulture));
-        SetMeta(conn, "skipped_too_large", skippedTooLarge.ToString(CultureInfo.InvariantCulture));
-        SetMeta(conn, "skipped_limit", skippedLimit.ToString(CultureInfo.InvariantCulture));
+        SetMeta(conn, "skipped_locked", counters.Locked.ToString(CultureInfo.InvariantCulture));
+        SetMeta(conn, "skipped_too_large", counters.TooLarge.ToString(CultureInfo.InvariantCulture));
+        SetMeta(conn, "skipped_limit", counters.LimitReached.ToString(CultureInfo.InvariantCulture));
+        SetMeta(conn, "skipped_no_text", counters.NoText.ToString(CultureInfo.InvariantCulture));
+        SetMeta(conn, "skipped_encrypted", counters.Encrypted.ToString(CultureInfo.InvariantCulture));
+        SetMeta(conn, "skipped_corrupted", counters.Corrupted.ToString(CultureInfo.InvariantCulture));
+        SetMeta(conn, "skipped_timeout", counters.Timeout.ToString(CultureInfo.InvariantCulture));
+        SetMeta(conn, "skipped_worker_errors", counters.WorkerErrors.ToString(CultureInfo.InvariantCulture));
     }
 
-    private static void SetMeta(SqliteConnection conn, string key, string value)
+    private static void SetMeta(SqliteConnection conn, string key, string value, SqliteTransaction? tx = null)
     {
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             INSERT INTO content_meta (key, value) VALUES ($k, $v)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -2044,17 +2291,28 @@ public sealed class ContentIndexService : IDisposable
                 DateTime? lastUtc = long.TryParse(meta.GetValueOrDefault("last_indexed_utc"), out long t) && t > 0
                     ? new DateTime(t, DateTimeKind.Utc)
                     : null;
-                int locked = int.TryParse(meta.GetValueOrDefault("skipped_locked"), out int l) ? l : 0;
-                int tooLarge = int.TryParse(meta.GetValueOrDefault("skipped_too_large"), out int tl) ? tl : 0;
-                int limit = int.TryParse(meta.GetValueOrDefault("skipped_limit"), out int lm) ? lm : 0;
 
-                SetStatus(new ContentIndexStatus(
+                var c = new SkipCounters
+                {
+                    Locked = ParseInt(meta.GetValueOrDefault("skipped_locked")),
+                    TooLarge = ParseInt(meta.GetValueOrDefault("skipped_too_large")),
+                    LimitReached = ParseInt(meta.GetValueOrDefault("skipped_limit")),
+                    NoText = ParseInt(meta.GetValueOrDefault("skipped_no_text")),
+                    Encrypted = ParseInt(meta.GetValueOrDefault("skipped_encrypted")),
+                    Corrupted = ParseInt(meta.GetValueOrDefault("skipped_corrupted")),
+                    Timeout = ParseInt(meta.GetValueOrDefault("skipped_timeout")),
+                    WorkerErrors = ParseInt(meta.GetValueOrDefault("skipped_worker_errors"))
+                };
+
+                SetStatus(c.ToStatus(
                     incomplete ? ContentIndexState.Incomplete : ContentIndexState.Idle,
-                    count, tooLarge, locked, limit, 0, lastUtc, GetDatabaseSizeBytes(), incomplete, reason));
+                    count, lastUtc, GetDatabaseSizeBytes(), incomplete, reason));
             }
         }
         catch { }
     }
+
+    private static int ParseInt(string? value) => int.TryParse(value, out int n) ? n : 0;
 
     private VerifiedFileRead? ReadVerifiedFileBytesAndSha256(
         ContentPathFilter filter,
@@ -2072,10 +2330,19 @@ public sealed class ContentIndexService : IDisposable
             if (fs.CanSeek && fs.Length > maxBytes)
                 throw new FileTooLargeException();
 
-            string finalPath = ContentPathFilter.TryGetFinalPathByHandle(fs.SafeFileHandle) ?? Path.GetFullPath(fullPath);
+            VerifiedFileIdentity? identity = ContentPathFilter.TryGetVerifiedFileIdentity(fs.SafeFileHandle, out var idVal)
+                ? idVal
+                : null;
+            string finalPath = identity?.FinalPath ?? ContentPathFilter.TryGetFinalPathByHandle(fs.SafeFileHandle) ?? Path.GetFullPath(fullPath);
             string finalDir = Path.GetDirectoryName(finalPath) ?? "";
             string finalName = Path.GetFileName(finalPath);
             string finalExt = Path.GetExtension(finalPath);
+            long mtimeTicks = identity?.LastWriteUtcTicks ?? 0;
+            if (mtimeTicks == 0)
+            {
+                try { mtimeTicks = File.GetLastWriteTimeUtc(finalPath).Ticks; }
+                catch { mtimeTicks = DateTime.UtcNow.Ticks; }
+            }
 
             byte[] buffer = ArrayPool<byte>.Shared.Rent(16384);
             using var ms = new MemoryStream(Math.Min((int)Math.Min(fs.CanSeek ? fs.Length : 65536, 1024 * 1024), 65536));
@@ -2092,7 +2359,7 @@ public sealed class ContentIndexService : IDisposable
                     hasher.AppendData(buffer, 0, read);
                     ms.Write(buffer, 0, read);
                 }
-                return new VerifiedFileRead(ms.ToArray(), Convert.ToHexString(hasher.GetHashAndReset()), finalPath, finalDir, finalName, finalExt);
+                return new VerifiedFileRead(ms.ToArray(), Convert.ToHexString(hasher.GetHashAndReset()), finalPath, finalDir, finalName, finalExt, mtimeTicks, identity);
             }
             finally
             {
@@ -2104,8 +2371,8 @@ public sealed class ContentIndexService : IDisposable
     private static long ComputeMaxBatchTextBytes(long maxIndexBytes) =>
         Math.Min(8L * 1024 * 1024, Math.Max(16L * 1024, maxIndexBytes / 8));
 
-    private static long EstimateDocBytes(long rawBytes) =>
-        rawBytes * 2 + 512;
+    private static long EstimateDocBytes(string body, string sectionsJson) =>
+        Encoding.UTF8.GetByteCount(body) * 2L + Encoding.UTF8.GetByteCount(sectionsJson) + 1024L;
 
     private static long GetFileSizeSafe(string path)
     {
@@ -2116,19 +2383,22 @@ public sealed class ContentIndexService : IDisposable
     private long GetDbAndWalBytes() =>
         GetFileSizeSafe(_dbPath) + GetFileSizeSafe(_dbPath + "-wal");
 
-    private long GetDatabaseSizeBytes()
-    {
-        return GetFileSizeSafe(_dbPath)
-            + GetFileSizeSafe(_dbPath + "-wal")
-            + GetFileSizeSafe(_dbPath + "-shm");
-    }
+    private long GetDatabaseSizeBytes() =>
+        GetFileSizeSafe(_dbPath)
+        + GetFileSizeSafe(_dbPath + "-wal")
+        + GetFileSizeSafe(_dbPath + "-shm");
 
-    private static string? BuildIncompleteReason(bool cancelled, bool hitLimit, int skippedLocked)
+    private static string? BuildIncompleteReason(bool cancelled, bool hitLimit, SkipCounters counters)
     {
         var parts = new List<string>();
         if (cancelled) parts.Add("indicizzazione annullata");
         if (hitLimit) parts.Add("limite spazio disco indice raggiunto");
-        if (skippedLocked > 0) parts.Add($"{skippedLocked} file bloccati o non leggibili");
+        if (counters.Locked > 0) parts.Add($"{counters.Locked} file bloccati o non leggibili");
+        if (counters.Timeout > 0) parts.Add($"{counters.Timeout} file in timeout");
+        if (counters.WorkerErrors > 0) parts.Add($"{counters.WorkerErrors} errori worker isolato PDF/DOCX");
+        if (counters.Corrupted > 0) parts.Add($"{counters.Corrupted} file corrotti");
+        if (counters.Encrypted > 0) parts.Add($"{counters.Encrypted} file cifrati");
+        if (counters.NoText > 0) parts.Add($"{counters.NoText} file senza testo");
         return parts.Count == 0 ? null : $"Risultati parziali: {string.Join(", ", parts)}.";
     }
 
@@ -2163,6 +2433,11 @@ public sealed class ContentIndexService : IDisposable
         if (_disposed) return;
         _disposed = true;
         AdvanceEpochAndCancelWork();
+        lock (_workerGate)
+        {
+            _workerPool?.Dispose();
+            _workerPool = null;
+        }
         _pauseGate.Dispose();
         try { _workCts.Dispose(); } catch { }
         try
@@ -2174,8 +2449,132 @@ public sealed class ContentIndexService : IDisposable
         catch { }
     }
 
+    private sealed class SkipCounters
+    {
+        public int TooLarge;
+        public int Locked;
+        public int LimitReached;
+        public int ExcludedOrLink;
+        public int NoText;
+        public int Encrypted;
+        public int Corrupted;
+        public int Timeout;
+        public int WorkerErrors;
+
+        public bool HasIncompleteCondition => Locked > 0 || Timeout > 0 || WorkerErrors > 0 || Corrupted > 0 || Encrypted > 0;
+
+        public void Add(ContentExtractionOutcome outcome)
+        {
+            switch (outcome)
+            {
+                case ContentExtractionOutcome.NoTextScanOrEmpty: NoText++; break;
+                case ContentExtractionOutcome.EncryptedOrProtected: Encrypted++; break;
+                case ContentExtractionOutcome.CorruptedOrMalformed: Corrupted++; break;
+                case ContentExtractionOutcome.TooLarge: TooLarge++; break;
+                case ContentExtractionOutcome.Timeout: Timeout++; break;
+                case ContentExtractionOutcome.WorkerError: WorkerErrors++; break;
+                case ContentExtractionOutcome.LockedOrInaccessible: Locked++; break;
+            }
+        }
+
+        public static SkipCounters FromStatus(ContentIndexStatus s) => new()
+        {
+            TooLarge = s.SkippedTooLarge,
+            Locked = s.SkippedLocked,
+            LimitReached = s.SkippedLimitReached,
+            ExcludedOrLink = s.SkippedExcludedOrLink,
+            NoText = s.SkippedNoText,
+            Encrypted = s.SkippedEncrypted,
+            Corrupted = s.SkippedCorrupted,
+            Timeout = s.SkippedTimeout,
+            WorkerErrors = s.SkippedWorkerErrors
+        };
+
+        public static SkipCounters Merge(SkipCounters a, SkipCounters b) => new()
+        {
+            TooLarge = a.TooLarge + b.TooLarge,
+            Locked = a.Locked + b.Locked,
+            LimitReached = a.LimitReached + b.LimitReached,
+            ExcludedOrLink = a.ExcludedOrLink + b.ExcludedOrLink,
+            NoText = a.NoText + b.NoText,
+            Encrypted = a.Encrypted + b.Encrypted,
+            Corrupted = a.Corrupted + b.Corrupted,
+            Timeout = a.Timeout + b.Timeout,
+            WorkerErrors = a.WorkerErrors + b.WorkerErrors
+        };
+
+        public ContentIndexStatus ToStatus(
+            ContentIndexState state,
+            int indexedFiles,
+            DateTime? lastIndexedUtc,
+            long indexSizeBytes,
+            bool isIncomplete,
+            string? incompleteReason) => new(
+            state,
+            indexedFiles,
+            TooLarge,
+            Locked,
+            LimitReached,
+            ExcludedOrLink,
+            lastIndexedUtc,
+            indexSizeBytes,
+            isIncomplete,
+            incompleteReason,
+            ErrorMessage: null,
+            SkippedNoText: NoText,
+            SkippedEncrypted: Encrypted,
+            SkippedCorrupted: Corrupted,
+            SkippedTimeout: Timeout,
+            SkippedWorkerErrors: WorkerErrors);
+    }
+
+    private (bool Unchanged, string? Reason) ReverifyVerifiedRead(
+        ContentPathFilter filter,
+        string fullPath,
+        long maxFileBytes,
+        VerifiedFileRead originalRead)
+    {
+        VerifiedFileRead? verifyRead;
+        try
+        {
+            verifyRead = ReadVerifiedFileBytesAndSha256(filter, fullPath, maxFileBytes, out string? vSkip);
+            if (verifyRead is null)
+                return (false, vSkip ?? "revoked_during_extract");
+        }
+        catch (FileTooLargeException)
+        {
+            return (false, "file_too_large_after_extract");
+        }
+        catch (FileNotFoundException)
+        {
+            return (false, "file_removed_during_extract");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (false, ex.Message);
+        }
+
+        bool unchanged = string.Equals(verifyRead.Sha256, originalRead.Sha256, StringComparison.OrdinalIgnoreCase)
+            && verifyRead.Bytes.LongLength == originalRead.Bytes.LongLength
+            && verifyRead.ModifiedUtcTicks == originalRead.ModifiedUtcTicks
+            && string.Equals(verifyRead.FinalPath, originalRead.FinalPath, StringComparison.OrdinalIgnoreCase);
+
+        if (originalRead.Identity.HasValue && verifyRead.Identity.HasValue)
+        {
+            unchanged &= originalRead.Identity.Value.VolumeSerialNumber == verifyRead.Identity.Value.VolumeSerialNumber
+                && originalRead.Identity.Value.FileIndex == verifyRead.Identity.Value.FileIndex;
+        }
+        else if (originalRead.Identity.HasValue != verifyRead.Identity.HasValue)
+        {
+            unchanged = false;
+        }
+
+        return unchanged ? (true, null) : (false, "file_mutated_during_extraction");
+    }
+
     private sealed class FileTooLargeException : Exception;
     private sealed record ExistingDocMeta(long DocId, long SizeBytes, long ModifiedUtcTicks, string Sha256);
-    private sealed record VerifiedFileRead(byte[] Bytes, string Sha256, string FinalPath, string FinalDir, string FinalName, string FinalExt);
-    private sealed record PendingDoc(string FullPath, string Directory, string Name, string Extension, long SizeBytes, long ModifiedUtcTicks, string Sha256, string Body);
+    private sealed record VerifiedFileRead(byte[] Bytes, string Sha256, string FinalPath, string FinalDir, string FinalName, string FinalExt, long ModifiedUtcTicks, VerifiedFileIdentity? Identity);
+    private sealed record PendingDoc(string FullPath, string Directory, string Name, string Extension, long SizeBytes, long ModifiedUtcTicks, string Sha256, string Body, string SectionsJson);
+    private sealed record ExtractOutcome(PendingDoc? Document, string? UnchangedExistingPath, ContentExtractionOutcome Outcome, string? SkipReason);
 }

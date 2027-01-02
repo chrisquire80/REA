@@ -96,6 +96,7 @@ jobs:
                 "NoreaLauncher.exe",
                 "WinSCPREA.exe",
                 "EverythingREA.exe",
+                "EverythingREA.DocWorker.exe",
                 "TriliumREA.exe",
                 "FilesREA.exe",
                 "SettleREA.exe",

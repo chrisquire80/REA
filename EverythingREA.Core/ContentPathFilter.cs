@@ -4,6 +4,13 @@ using Microsoft.Win32.SafeHandles;
 
 namespace EverythingREA;
 
+public readonly record struct VerifiedFileIdentity(
+    uint VolumeSerialNumber,
+    ulong FileIndex,
+    long Length,
+    long LastWriteUtcTicks,
+    string FinalPath);
+
 /// <summary>
 /// Filtro unificato usato da scansione ricorsiva, FileSystemWatcher e anteprima:
 /// valida l'intera catena degli antenati, blocca junction/symlink/reparse point
@@ -41,7 +48,7 @@ public sealed class ContentPathFilter
         ArgumentNullException.ThrowIfNull(settings);
         _excludedNames = new HashSet<string>(settings.ExcludedFolderNames ?? [], StringComparer.OrdinalIgnoreCase);
         _allowedExtensions = new HashSet<string>(
-            EverythingSettings.NormalizeExtensions(settings.ContentExtensions),
+            EverythingSettings.NormalizeExtensions(settings.ContentExtensions, fallbackToDefaultWhenNull: false),
             StringComparer.OrdinalIgnoreCase);
         _includeHidden = settings.IncludeHidden;
 
@@ -620,6 +627,36 @@ public sealed class ContentPathFilter
         catch
         {
             return path;
+        }
+    }
+
+    public bool HasAnyAllowedExtension => _allowedExtensions.Count > 0;
+
+    public static bool TryGetVerifiedFileIdentity(SafeFileHandle handle, out VerifiedFileIdentity identity)
+    {
+        identity = default;
+        if (!OperatingSystem.IsWindows() || handle.IsInvalid || handle.IsClosed)
+            return false;
+
+        try
+        {
+            if (!GetFileInformationByHandle(handle, out var info))
+                return false;
+
+            string? finalPath = TryGetFinalPathByHandle(handle);
+            if (string.IsNullOrWhiteSpace(finalPath))
+                return false;
+
+            ulong index = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+            long len = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
+            long mtimeTicks = ((long)info.LastWriteTime.dwHighDateTime << 32) | (uint)info.LastWriteTime.dwLowDateTime;
+            long utcTicks = mtimeTicks > 0 ? DateTime.FromFileTimeUtc(mtimeTicks).Ticks : 0L;
+            identity = new VerifiedFileIdentity(info.VolumeSerialNumber, index, len, utcTicks, finalPath);
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

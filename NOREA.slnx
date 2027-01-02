@@ -4,6 +4,7 @@
   <Project Path="NoreaCli/NoreaCli.csproj" />
   <Project Path="WinSCPREA.Core/WinSCPREA.Core.csproj" />
   <Project Path="EverythingREA.Core/EverythingREA.Core.csproj" />
+  <Project Path="EverythingREA.DocWorker/EverythingREA.DocWorker.csproj" />
   <Project Path="TriliumREA.Core/TriliumREA.Core.csproj" />
   <Project Path="FilesREA.Core/FilesREA.Core.csproj" />
   <Project Path="SettleREA.Core/SettleREA.Core.csproj" />

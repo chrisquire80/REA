@@ -106,8 +106,9 @@ public sealed class EverythingReaContentUiTests
                 Assert.Single(form.CurrentContentResults);
                 Assert.Equal("doc_uno.txt", form.CurrentContentResults[0].Entry.Name);
 
-                // Select first result and verify RichTextBox preview highlights match.
+                // Select first result and verify RichTextBox preview highlights match (async).
                 Assert.True(form.SelectResultIndex(0));
+                if (form.ActivePreviewTask is not null) WaitTask(form.ActivePreviewTask);
                 Application.DoEvents();
                 Assert.Contains("Corrispondenze evidenziate: 1", form.PreviewMetaText);
                 Assert.Contains("frase segreta", form.PreviewRichTextBox.Text, StringComparison.OrdinalIgnoreCase);
@@ -118,6 +119,7 @@ public sealed class EverythingReaContentUiTests
                 Application.DoEvents();
                 Assert.Single(form.CurrentContentResults);
                 Assert.True(form.SelectResultIndex(0));
+                if (form.ActivePreviewTask is not null) WaitTask(form.ActivePreviewTask);
                 Application.DoEvents();
                 Assert.Contains("città di Firenze", form.PreviewRichTextBox.Text);
                 Assert.Contains("Corrispondenze evidenziate: 1", form.PreviewMetaText);
@@ -128,6 +130,7 @@ public sealed class EverythingReaContentUiTests
                 Application.DoEvents();
                 Assert.Single(form.CurrentContentResults);
                 Assert.True(form.SelectResultIndex(0));
+                if (form.ActivePreviewTask is not null) WaitTask(form.ActivePreviewTask);
                 Application.DoEvents();
                 Assert.Contains("oltre sessantaquattro kb", form.PreviewRichTextBox.Text, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains("finestra su", form.PreviewMetaText);
@@ -236,6 +239,7 @@ public sealed class EverythingReaContentUiTests
                 int idxA = form.CurrentContentResults.ToList().FindIndex(r => r.Entry.Name == "alfa.txt");
                 Assert.True(idxA >= 0);
                 Assert.True(form.SelectResultIndex(idxA));
+                if (form.ActivePreviewTask is not null) WaitTask(form.ActivePreviewTask);
                 Application.DoEvents();
                 Assert.Contains("sentinella_ui_alfa", form.PreviewRichTextBox.Text);
 
@@ -278,6 +282,107 @@ public sealed class EverythingReaContentUiTests
                 Assert.True(form.DiscardedStaleSearchCount + form.CancelledSearchCount > 0);
                 Assert.Equal(0, form.ContentIndex.CurrentStatus.IndexedFiles);
 
+                form.Close();
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH", prevSettings);
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH", prevCache);
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH", prevContent);
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    [Fact]
+    public void ContentMode_PdfDocxFilters_LocationPreview_AndFormatRevocation()
+    {
+        string tempDir = Directory.CreateTempSubdirectory("norea-ev-p2-ui-").FullName;
+        string? prevSettings = Environment.GetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH");
+        string? prevCache = Environment.GetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH");
+        string? prevContent = Environment.GetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH");
+        try
+        {
+            string docs = Path.Combine(tempDir, "docs");
+            Directory.CreateDirectory(docs);
+            File.WriteAllBytes(Path.Combine(docs, "relazione.pdf"), SyntheticOfficeFixtures.BuildPdf([
+                "Prima pagina di presentazione.",
+                "Seconda pagina con clausola operativa speciale."
+            ]));
+            File.WriteAllBytes(Path.Combine(docs, "verbale.docx"), SyntheticOfficeFixtures.BuildRichDocx(
+                "", "", "", "Sezione Principale", ["Clausola operativa approvata in riunione."], []));
+
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH", Path.Combine(tempDir, "settings.json"));
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH", Path.Combine(tempDir, "index.json"));
+            Environment.SetEnvironmentVariable("EVERYTHINGREA_CONTENT_INDEX_PATH", Path.Combine(tempDir, "content-index.db"));
+
+            var settings = new EverythingSettings
+            {
+                IndexedRoots = [docs],
+                ContentIndexedRoots = [docs],
+                ContentExtensions = [".txt", ".md", ".pdf", ".docx"],
+                ContentIndexingEnabled = true,
+                WatchFileSystem = false
+            };
+
+            RunSta(() =>
+            {
+                using var form = new EverythingREA.MainForm("", settings, autoIndexOnShow: false, initialPalette: NoreaStyles.Dark)
+                {
+                    Opacity = 0,
+                    ShowInTaskbar = false
+                };
+                form.Show();
+                Application.DoEvents();
+
+                Assert.Equal(5, form.ContentTypeCombo.Items.Count);
+                Assert.True(form.HandleKeyShortcut(Keys.Alt | Keys.D2));
+                WaitTask(form.RebuildContentIndexAsync());
+                Assert.Equal(2, form.ContentIndex.CurrentStatus.IndexedFiles);
+
+                // Filtro PDF -> Pag. 2 + anteprima testuale isolata.
+                form.SearchBoxControl.Text = "\"clausola operativa\"";
+                form.ContentTypeCombo.SelectedIndex = 3; // .pdf
+                WaitTask(form.ExecuteSearchAsync());
+                Application.DoEvents();
+                Assert.Single(form.CurrentContentResults);
+                Assert.Equal("Pag. 2", form.CurrentContentResults[0].MatchLocation);
+                Assert.True(form.SelectResultIndex(0));
+                if (form.ActivePreviewTask is not null) WaitTask(form.ActivePreviewTask);
+                Application.DoEvents();
+                Assert.Contains("Posizione: Pag. 2", form.PreviewMetaText);
+                Assert.Contains("clausola operativa", form.PreviewRichTextBox.Text, StringComparison.OrdinalIgnoreCase);
+
+                // Filtro DOCX -> titolo/paragrafo reale (mai Pag.).
+                form.ContentTypeCombo.SelectedIndex = 4; // .docx
+                WaitTask(form.ExecuteSearchAsync());
+                Application.DoEvents();
+                Assert.Single(form.CurrentContentResults);
+                Assert.Contains("Sezione Principale", form.CurrentContentResults[0].MatchLocation ?? "");
+
+                // Revoca del solo formato PDF: rimuove PDF mantenendo DOCX.
+                form.ContentTypeCombo.SelectedIndex = 0;
+                var noPdf = new EverythingSettings
+                {
+                    IndexedRoots = [docs],
+                    ContentIndexedRoots = [docs],
+                    ContentExtensions = [".txt", ".md", ".docx"],
+                    ContentIndexingEnabled = true,
+                    WatchFileSystem = false
+                };
+                WaitTask(form.ApplyUpdatedSettingsAsync(noPdf));
+                Application.DoEvents();
+                Assert.Equal(1, form.ContentIndex.CurrentStatus.IndexedFiles);
+
+                // Temi chiaro/scuro/alto contrasto.
+                form.ApplyTheme(NoreaStyles.Light);
+                form.HighContrastOverride = true;
+                form.ApplyTheme(NoreaStyles.Light);
+                form.HighContrastOverride = false;
+                form.ApplyTheme(NoreaStyles.Dark);
                 form.Close();
             });
         }
