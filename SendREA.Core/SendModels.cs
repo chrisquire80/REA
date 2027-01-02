@@ -22,6 +22,7 @@ public enum IntegrityVerification
 {
     NotVerified,
     LengthOnlyVerified,
+    LocalSha256Sent,
     Sha256Verified,
     Failed
 }
@@ -33,7 +34,8 @@ public enum TransferItemStatus
     Completed,
     Rejected,
     Cancelled,
-    Failed
+    Failed,
+    Uncertain
 }
 
 public sealed class SendSettings
@@ -60,13 +62,75 @@ public sealed class SendSettings
     public long MaxSessionBytes { get; set; } = 4L * 1024 * 1024 * 1024;
     public long MinFreeDiskMarginBytes { get; set; } = 64L * 1024 * 1024;
     public int MaxPinAttemptsPerMinute { get; set; } = 5;
+    public int MaxDiscoveredPeers { get; set; } = 64;
+    public int MaxConcurrentRegistrations { get; set; } = 4;
     public TimeSpan TokenTtl { get; set; } = TimeSpan.FromMinutes(10);
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan PendingDecisionTimeout { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan SessionIdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan UploadTimeout { get; set; } = TimeSpan.FromMinutes(15);
+    public TimeSpan CancelTimeout { get; set; } = TimeSpan.FromSeconds(5);
+    public TimeSpan ReaperInterval { get; set; } = TimeSpan.FromSeconds(2);
     public bool AllowLoopbackForTests { get; set; }
     public bool EnableUdpDiscovery { get; set; } = true;
+
+    public bool HasValidPinConfiguration => !RequirePin || !string.IsNullOrWhiteSpace(Pin);
+
+    public bool TryConfigureReceivePin(bool requirePin, string? pin, out string? error)
+    {
+        error = null;
+        if (requirePin && string.IsNullOrWhiteSpace(pin))
+        {
+            error = "Impossibile attivare la protezione PIN con un PIN vuoto.";
+            return false;
+        }
+        RequirePin = requirePin;
+        Pin = requirePin ? pin : null;
+        return true;
+    }
 }
 
-public sealed record NetworkInterfaceOption(string Name, IPAddress Address, string DisplayText);
+public sealed record NetworkInterfaceOption(string Name, IPAddress Address, IPAddress SubnetMask, string DisplayText);
+
+/// <summary>
+/// Policy unica di perimetro LAN basata sull'interfaccia e relativa maschera IPv4 selezionata.
+/// Impedisce comunicazioni verso altre subnet private o VPN non selezionate.
+/// </summary>
+public sealed record LanScopePolicy(IPAddress BoundIp, IPAddress SubnetMask, bool LoopbackOnly)
+{
+    public bool IsPeerAllowed(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6)
+            ip = ip.MapToIPv4();
+        if (ip.AddressFamily != AddressFamily.InterNetwork)
+            return false;
+        if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.None) || ip.Equals(IPAddress.Broadcast))
+            return false;
+
+        if (LoopbackOnly)
+            return IPAddress.IsLoopback(ip);
+
+        if (IPAddress.IsLoopback(ip))
+            return false;
+        if (!NetworkInterfaceHelper.IsPrivateLanIpv4(ip))
+            return false;
+
+        IPAddress bound = BoundIp.IsIPv4MappedToIPv6 ? BoundIp.MapToIPv4() : BoundIp;
+        IPAddress mask = SubnetMask.IsIPv4MappedToIPv6 ? SubnetMask.MapToIPv4() : SubnetMask;
+        if (bound.AddressFamily != AddressFamily.InterNetwork || mask.AddressFamily != AddressFamily.InterNetwork)
+            return false;
+
+        byte[] pBytes = ip.GetAddressBytes();
+        byte[] bBytes = bound.GetAddressBytes();
+        byte[] mBytes = mask.GetAddressBytes();
+        for (int i = 0; i < 4; i++)
+        {
+            if ((pBytes[i] & mBytes[i]) != (bBytes[i] & mBytes[i]))
+                return false;
+        }
+        return true;
+    }
+}
 
 public static class NetworkInterfaceHelper
 {
@@ -93,11 +157,14 @@ public static class NetworkInterfaceHelper
 
                     if (IsPrivateLanIpv4(ua.Address) || (includeLoopback && IPAddress.IsLoopback(ua.Address)))
                     {
+                        IPAddress mask = IPAddress.IsLoopback(ua.Address)
+                            ? IPAddress.Parse("255.0.0.0")
+                            : (ua.IPv4Mask ?? IPAddress.Parse("255.255.255.0"));
                         string label = IPAddress.IsLoopback(ua.Address)
                             ? $"Loopback ({ua.Address})"
                             : $"{ni.Name} — {ua.Address}";
                         if (!list.Any(x => x.Address.Equals(ua.Address)))
-                            list.Add(new NetworkInterfaceOption(ni.Name, ua.Address, label));
+                            list.Add(new NetworkInterfaceOption(ni.Name, ua.Address, mask, label));
                     }
                 }
             }
@@ -105,9 +172,41 @@ public static class NetworkInterfaceHelper
         catch { }
 
         if (includeLoopback && !list.Any(x => x.Address.Equals(IPAddress.Loopback)))
-            list.Add(new NetworkInterfaceOption("Loopback", IPAddress.Loopback, "Loopback (127.0.0.1)"));
+            list.Add(new NetworkInterfaceOption("Loopback", IPAddress.Loopback, IPAddress.Parse("255.0.0.0"), "Loopback (127.0.0.1)"));
 
         return list;
+    }
+
+    public static LanScopePolicy ResolveLanScope(IPAddress boundIp, bool allowLoopback, IPAddress? explicitMask = null)
+    {
+        if (boundIp.IsIPv4MappedToIPv6)
+            boundIp = boundIp.MapToIPv4();
+
+        if (IPAddress.IsLoopback(boundIp))
+        {
+            if (!allowLoopback)
+                throw new InvalidOperationException("Indirizzo loopback non consentito in modalità LAN.");
+            return new LanScopePolicy(IPAddress.Loopback, IPAddress.Parse("255.0.0.0"), LoopbackOnly: true);
+        }
+
+        if (!IsPrivateLanIpv4(boundIp))
+            throw new InvalidOperationException($"Indirizzo IP non consentito (solo LAN privata): {boundIp}");
+
+        if (explicitMask is not null)
+        {
+            if (explicitMask.IsIPv4MappedToIPv6)
+                explicitMask = explicitMask.MapToIPv4();
+            if (explicitMask.AddressFamily != AddressFamily.InterNetwork)
+                throw new InvalidOperationException($"Subnet mask IPv4 non valida: {explicitMask}");
+            return new LanScopePolicy(boundIp, explicitMask, LoopbackOnly: false);
+        }
+
+        var match = GetPrivateIpv4Interfaces(includeLoopback: false)
+            .FirstOrDefault(x => x.Address.Equals(boundIp));
+        if (match is null)
+            throw new InvalidOperationException($"Interfaccia LAN non attiva o non trovata per {boundIp}.");
+
+        return new LanScopePolicy(boundIp, match.SubnetMask, LoopbackOnly: false);
     }
 
     public static bool IsPrivateLanIpv4(IPAddress ip)

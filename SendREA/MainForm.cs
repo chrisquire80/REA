@@ -63,6 +63,8 @@ public sealed class MainForm : Form
     private readonly Label _lblTextTitle = new() { Text = "Messaggio di testo (opzionale, Unicode):", AutoSize = true, UseMnemonic = false };
     private readonly TextBox _txtMessage = new() { Multiline = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Testo del messaggio da inviare" };
     private readonly Label _lblTargetPeer = new() { AutoSize = false, UseMnemonic = false };
+    private readonly Label _lblTargetPin = new() { Text = "PIN destinatario:", AutoSize = true, UseMnemonic = false };
+    private readonly TextBox _txtTargetPin = new() { UseSystemPasswordChar = true, PlaceholderText = "Opzionale", BorderStyle = BorderStyle.FixedSingle, AccessibleName = "PIN destinatario per l'invio" };
     private readonly ProgressBar _sendProgress = new() { Minimum = 0, Maximum = 100, Value = 0, AccessibleName = "Avanzamento trasferimento" };
     private readonly NoreaFluentButton _btnCancelSend = new() { Kind = NoreaButtonKind.Danger, IconGlyph = "close", Text = "Annulla", Visible = false, AccessibleName = "Annulla trasferimento in corso" };
     private readonly NoreaFluentButton _btnSend = new() { Kind = NoreaButtonKind.Primary, IconGlyph = "arrow-up", Text = "Invia", AccessibleName = "Invia file o messaggio al peer selezionato" };
@@ -76,7 +78,7 @@ public sealed class MainForm : Form
     private readonly TextBox _txtDest = new() { ReadOnly = true, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Cartella destinazione file ricevuti" };
     private readonly NoreaFluentButton _btnPickDest = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "folder", Text = "Scegli...", AccessibleName = "Scegli cartella di destinazione" };
     private readonly CheckBox _chkRequirePin = new() { Text = "Richiedi PIN:", AutoSize = true, AccessibleName = "Abilita richiesta PIN in ricezione" };
-    private readonly TextBox _txtPin = new() { UseSystemPasswordChar = true, PlaceholderText = "es. 123456", BorderStyle = BorderStyle.FixedSingle, AccessibleName = "PIN ricezione" };
+    private readonly TextBox _txtReceivePin = new() { UseSystemPasswordChar = true, PlaceholderText = "PIN ricezione", BorderStyle = BorderStyle.FixedSingle, AccessibleName = "PIN ricezione" };
     private readonly NoreaFluentButton _btnApplySecurity = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "lock", Text = "Applica", AccessibleName = "Applica impostazioni PIN" };
 
     private readonly NoreaCardPanel _historyCard = new() { CornerRadius = 10 };
@@ -111,6 +113,9 @@ public sealed class MainForm : Form
     internal NoreaFluentButton ToggleOnlineButton => _btnToggleOnline;
     internal NoreaFluentButton CopyTextButton => _btnCopyText;
     internal NoreaFluentButton SendButton => _btnSend;
+    internal TextBox ReceivePinBox => _txtReceivePin;
+    internal TextBox TargetPinBox => _txtTargetPin;
+    internal CheckBox RequirePinCheckBox => _chkRequirePin;
     internal ListView HistoryListView => _historyList;
     internal string NetStateText => _netStateLabel.Text;
     internal string StatusText => _statusLabel.Text;
@@ -227,6 +232,8 @@ public sealed class MainForm : Form
         _lblTextTitle.Font = _uiFont;
         _txtMessage.Font = _monoFont;
         _lblTargetPeer.Font = _uiFont;
+        _lblTargetPin.Font = _uiFont;
+        _txtTargetPin.Font = _monoFont;
         _btnCancelSend.Font = _btnFont;
         _btnCancelSend.Clicked += (_, _) => _sendCts?.Cancel();
         _btnSend.Font = _btnFont;
@@ -249,7 +256,7 @@ public sealed class MainForm : Form
 
         _composeCard.Controls.AddRange([
             _lblComposeTitle, _btnAddFiles, _btnRemoveFile, _filesList,
-            _lblTextTitle, _txtMessage, _lblTargetPeer, _sendProgress, _btnCancelSend, _btnSend
+            _lblTextTitle, _txtMessage, _lblTargetPeer, _lblTargetPin, _txtTargetPin, _sendProgress, _btnCancelSend, _btnSend
         ]);
         _sendPanel.Controls.AddRange([_peersCard, _composeCard]);
 
@@ -263,12 +270,12 @@ public sealed class MainForm : Form
         _btnPickDest.Clicked += (_, _) => PickDestinationDirectory();
         _chkRequirePin.Font = _uiFont;
         _chkRequirePin.Checked = _settings.RequirePin;
-        _txtPin.Font = _monoFont;
+        _txtReceivePin.Font = _monoFont;
         _btnApplySecurity.Font = _btnFont;
         _btnApplySecurity.Clicked += (_, _) => ApplyPinSettings();
         _identityCard.Controls.AddRange([
             _lblIdentityTitle, _lblIdentityInfo, _lblDest, _txtDest, _btnPickDest,
-            _chkRequirePin, _txtPin, _btnApplySecurity
+            _chkRequirePin, _txtReceivePin, _btnApplySecurity
         ]);
 
         // Receive view — History card
@@ -382,6 +389,10 @@ public sealed class MainForm : Form
         _txtMessage.ForeColor = _palette.TextPrimary;
         _lblTargetPeer.BackColor = _palette.PanelBg;
         _lblTargetPeer.ForeColor = _palette.TextSecondary;
+        _lblTargetPin.BackColor = _palette.PanelBg;
+        _lblTargetPin.ForeColor = _palette.TextSecondary;
+        _txtTargetPin.BackColor = _palette.InputBg;
+        _txtTargetPin.ForeColor = _palette.TextPrimary;
         _btnCancelSend.ApplyPalette(_palette);
         _btnSend.ApplyPalette(_palette);
 
@@ -398,8 +409,8 @@ public sealed class MainForm : Form
         _btnPickDest.ApplyPalette(_palette);
         _chkRequirePin.BackColor = _palette.PanelBg;
         _chkRequirePin.ForeColor = _palette.TextPrimary;
-        _txtPin.BackColor = _palette.InputBg;
-        _txtPin.ForeColor = _palette.TextPrimary;
+        _txtReceivePin.BackColor = _palette.InputBg;
+        _txtReceivePin.ForeColor = _palette.TextPrimary;
         _btnApplySecurity.ApplyPalette(_palette);
 
         _historyCard.ApplyPalette(_palette, usePanelBg: true);
@@ -489,7 +500,10 @@ public sealed class MainForm : Form
             _btnSend.Bounds = new Rectangle(compW - S(14) - S(116), sendBtnY, S(116), S(34));
             _btnCancelSend.Bounds = new Rectangle(_btnSend.Left - S(8) - S(96), sendBtnY, S(96), S(34));
             _sendProgress.Bounds = new Rectangle(S(14), sendBtnY + S(9), Math.Max(80, (_btnCancelSend.Visible ? _btnCancelSend.Left : _btnSend.Left) - S(26)), S(16));
-            _lblTargetPeer.Bounds = new Rectangle(S(14), sendBtnY - S(26), compW - S(28), S(22));
+            int pinW = S(112);
+            _txtTargetPin.Bounds = new Rectangle(compW - S(14) - pinW, sendBtnY - S(29), pinW, _txtTargetPin.PreferredHeight);
+            _lblTargetPin.Location = new Point(_txtTargetPin.Left - _lblTargetPin.Width - S(6), sendBtnY - S(26));
+            _lblTargetPeer.Bounds = new Rectangle(S(14), sendBtnY - S(26), Math.Max(80, _lblTargetPin.Left - S(22)), S(22));
 
             int msgTop = _lblTextTitle.Bottom + S(6);
             _txtMessage.Bounds = new Rectangle(S(14), msgTop, compW - S(28), Math.Max(S(56), _lblTargetPeer.Top - msgTop - S(8)));
@@ -505,8 +519,8 @@ public sealed class MainForm : Form
             _txtDest.Bounds = new Rectangle(S(152), S(82), Math.Max(120, _btnPickDest.Left - S(160)), _txtDest.PreferredHeight);
 
             _chkRequirePin.Location = new Point(S(14), S(120));
-            _txtPin.Bounds = new Rectangle(_chkRequirePin.Right + S(10), S(118), S(160), _txtPin.PreferredHeight);
-            _btnApplySecurity.Bounds = new Rectangle(_txtPin.Right + S(10), S(115), S(96), S(28));
+            _txtReceivePin.Bounds = new Rectangle(_chkRequirePin.Right + S(10), S(118), S(160), _txtReceivePin.PreferredHeight);
+            _btnApplySecurity.Bounds = new Rectangle(_txtReceivePin.Right + S(10), S(115), S(96), S(28));
 
             int histTop = idH + colGap;
             _historyCard.Bounds = new Rectangle(0, histTop, contentW, Math.Max(S(120), mainH - histTop));
@@ -553,8 +567,9 @@ public sealed class MainForm : Form
         {
             if (_node.IsOnline)
             {
+                _sendCts?.Cancel();
                 await _node.StopAsync();
-                SetStatus("Disattivato (Offline): porte TCP e UDP rilasciate.");
+                SetStatus("Disattivato (Offline): invii attivi interrotti e porte TCP/UDP rilasciate.");
             }
             else
             {
@@ -563,9 +578,15 @@ public sealed class MainForm : Form
                     SetStatus("Nessuna interfaccia LAN privata disponibile.");
                     return;
                 }
+                if (_chkRequirePin.Checked && string.IsNullOrWhiteSpace(_txtReceivePin.Text))
+                {
+                    SetStatus("Impossibile attivare con «Richiedi PIN» vuoto. Inserisci un PIN ricezione o disattiva l'opzione.");
+                    return;
+                }
                 _settings.SelectedInterfaceIp = selected.Option.Address.ToString();
-                ApplyPinSettings();
-                await _node.StartAsync(selected.Option.Address);
+                if (!ApplyPinSettings())
+                    return;
+                await _node.StartAsync(selected.Option.Address, subnetMaskOverride: selected.Option.SubnetMask);
                 SetStatus($"In ascolto sicuro mTLS su https://{_node.BoundIp}:{_node.BoundPort}");
             }
             UpdateOnlineUi();
@@ -801,6 +822,11 @@ public sealed class MainForm : Form
     private async Task SendCurrentAsync()
     {
         if (_isSending) return;
+        if (!_node.IsOnline)
+        {
+            SetStatus("SendREA è Offline: attiva prima il nodo sulla LAN selezionata.");
+            return;
+        }
         var peer = _peerSnapshot.FirstOrDefault(p => string.Equals(p.EndpointKey, _selectedPeerEndpoint, StringComparison.OrdinalIgnoreCase));
         if (peer is null)
         {
@@ -817,9 +843,8 @@ public sealed class MainForm : Form
             return;
         }
 
-        string? pin = null;
-        if (_settings.RequirePin || !string.IsNullOrEmpty(_txtPin.Text))
-            pin = string.IsNullOrEmpty(_txtPin.Text) ? null : _txtPin.Text;
+        // Usa esclusivamente il PIN destinatario (mai il PIN locale di ricezione!).
+        string? targetPin = string.IsNullOrEmpty(_txtTargetPin.Text) ? null : _txtTargetPin.Text;
 
         _isSending = true;
         _btnSend.Enabled = false;
@@ -831,15 +856,20 @@ public sealed class MainForm : Form
         try
         {
             SendSessionResult res = hasFiles
-                ? await _node.Client.SendFilesAsync(peer.Address, peer.Port, _node.BoundPort, peer.Alias, _queuedFiles.ToList(), pin, peer.VerifiedFingerprint, _sendCts.Token)
-                : await _node.Client.SendTextAsync(peer.Address, peer.Port, _node.BoundPort, peer.Alias, text, pin, peer.VerifiedFingerprint, _sendCts.Token);
+                ? await _node.SendFilesAsync(peer.Address, peer.Port, peer.Alias, _queuedFiles.ToList(), targetPin, peer.VerifiedFingerprint, _sendCts.Token)
+                : await _node.SendTextAsync(peer.Address, peer.Port, peer.Alias, text, targetPin, peer.VerifiedFingerprint, _sendCts.Token);
 
+            int uncertainCount = res.Items.Count(i => i.Status == TransferItemStatus.Uncertain);
             if (res.Success)
             {
                 _sendProgress.Value = 100;
                 SetStatus(res.PartiallyAccepted
                     ? "Invio completato parzialmente (alcuni file rifiutati dal ricevente)."
-                    : "Invio completato e confermato.");
+                    : "Invio completato (confermato HTTP dal peer; SHA-256 locale inviato).");
+            }
+            else if (uncertainCount > 0)
+            {
+                SetStatus($"Esito incerto per {uncertainCount} elemento/i: verifica sul ricevente prima di reinviare.");
             }
             else
             {
@@ -977,13 +1007,18 @@ public sealed class MainForm : Form
         }
     }
 
-    private void ApplyPinSettings()
+    internal bool ApplyPinSettings()
     {
-        _settings.RequirePin = _chkRequirePin.Checked;
-        _settings.Pin = _chkRequirePin.Checked ? _txtPin.Text : null;
-        SetStatus(_settings.RequirePin && !string.IsNullOrEmpty(_settings.Pin)
+        if (!_settings.TryConfigureReceivePin(_chkRequirePin.Checked, _txtReceivePin.Text, out string? err))
+        {
+            _chkRequirePin.Checked = false;
+            SetStatus(err ?? "PIN ricezione non valido.");
+            return false;
+        }
+        SetStatus(_settings.RequirePin
             ? "PIN di ricezione attivo (non registrato nei log)."
             : "Richiesta PIN disattivata.");
+        return true;
     }
 
     private void ShowSettingsDialog()
@@ -1033,17 +1068,19 @@ public sealed class MainForm : Form
         string ver = entry.Integrity switch
         {
             IntegrityVerification.Sha256Verified => "SHA-256 verificato",
+            IntegrityVerification.LocalSha256Sent => "SHA-256 locale inviato",
             IntegrityVerification.LengthOnlyVerified => "Solo lunghezza",
             IntegrityVerification.Failed => "Fallita",
             _ => "—"
         };
+        string statusText = entry.Status == TransferItemStatus.Uncertain ? "Incerto" : entry.Status.ToString();
         var item = new ListViewItem([
             entry.TimestampUtc.ToLocalTime().ToString("HH:mm:ss"),
             dir,
             entry.PeerAlias,
             entry.ItemName,
             FormatSize(entry.SizeBytes),
-            entry.Status.ToString(),
+            statusText,
             ver
         ])
         {

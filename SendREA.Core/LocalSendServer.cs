@@ -38,8 +38,12 @@ public sealed class LocalSendServer : IAsyncDisposable
 
     private WebApplication? _app;
     private ActiveSession? _currentSession;
+    private CancellationTokenSource? _reaperCts;
+    private Task? _reaperTask;
+    private LanScopePolicy? _lanPolicy;
     private int _boundPort;
     private IPAddress? _boundIp;
+    private volatile bool _isStopping;
 
     internal Action<string, string>? BeforePromoteForTest { get; set; }
     internal Func<string, DateTimeOffset>? ClockForTest { get; set; }
@@ -47,6 +51,7 @@ public sealed class LocalSendServer : IAsyncDisposable
     public bool IsRunning => _app is not null;
     public int BoundPort => _boundPort;
     public IPAddress? BoundIp => _boundIp;
+    public LanScopePolicy? ActiveLanPolicy => _lanPolicy;
 
     public Func<IncomingTransferRequest, CancellationToken, Task<IncomingTransferDecision>>? OnIncomingTransferAsync { get; set; }
     public event Action<DiscoveredPeer>? PeerRegistered;
@@ -68,12 +73,12 @@ public sealed class LocalSendServer : IAsyncDisposable
 
     private DateTimeOffset UtcNow => ClockForTest?.Invoke("now") ?? DateTimeOffset.UtcNow;
 
-    public async Task StartAsync(IPAddress bindIp, int port, CancellationToken ct = default)
+    public async Task StartAsync(IPAddress bindIp, int port, IPAddress? subnetMaskOverride = null, CancellationToken ct = default)
     {
         await StopAsync(ct).ConfigureAwait(false);
 
-        if (!NetworkInterfaceHelper.IsAllowedPeerIp(bindIp, _settings.AllowLoopbackForTests))
-            throw new InvalidOperationException($"Indirizzo IP non consentito per l'ascolto LAN: {bindIp}");
+        var lanPolicy = NetworkInterfaceHelper.ResolveLanScope(bindIp, _settings.AllowLoopbackForTests, subnetMaskOverride);
+        _isStopping = false;
 
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -123,21 +128,95 @@ public sealed class LocalSendServer : IAsyncDisposable
         _app = app;
         _boundIp = bindIp;
         _boundPort = actualPort;
+        _lanPolicy = lanPolicy;
+
+        _reaperCts = new CancellationTokenSource();
+        _reaperTask = Task.Run(() => ReaperLoopAsync(_reaperCts.Token));
+
         _log.Info($"Server mTLS avviato su https://{bindIp}:{actualPort}");
     }
 
     public async Task StopAsync(CancellationToken ct = default)
     {
-        CancelActiveSessionInternal("Server arrestato.");
+        _isStopping = true;
+
+        var reaperCts = Interlocked.Exchange(ref _reaperCts, null);
+        if (reaperCts is not null)
+        {
+            try { reaperCts.Cancel(); } catch { }
+        }
+
+        await CancelActiveSessionAsync("Server arrestato.").ConfigureAwait(false);
+
+        var reaperTask = Interlocked.Exchange(ref _reaperTask, null);
+        if (reaperTask is not null)
+        {
+            try { await reaperTask.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false); } catch { }
+        }
+        reaperCts?.Dispose();
+
         var app = Interlocked.Exchange(ref _app, null);
         _boundPort = 0;
         _boundIp = null;
+        _lanPolicy = null;
         if (app is not null)
         {
             try { await app.StopAsync(ct).ConfigureAwait(false); } catch { }
             try { await app.DisposeAsync().ConfigureAwait(false); } catch { }
             _log.Info("Server mTLS arrestato e porta rilasciata.");
         }
+    }
+
+    private async Task ReaperLoopAsync(CancellationToken ct)
+    {
+        TimeSpan interval = TimeSpan.FromMilliseconds(Math.Max(50, _settings.ReaperInterval.TotalMilliseconds));
+        using var timer = new PeriodicTimer(interval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                await _sessionLock.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    ReapExpiredSessionLocked();
+                }
+                finally
+                {
+                    _sessionLock.Release();
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private void ReapExpiredSessionLocked()
+    {
+        var cur = _currentSession;
+        if (cur is null)
+            return;
+
+        var now = UtcNow;
+        string? reason = null;
+        if (cur.IsPendingDecision && now - cur.CreatedUtc > _settings.PendingDecisionTimeout)
+        {
+            reason = "Timeout attesa conferma ricezione.";
+        }
+        else if (!cur.IsPendingDecision && now > cur.ExpiresUtc)
+        {
+            reason = "Sessione scaduta (TTL token esaurito).";
+        }
+        else if (!cur.IsPendingDecision && cur.ActiveUploadCount == 0 && now - cur.LastActivityUtc > _settings.SessionIdleTimeout)
+        {
+            reason = "Sessione inattiva scaduta (nessun upload ricevuto).";
+        }
+
+        if (reason is null)
+            return;
+
+        _currentSession = null;
+        cur.MarkTimedOutAndClosed();
+        cur.DisposeIfIdleLocked();
+        _log.Info($"Sessione {cur.SessionId[..8]} rimossa automaticamente: {reason}");
     }
 
     private Task HandleInfoAsync(HttpContext ctx)
@@ -205,7 +284,7 @@ public sealed class LocalSendServer : IAsyncDisposable
             return;
         }
 
-        // Verifica PIN con limite tentativi per IP (costante nel tempo).
+        // Verifica PIN con limite tentativi per IP e rifiuto esplicito se PIN richiesto ma vuoto.
         if (_settings.RequirePin)
         {
             int pinResult = CheckPin(remoteIp, ctx.Request.Query["pin"].ToString());
@@ -213,6 +292,12 @@ public sealed class LocalSendServer : IAsyncDisposable
             {
                 _log.Warn($"Rate limit PIN superato da {remoteIp}.");
                 await WriteStatusAsync(ctx, StatusCodes.Status429TooManyRequests, "Too many PIN attempts").ConfigureAwait(false);
+                return;
+            }
+            if (pinResult == 403)
+            {
+                _log.Warn("Prepare-upload bloccato: protezione PIN attiva ma nessun PIN configurato sul ricevente.");
+                await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "PIN required but not configured").ConfigureAwait(false);
                 return;
             }
             if (pinResult == 401)
@@ -313,7 +398,7 @@ public sealed class LocalSendServer : IAsyncDisposable
         }
 
         string sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-        var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+        var now = UtcNow;
         var pending = new ActiveSession(
             sessionId,
             endpointKey,
@@ -321,16 +406,26 @@ public sealed class LocalSendServer : IAsyncDisposable
             actualFp,
             string.IsNullOrWhiteSpace(payload.Info.Alias) ? remoteIp.ToString() : payload.Info.Alias.Trim(),
             _settings.DestinationDirectory,
-            UtcNow.Add(_settings.TokenTtl),
-            isPending: true,
-            sessionCts);
+            acceptedRoot: null,
+            createdUtc: now,
+            expiresUtc: now.Add(_settings.TokenTtl),
+            isPendingDecision: true);
 
         await _sessionLock.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
         try
         {
+            ReapExpiredSessionLocked();
+            if (_isStopping)
+            {
+                pending.MarkCancelledAndClosed();
+                pending.DisposeIfIdleLocked();
+                await WriteStatusAsync(ctx, StatusCodes.Status503ServiceUnavailable, "Server stopping").ConfigureAwait(false);
+                return;
+            }
             if (_currentSession is not null)
             {
-                sessionCts.Dispose();
+                pending.MarkCancelledAndClosed();
+                pending.DisposeIfIdleLocked();
                 await WriteStatusAsync(ctx, StatusCodes.Status409Conflict, "Blocked by another session").ConfigureAwait(false);
                 return;
             }
@@ -340,6 +435,9 @@ public sealed class LocalSendServer : IAsyncDisposable
         {
             _sessionLock.Release();
         }
+
+        using var decisionCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, pending.Cts.Token);
+        decisionCts.CancelAfter(_settings.PendingDecisionTimeout);
 
         try
         {
@@ -362,12 +460,25 @@ public sealed class LocalSendServer : IAsyncDisposable
                 return;
             }
 
-            IncomingTransferDecision decision = await OnIncomingTransferAsync(reqModel, sessionCts.Token).ConfigureAwait(false);
+            IncomingTransferDecision decision = await OnIncomingTransferAsync(reqModel, decisionCts.Token).ConfigureAwait(false);
             if (!decision.Accepted)
             {
                 await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
                 _log.Info($"Sessione {sessionId[..8]} rifiutata dall'utente ({pending.SenderAlias}).");
                 await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Rejected").ConfigureAwait(false);
+                return;
+            }
+
+            var accepted = validatedFiles
+                .Where(f => decision.AcceptedFileIds.Contains(f.Id))
+                .ToList();
+
+            // Selezione vuota: MAI rispondere 204!
+            if (accepted.Count == 0)
+            {
+                await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
+                _log.Info($"Sessione {sessionId[..8]} rifiutata: nessun file selezionato dal ricevente.");
+                await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Nessun file accettato dal ricevente.").ConfigureAwait(false);
                 return;
             }
 
@@ -382,24 +493,33 @@ public sealed class LocalSendServer : IAsyncDisposable
                 }
             }
 
-            var accepted = validatedFiles
-                .Where(f => decision.AcceptedFileIds.Contains(f.Id))
-                .ToList();
-
-            if (accepted.Count == 0)
-            {
-                await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
-                ctx.Response.StatusCode = StatusCodes.Status204NoContent;
-                return;
-            }
-
-            string targetDir = string.IsNullOrWhiteSpace(decision.CustomDestinationDirectory)
-                ? _settings.DestinationDirectory
-                : decision.CustomDestinationDirectory;
-
-            // Gestione nativa messaggi testuali brevi (inline in prepare-upload -> HTTP 204).
+            // HTTP 204 riservato esclusivamente ai messaggi testuali inline realmente accettati per intero.
             if (accepted.All(IsValidInlineTextDto))
             {
+                if (accepted.Count != validatedFiles.Count)
+                {
+                    await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
+                    await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Accettazione parziale inline non supportata.").ConfigureAwait(false);
+                    return;
+                }
+
+                await _sessionLock.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    if (_isStopping || _currentSession?.SessionId != sessionId || pending.IsCancelled)
+                    {
+                        await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Cancelled by sender").ConfigureAwait(false);
+                        return;
+                    }
+                    _currentSession = null;
+                    pending.MarkClosed();
+                    pending.DisposeIfIdleLocked();
+                }
+                finally
+                {
+                    _sessionLock.Release();
+                }
+
                 foreach (var txt in accepted)
                 {
                     string content = txt.Preview!;
@@ -423,16 +543,20 @@ public sealed class LocalSendServer : IAsyncDisposable
                         Note: "Ricevuto inline (HTTP 204)."));
                 }
 
-                await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
                 _log.Info($"Ricevuti {accepted.Count} messaggi testuali da {pending.SenderAlias}.");
                 ctx.Response.StatusCode = StatusCodes.Status204NoContent;
                 return;
             }
 
-            // Verifica del perimetro radice prima di rilasciare token.
+            string targetDir = string.IsNullOrWhiteSpace(decision.CustomDestinationDirectory)
+                ? _settings.DestinationDirectory
+                : decision.CustomDestinationDirectory;
+
+            // Verifica e pinnaggio dell'intera catena antenati prima di creare/accettare la destinazione.
+            AuthorizedReceiveRoot acceptedRoot;
             try
             {
-                _ = SendPathGuard.ResolveAuthorizedRoot(targetDir);
+                acceptedRoot = SendPathGuard.ResolveAuthorizedRoot(targetDir, createIfMissing: true);
             }
             catch (Exception ex)
             {
@@ -443,36 +567,30 @@ public sealed class LocalSendServer : IAsyncDisposable
             }
 
             var tokens = new Dictionary<string, string>(StringComparer.Ordinal);
-            await _sessionLock.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
+            await _sessionLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (_currentSession?.SessionId != sessionId || sessionCts.IsCancellationRequested)
+                if (_isStopping || _currentSession?.SessionId != sessionId || pending.IsCancelled || ctx.RequestAborted.IsCancellationRequested)
                 {
+                    if (_currentSession?.SessionId == sessionId)
+                    {
+                        _currentSession = null;
+                        pending.MarkCancelledAndClosed();
+                        pending.DisposeIfIdleLocked();
+                    }
                     await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Cancelled by sender").ConfigureAwait(false);
                     return;
                 }
 
-                var active = new ActiveSession(
-                    sessionId,
-                    endpointKey,
-                    remoteIp,
-                    actualFp,
-                    pending.SenderAlias,
-                    targetDir,
-                    UtcNow.Add(_settings.TokenTtl),
-                    isPending: false,
-                    CancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None));
-
+                var activatedAt = UtcNow;
+                pending.Activate(acceptedRoot, targetDir, activatedAt, activatedAt.Add(_settings.TokenTtl));
                 foreach (var file in accepted)
                 {
                     string token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
                         .Replace('+', '-').Replace('/', '_').TrimEnd('=');
-                    active.Files[file.Id] = new SessionFileSlot(file, token, active.ExpiresUtc);
+                    pending.Files[file.Id] = new SessionFileSlot(file, token, pending.ExpiresUtc);
                     tokens[file.Id] = token;
                 }
-
-                _currentSession = active;
-                sessionCts.Dispose();
             }
             finally
             {
@@ -488,9 +606,21 @@ public sealed class LocalSendServer : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            bool timedOut = pending.IsTimedOut || (!ctx.RequestAborted.IsCancellationRequested && !pending.IsCancelled);
             await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
             if (!ctx.Response.HasStarted)
-                await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Cancelled by sender").ConfigureAwait(false);
+            {
+                int code = timedOut ? StatusCodes.Status408RequestTimeout : StatusCodes.Status403Forbidden;
+                string msg = timedOut ? "Confirmation timeout" : "Cancelled by sender";
+                await WriteStatusAsync(ctx, code, msg).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
+            _log.Warn($"Errore in prepare-upload ({sessionId[..8]}): {ex.Message}");
+            if (!ctx.Response.HasStarted)
+                await WriteStatusAsync(ctx, StatusCodes.Status500InternalServerError, "Internal error during confirmation").ConfigureAwait(false);
         }
     }
 
@@ -513,11 +643,15 @@ public sealed class LocalSendServer : IAsyncDisposable
 
         ActiveSession? session;
         SessionFileSlot? slot;
+        AuthorizedReceiveRoot? acceptedRoot;
+        CancellationTokenSource? linkedCts = null;
+
         await _sessionLock.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
         try
         {
+            ReapExpiredSessionLocked();
             session = _currentSession;
-            if (session is null || session.IsPending ||
+            if (_isStopping || session is null || session.IsPendingDecision || session.IsCancelled || session.IsClosed ||
                 !string.Equals(session.SessionId, sessionId, StringComparison.Ordinal) ||
                 !session.SenderIp.Equals(remoteIp) ||
                 !PeerTrustStore.FixedTimeEqualsIgnoreCase(session.VerifiedFingerprint, actualFp))
@@ -529,7 +663,8 @@ public sealed class LocalSendServer : IAsyncDisposable
             if (UtcNow > session.ExpiresUtc)
             {
                 _currentSession = null;
-                session.Dispose();
+                session.MarkCancelledAndClosed();
+                session.DisposeIfIdleLocked();
                 await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Session expired").ConfigureAwait(false);
                 return;
             }
@@ -543,14 +678,25 @@ public sealed class LocalSendServer : IAsyncDisposable
                 return;
             }
 
+            acceptedRoot = session.AcceptedRoot;
+            if (acceptedRoot is null)
+            {
+                await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Destination not verified").ConfigureAwait(false);
+                return;
+            }
+
+            // Incrementa ref-count e crea linkedCts sotto lock così Cts non può mai essere disposto in corsa.
+            session.ActiveUploadCount++;
+            session.Touch(UtcNow);
             slot.Status = TransferItemStatus.InProgress;
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, session.Cts.Token);
+            linkedCts.CancelAfter(_settings.UploadTimeout);
         }
         finally
         {
             _sessionLock.Release();
         }
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, session.Cts.Token);
         var ct = linkedCts.Token;
         var fileDto = slot.Dto;
         string? savedPath = null;
@@ -565,16 +711,24 @@ public sealed class LocalSendServer : IAsyncDisposable
         {
             do
             {
-                var root = SendPathGuard.ResolveAuthorizedRoot(session.DestinationDirectory);
-                if (!SendPathGuard.HasFreeDiskSpace(root.FullPath, fileDto.Size, _settings.MinFreeDiskMarginBytes, out _))
+                if (!SendPathGuard.VerifyRootUnchanged(acceptedRoot, out string? rootErr))
+                {
+                    SecurityAlert?.Invoke(remoteIp.ToString(), $"Destinazione modificata dopo la conferma: {rootErr}");
+                    _log.Error($"Upload rifiutato ({fileDto.FileName}): destinazione cambiata dopo conferma ({rootErr}).");
+                    httpStatus = StatusCodes.Status403Forbidden;
+                    errorMsg = rootErr ?? "Cartella destinazione cambiata dopo la conferma.";
+                    break;
+                }
+
+                if (!SendPathGuard.HasFreeDiskSpace(acceptedRoot.FullPath, fileDto.Size, _settings.MinFreeDiskMarginBytes, out _))
                 {
                     httpStatus = StatusCodes.Status507InsufficientStorage;
                     errorMsg = "Spazio disco insufficiente.";
                     break;
                 }
 
-                using var pinnedDir = SendPathGuard.PinDirectoryChain(root, root.FullPath);
-                using SafeFileHandle stagingHandle = SendPathGuard.OpenPinnedStagingFile(root, pinnedDir, fileDto.FileName, out string stagingPath);
+                using var pinnedDir = SendPathGuard.PinDirectoryChain(acceptedRoot, acceptedRoot.FullPath);
+                using SafeFileHandle stagingHandle = SendPathGuard.OpenPinnedStagingFile(acceptedRoot, pinnedDir, fileDto.FileName, out string stagingPath);
                 bool promoted = false;
                 try
                 {
@@ -598,6 +752,7 @@ public sealed class LocalSendServer : IAsyncDisposable
                             RandomAccess.Write(stagingHandle, buffer.AsSpan(0, read), bytesWritten);
                             hasher.AppendData(buffer, 0, read);
                             bytesWritten += read;
+                            session.Touch(UtcNow);
 
                             if (bytesWritten - lastReportBytes >= 256 * 1024 || bytesWritten == fileDto.Size)
                             {
@@ -644,15 +799,51 @@ public sealed class LocalSendServer : IAsyncDisposable
                     string expectedFinalPath = Path.Combine(pinnedDir.LeafDirectoryPath, fileDto.FileName);
                     BeforePromoteForTest?.Invoke(expectedFinalPath, stagingPath);
 
-                    savedPath = SendPathGuard.PromotePinnedStagingHandle(root, pinnedDir, stagingHandle, fileDto.FileName);
-                    promoted = true;
-                    finalStatus = TransferItemStatus.Completed;
-                    httpStatus = StatusCodes.Status200OK;
+                    // Gate atomico cancel / stop / root / commit sotto _sessionLock.
+                    await _sessionLock.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        if (_isStopping || session.IsCancelled || session.IsClosed ||
+                            linkedCts.IsCancellationRequested || _currentSession?.SessionId != session.SessionId)
+                        {
+                            finalStatus = TransferItemStatus.Cancelled;
+                            httpStatus = StatusCodes.Status409Conflict;
+                            errorMsg = "Trasferimento annullato prima del commit.";
+                            break;
+                        }
+
+                        if (!SendPathGuard.VerifyRootUnchanged(acceptedRoot, out string? preCommitRootErr))
+                        {
+                            finalStatus = TransferItemStatus.Failed;
+                            httpStatus = StatusCodes.Status403Forbidden;
+                            errorMsg = preCommitRootErr ?? "Destinazione cambiata prima del commit.";
+                            SecurityAlert?.Invoke(remoteIp.ToString(), $"Commit bloccato: destinazione modificata ({errorMsg}).");
+                            break;
+                        }
+
+                        savedPath = SendPathGuard.PromotePinnedStagingHandle(acceptedRoot, pinnedDir, stagingHandle, fileDto.FileName);
+                        promoted = true;
+                        finalStatus = TransferItemStatus.Completed;
+                        slot.Status = TransferItemStatus.Completed;
+                        session.Touch(UtcNow);
+                        httpStatus = StatusCodes.Status200OK;
+                    }
+                    finally
+                    {
+                        _sessionLock.Release();
+                    }
                 }
                 finally
                 {
                     if (!promoted)
-                        SendPathGuard.MarkHandleDeleteOnClose(stagingHandle);
+                    {
+                        if (!SendPathGuard.TryMarkHandleDeleteOnClose(stagingHandle, out int delErr))
+                        {
+                            string cleanupNote = $"Pulizia file temporaneo fallita (Win32 {delErr}): residuo '{Path.GetFileName(stagingPath)}'.";
+                            _log.Error($"{cleanupNote} Percorso non rimosso via path per sicurezza.");
+                            errorMsg = string.IsNullOrEmpty(errorMsg) ? cleanupNote : $"{errorMsg} | {cleanupNote}";
+                        }
+                    }
                 }
             } while (false);
         }
@@ -663,7 +854,7 @@ public sealed class LocalSendServer : IAsyncDisposable
         }
         catch (InvalidDataException ex)
         {
-            httpStatus = StatusCodes.Status400BadRequest;
+            httpStatus = StatusCodes.Status403Forbidden;
             errorMsg = ex.Message;
         }
         catch (OperationCanceledException)
@@ -679,7 +870,8 @@ public sealed class LocalSendServer : IAsyncDisposable
         }
         finally
         {
-            await CompleteSlotAndMaybeFinishSessionAsync(session, slot, finalStatus, integrity, savedPath, actualSha, bytesWritten, errorMsg).ConfigureAwait(false);
+            linkedCts.Dispose();
+            await CompleteSlotAndReleaseUploadAsync(session, slot, finalStatus, integrity, savedPath, actualSha, bytesWritten, errorMsg).ConfigureAwait(false);
         }
 
         if (httpStatus == StatusCodes.Status200OK)
@@ -708,8 +900,8 @@ public sealed class LocalSendServer : IAsyncDisposable
             {
                 var toCancel = _currentSession;
                 _currentSession = null;
-                toCancel.Cts.Cancel();
-                toCancel.Dispose();
+                toCancel.MarkCancelledAndClosed();
+                toCancel.DisposeIfIdleLocked();
                 cancelled = true;
             }
         }
@@ -723,7 +915,7 @@ public sealed class LocalSendServer : IAsyncDisposable
         ctx.Response.StatusCode = StatusCodes.Status200OK;
     }
 
-    private async Task CompleteSlotAndMaybeFinishSessionAsync(
+    private async Task CompleteSlotAndReleaseUploadAsync(
         ActiveSession session,
         SessionFileSlot slot,
         TransferItemStatus status,
@@ -736,14 +928,19 @@ public sealed class LocalSendServer : IAsyncDisposable
         await _sessionLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (session.ActiveUploadCount > 0)
+                session.ActiveUploadCount--;
             slot.Status = status;
+            session.Touch(UtcNow);
+
             bool allDone = session.Files.Values.All(f =>
                 f.Status is TransferItemStatus.Completed or TransferItemStatus.Failed or TransferItemStatus.Cancelled or TransferItemStatus.Rejected);
             if (allDone && _currentSession?.SessionId == session.SessionId)
             {
                 _currentSession = null;
-                session.Dispose();
+                session.MarkClosed();
             }
+            session.DisposeIfIdleLocked();
         }
         finally
         {
@@ -778,15 +975,28 @@ public sealed class LocalSendServer : IAsyncDisposable
             _log.Warn($"Ricezione '{slot.Dto.FileName}' terminata con stato {status}: {errorMsg}");
     }
 
-    private void CancelActiveSessionInternal(string reason)
+    private async Task CancelActiveSessionAsync(string reason)
     {
-        ActiveSession? cur = Interlocked.Exchange(ref _currentSession, null);
-        if (cur is not null)
+        bool hadSession = false;
+        await _sessionLock.WaitAsync().ConfigureAwait(false);
+        try
         {
-            try { cur.Cts.Cancel(); } catch { }
-            cur.Dispose();
-            _log.Info($"Sessione attiva interrotta: {reason}");
+            var cur = _currentSession;
+            if (cur is not null)
+            {
+                _currentSession = null;
+                cur.MarkCancelledAndClosed();
+                cur.DisposeIfIdleLocked();
+                hadSession = true;
+            }
         }
+        finally
+        {
+            _sessionLock.Release();
+        }
+
+        if (hadSession)
+            _log.Info($"Sessione attiva interrotta: {reason}");
     }
 
     private async Task ClearSessionIfMatchAsync(string sessionId)
@@ -798,7 +1008,8 @@ public sealed class LocalSendServer : IAsyncDisposable
             {
                 var s = _currentSession;
                 _currentSession = null;
-                s.Dispose();
+                s.MarkCancelledAndClosed();
+                s.DisposeIfIdleLocked();
             }
         }
         finally
@@ -820,9 +1031,11 @@ public sealed class LocalSendServer : IAsyncDisposable
         }
         IPAddress ip = ctx.Connection.RemoteIpAddress;
         if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
-        if (!NetworkInterfaceHelper.IsAllowedPeerIp(ip, _settings.AllowLoopbackForTests))
+
+        var policy = _lanPolicy;
+        if (policy is null || !policy.IsPeerAllowed(ip))
         {
-            error = "Indirizzo peer non autorizzato (solo LAN privata).";
+            error = "Indirizzo peer fuori dalla subnet LAN autorizzata.";
             return false;
         }
 
@@ -842,8 +1055,8 @@ public sealed class LocalSendServer : IAsyncDisposable
     private int CheckPin(IPAddress remoteIp, string providedPin)
     {
         string expected = _settings.Pin ?? "";
-        if (string.IsNullOrEmpty(expected))
-            return 200;
+        if (string.IsNullOrWhiteSpace(expected))
+            return StatusCodes.Status403Forbidden;
 
         string key = remoteIp.ToString();
         var window = _pinAttempts.GetOrAdd(key, _ => new PinAttemptWindow(UtcNow));
@@ -855,18 +1068,20 @@ public sealed class LocalSendServer : IAsyncDisposable
                 window.FailedAttempts = 0;
             }
             if (window.FailedAttempts >= Math.Max(1, _settings.MaxPinAttemptsPerMinute))
-                return 429;
+                return StatusCodes.Status429TooManyRequests;
 
             byte[] a = Encoding.UTF8.GetBytes(providedPin ?? "");
             byte[] b = Encoding.UTF8.GetBytes(expected);
             if (a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b))
             {
                 window.FailedAttempts = 0;
-                return 200;
+                return StatusCodes.Status200OK;
             }
 
             window.FailedAttempts++;
-            return window.FailedAttempts >= Math.Max(1, _settings.MaxPinAttemptsPerMinute) ? 429 : 401;
+            return window.FailedAttempts >= Math.Max(1, _settings.MaxPinAttemptsPerMinute)
+                ? StatusCodes.Status429TooManyRequests
+                : StatusCodes.Status401Unauthorized;
         }
     }
 
@@ -983,28 +1198,90 @@ public sealed class LocalSendServer : IAsyncDisposable
         public TransferItemStatus Status { get; set; } = TransferItemStatus.Pending;
     }
 
-    private sealed class ActiveSession(
-        string sessionId,
-        string endpointKey,
-        IPAddress senderIp,
-        string verifiedFingerprint,
-        string senderAlias,
-        string destinationDirectory,
-        DateTimeOffset expiresUtc,
-        bool isPending,
-        CancellationTokenSource cts) : IDisposable
+    private sealed class ActiveSession
     {
-        public string SessionId { get; } = sessionId;
-        public string EndpointKey { get; } = endpointKey;
-        public IPAddress SenderIp { get; } = senderIp;
-        public string VerifiedFingerprint { get; } = verifiedFingerprint;
-        public string SenderAlias { get; } = senderAlias;
-        public string DestinationDirectory { get; } = destinationDirectory;
-        public DateTimeOffset ExpiresUtc { get; } = expiresUtc;
-        public bool IsPending { get; } = isPending;
-        public CancellationTokenSource Cts { get; } = cts;
+        private bool _ctsDisposed;
+
+        public ActiveSession(
+            string sessionId,
+            string endpointKey,
+            IPAddress senderIp,
+            string verifiedFingerprint,
+            string senderAlias,
+            string destinationDirectory,
+            AuthorizedReceiveRoot? acceptedRoot,
+            DateTimeOffset createdUtc,
+            DateTimeOffset expiresUtc,
+            bool isPendingDecision)
+        {
+            SessionId = sessionId;
+            EndpointKey = endpointKey;
+            SenderIp = senderIp;
+            VerifiedFingerprint = verifiedFingerprint;
+            SenderAlias = senderAlias;
+            DestinationDirectory = destinationDirectory;
+            AcceptedRoot = acceptedRoot;
+            CreatedUtc = createdUtc;
+            LastActivityUtc = createdUtc;
+            ExpiresUtc = expiresUtc;
+            IsPendingDecision = isPendingDecision;
+            Cts = new CancellationTokenSource();
+        }
+
+        public string SessionId { get; }
+        public string EndpointKey { get; }
+        public IPAddress SenderIp { get; }
+        public string VerifiedFingerprint { get; }
+        public string SenderAlias { get; }
+        public string DestinationDirectory { get; set; }
+        public AuthorizedReceiveRoot? AcceptedRoot { get; set; }
+        public DateTimeOffset CreatedUtc { get; }
+        public DateTimeOffset LastActivityUtc { get; private set; }
+        public DateTimeOffset ExpiresUtc { get; set; }
+        public bool IsPendingDecision { get; set; }
+        public bool IsCancelled { get; set; }
+        public bool IsTimedOut { get; set; }
+        public bool IsClosed { get; set; }
+        public int ActiveUploadCount { get; set; }
+        public CancellationTokenSource Cts { get; }
         public Dictionary<string, SessionFileSlot> Files { get; } = new(StringComparer.Ordinal);
 
-        public void Dispose() => Cts.Dispose();
+        public void Touch(DateTimeOffset now) => LastActivityUtc = now;
+
+        public void Activate(AuthorizedReceiveRoot root, string targetDir, DateTimeOffset now, DateTimeOffset expiresUtc)
+        {
+            IsPendingDecision = false;
+            AcceptedRoot = root;
+            DestinationDirectory = targetDir;
+            LastActivityUtc = now;
+            ExpiresUtc = expiresUtc;
+        }
+
+        public void MarkClosed() => IsClosed = true;
+
+        public void MarkCancelledAndClosed()
+        {
+            IsCancelled = true;
+            IsClosed = true;
+            if (!_ctsDisposed)
+            {
+                try { Cts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        public void MarkTimedOutAndClosed()
+        {
+            IsTimedOut = true;
+            MarkCancelledAndClosed();
+        }
+
+        public void DisposeIfIdleLocked()
+        {
+            if (IsClosed && ActiveUploadCount == 0 && !_ctsDisposed)
+            {
+                _ctsDisposed = true;
+                Cts.Dispose();
+            }
+        }
     }
 }

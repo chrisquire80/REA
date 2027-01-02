@@ -59,12 +59,36 @@ Trasferimento sintetico end-to-end su `127.0.0.1` con Kestrel TLS 1.3 mTLS, calc
 
 Avvio UI `--export-preview`: freddo **2.255 ms**, caldo **2.063 ms**.
 
-## 5. Matrice di collaudo e confini di interoperabilità
+## 5. Hardening del pilota 1 (revisione PR #21)
 
-Tutti i test automatici operano esclusivamente su **loopback / porte effimere / file sintetici** (nessun traffico verso dispositivi personali o LAN reale):
+1. **Consenso, PIN ed esito effettivo**:
+   - Selezione vuota in ricezione (`accepted.Count == 0`) rifiutata con **HTTP `403`** (mai `204`).
+   - **HTTP `204`** riservato esclusivamente ai messaggi testuali inline realmente accettati per intero; il client rifiuta qualsiasi `204` inatteso su file non testuali (`Failed`, mai `Completed`).
+   - Esito tracciato distintamente tra accettati, rifiutati, confermati, falliti e **incerti** (`TransferItemStatus.Uncertain` su perdita risposta/timeout dopo invio body).
+   - Lato mittente la conferma HTTP `2xx` viene registrata come **`LocalSha256Sent`** (SHA-256 locale inviato, non riverificato indipendentemente lato remoto); lato ricevente **`Sha256Verified`** dopo verifica effettiva del flusso ricevuto.
+   - Protezione PIN separata tra **PIN ricezione** (`_txtReceivePin` in vista *Ricevi*) e **PIN destinatario** (`_txtTargetPin` in vista *Invia*); impossibile attivare `Richiedi PIN` con PIN vuoto (`TryConfigureReceivePin` e rifiuto server `403` anche su configurazione forzata vuota).
+2. **Sessioni, annullamento sincronizzato e timeout**:
+   - Scadenze reali su attesa conferma (`PendingDecisionTimeout`, HTTP `408`), sessione inattiva (`SessionIdleTimeout`), TTL token (`TokenTtl`), upload (`UploadTimeout`) e cancel di recupero (`CancelTimeout`).
+   - Reaper periodico (`PeriodicTimer`) + cleanup su eccezioni/disconnessioni senza attendere un altro upload.
+   - Ref-counting sugli upload attivi (`ActiveUploadCount`) e rilascio differito di `CancellationTokenSource` (zero `ObjectDisposedException` su race con `/cancel` o `StopAsync`).
+   - Gate atomico sotto lock immediatamente prima di `PromotePinnedStagingHandle`: annullamento prima del commit → nessun file finale promosso; annullamento dopo il commit → file integro.
+3. **File autorizzati e perimetro fisico (`SendPathGuard`)**:
+   - Lato mittente: handle verificato in sola lettura (`FILE_SHARE_READ`, rifiuto reparse point negli antenati/target) mantenuto aperto tra calcolo SHA-256 e upload streaming, con controllo di identità fisica/timestamp/dimensione prima della trasmissione e verifica SHA-256 incrementale durante lo stream.
+   - Lato ricevente: validazione e pinnaggio dell'intera catena degli antenati dalla radice del volume **prima** di creare cartelle mancanti; identità fisica `(VolumeSerialNumber, FileIndex, CanonicalPath)` della radice salvata alla conferma e riverificata in `HandleUploadAsync` e prima del commit.
+   - Verifica esplicita dell'esito di `SetFileInformationByHandle(FileDispositionInfo)` in `TryMarkHandleDeleteOnClose`; in caso di errore nessun `File.Delete` via percorso non verificato e segnalazione esplicita del `.part` residuo nei log e nella cronologia.
+4. **LAN selezionata e modalità Offline**:
+   - Policy unica `LanScopePolicy` basata su IP e maschera IPv4 dell'interfaccia selezionata (loopback-only nei test) applicata a discovery UDP, aggiunta manuale, server in ingresso e client in uscita; rifiuto di altre subnet private e VPN non selezionate.
+   - Binding esplicito del socket in uscita sull'interfaccia selezionata tramite `SocketsHttpHandler.ConnectCallback`.
+   - Passaggio a **Offline** con cancellazione di invii attivi e registrazioni in background, blocco immediato di nuovi invii e attesa effettiva di shutdown (`StopAsync`).
+   - Limiti su numero massimo di peer (`MaxDiscoveredPeers`), registrazioni concorrenti (`MaxConcurrentRegistrations`) e dimensione di **tutte** le risposte JSON lette dal client (`/info`, `/register`, `/prepare-upload`).
+
+## 6. Matrice di collaudo e confini di interoperabilità
+
+Tutti i test automatici operano esclusivamente su **loopback / porte effimere / file sintetici** (nessun traffico verso dispositivi personali o LAN reale) — **329/329 test** totali della soluzione:
 
 - **Protocollo bidirezionale** (`SendReaProtocolTests`): testo Unicode (`"Ciao città € 🚀"` inline HTTP `204`), file vuoto / piccolo / 5 MB / nome Unicode, SHA-256 identici e originali intatti, accettazione parziale, rifiuto (`403`), PIN errato (`401`) e rate limit (`429`), sessione concorrente (`409`), spoof `/register` (`403`), rilascio porta TCP dopo `StopAsync()`, assenza segreti nei log.
 - **Sicurezza e storage** (`SendReaSecurityAndStorageTests`): cert client assente bloccato da mTLS, cert server cambiato dopo pairing bloccato, rifiuto esplicito prima associazione, metadata JSON oltre limite (`413`), nomi non validi e junction antenata, checksum errato (`422`), flusso eccedente (`413`), collisione a metà commit (`409` con preesistente intatto e `.part` rimosso), SHA-256 mancante (`LengthOnlyVerified`), token riutilizzato/errato/scaduto (`403`), upload troncato (`400`), `/cancel`, rilascio effettivo porta UDP dopo `Stop()`.
-- **UI STA** (`SendReaUiTests`): avvio strettamente Offline, cambio vista `Alt+1`/`Alt+2`, card dispositivi senza sovrapposizioni, accessibilità, temi Dark / Light / Alto Contrasto, nessuna azione automatica su clipboard o file.
+- **Hardening deterministico** (`SendReaHardeningTests`): selezione vuota (`403`), `204` inatteso su file binario rifiutato, PIN richiesto ma vuoto rifiutato (`TryConfigureReceivePin` e server `403`), scadenza automatica sessione inattiva e attesa conferma (`408`) senza altro upload, `/cancel` esattamente prima della promozione vs dopo commit, sostituzione sorgente dopo hash (blocco OS `FILE_SHARE_READ` + rilevazione in share-write), destinazione sostituita tra conferma e upload (`403`), cleanup `.part` fallito segnalato esplicitamente senza delete insicura, switch Offline durante upload, rifiuto altra subnet privata (`LanScopePolicy`), risposta JSON server oltre limite e esito `Uncertain` su caduta connessione dopo invio body.
+- **UI STA** (`SendReaUiTests`): avvio strettamente Offline, cambio vista `Alt+1`/`Alt+2`, separazione/validazione PIN ricezione vs destinatario, card dispositivi senza sovrapposizioni, accessibilità, temi Dark / Light / Alto Contrasto, nessuna azione automatica su clipboard o file.
 
-> **Nota esplicita su interoperabilità reale**: il binario ufficiale **LocalSend v1.19.1** non è installato localmente (nessun file esterno è stato scaricato senza conferma). I test attuali validano il protocollo v2.2/v1.19.1 **tra due istanze isolate di SendREA su loopback**. Il collaudo di interoperabilità con il **client ufficiale LocalSend v1.19.1** e su **dispositivi Android/iOS reali (es. Pixel)** **non è ancora stato eseguito** e costituisce una verifica separata dopo la revisione del pilota.
+> **Stato interoperabilità con LocalSend v1.19.1 ufficiale**: il binario CLI/ZIP portable ufficiale **LocalSend v1.19.1** è disponibile su [github.com/localsend/localsend/releases/tag/v1.19.1](https://github.com/localsend/localsend/releases/tag/v1.19.1), ma **non è stato scaricato né eseguito** senza esplicita conferma esterna. Il collaudo sandbox di interoperabilità con LocalSend v1.19.1 CLI (con verifica hash SHA-256 e zero traffico LAN reale) resta **pendente di autorizzazione download**; anche il test reale Android/iOS (es. Pixel) resta rinviato a dopo l'approvazione del pilota.

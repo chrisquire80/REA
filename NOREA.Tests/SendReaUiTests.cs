@@ -62,11 +62,24 @@ public sealed class SendReaUiTests
             Assert.False(form.NavCard.RectangleToScreen(form.NavCard.ClientRectangle)
                 .IntersectsWith(form.PeersCard.RectangleToScreen(form.PeersCard.ClientRectangle)));
 
-            // Scorciatoia Alt+2 -> vista Ricevi, nessuna sovrapposizione.
+            // Scorciatoia Alt+2 -> vista Ricevi, nessuna sovrapposizione e PIN separati/validati.
             Assert.True(form.HandleKeyShortcut(Keys.Alt | Keys.D2));
             Application.DoEvents();
             Assert.Equal(SendREA.MainForm.SendViewMode.Receive, form.CurrentView);
             Assert.False(form.IdentityCard.Bounds.IntersectsWith(form.HistoryCard.Bounds));
+            Assert.NotSame(form.ReceivePinBox, form.TargetPinBox);
+            form.RequirePinCheckBox.Checked = true;
+            form.ReceivePinBox.Text = "";
+            Assert.False(form.ApplyPinSettings());
+            Assert.False(form.RequirePinCheckBox.Checked);
+            Assert.False(settings.RequirePin);
+
+            form.ReceivePinBox.Text = "654321";
+            form.RequirePinCheckBox.Checked = true;
+            Assert.True(form.ApplyPinSettings());
+            Assert.True(settings.RequirePin);
+            Assert.Equal("654321", settings.Pin);
+            Assert.Equal("", form.TargetPinBox.Text);
 
             // Scorciatoia Alt+1 -> vista Invia.
             Assert.True(form.HandleKeyShortcut(Keys.Alt | Keys.D1));

@@ -26,6 +26,7 @@ public sealed class UdpMulticastDiscovery : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _listenTask;
     private IPAddress? _multicastGroup;
+    private LanScopePolicy? _lanPolicy;
     private int _port;
     private int _httpPort;
 
@@ -41,11 +42,12 @@ public sealed class UdpMulticastDiscovery : IDisposable
         _log = log;
     }
 
-    public void Start(IPAddress interfaceIp, int httpListeningPort, IPAddress? multicastGroupOverride = null, int? portOverride = null)
+    public void Start(IPAddress interfaceIp, int httpListeningPort, IPAddress? multicastGroupOverride = null, int? portOverride = null, LanScopePolicy? lanPolicy = null)
     {
         Stop();
 
-        if (!NetworkInterfaceHelper.IsAllowedPeerIp(interfaceIp, _settings.AllowLoopbackForTests))
+        var resolvedPolicy = lanPolicy ?? NetworkInterfaceHelper.ResolveLanScope(interfaceIp, _settings.AllowLoopbackForTests);
+        if (!resolvedPolicy.LoopbackOnly && !NetworkInterfaceHelper.IsPrivateLanIpv4(interfaceIp))
             throw new InvalidOperationException($"Interfaccia non consentita per discovery UDP: {interfaceIp}");
 
         IPAddress group = multicastGroupOverride ?? IPAddress.Parse(_settings.MulticastAddress);
@@ -64,6 +66,7 @@ public sealed class UdpMulticastDiscovery : IDisposable
 
             _udp = client;
             _multicastGroup = group;
+            _lanPolicy = resolvedPolicy;
             _port = ((IPEndPoint)client.Client.LocalEndPoint!).Port;
             _httpPort = httpListeningPort;
             _cts = new CancellationTokenSource();
@@ -151,7 +154,8 @@ public sealed class UdpMulticastDiscovery : IDisposable
                 continue;
 
             IPAddress senderIp = result.RemoteEndPoint.Address;
-            if (!NetworkInterfaceHelper.IsAllowedPeerIp(senderIp, _settings.AllowLoopbackForTests))
+            var policy = _lanPolicy;
+            if (policy is null || !policy.IsPeerAllowed(senderIp))
                 continue;
 
             MulticastAnnouncementDto? dto;

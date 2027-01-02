@@ -291,8 +291,9 @@ public sealed class SendReaSecurityAndStorageTests : IDisposable
         }
 
         // 3. Rifiuto esplicito alla prima associazione -> abort TLS prima di inviare metadati.
+        await clientNode.StartAsync(IPAddress.Loopback, 0);
         clientNode.Client.AuthorizePeerCallback = (_, _, _, _) => false;
-        var refused = await clientNode.Client.SendTextAsync(IPAddress.Loopback, receiver.BoundPort, 0, "R_meta", "non_inviare");
+        var refused = await clientNode.Client.SendTextAsync(IPAddress.Loopback, receiver.BoundPort, clientNode.BoundPort, "R_meta", "non_inviare");
         Assert.False(refused.Success);
         Assert.Equal(403, refused.HttpStatusCode);
     }

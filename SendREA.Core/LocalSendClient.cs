@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -11,7 +12,8 @@ using System.Text.Json;
 namespace SendREA;
 
 /// <summary>
-/// Client HTTPS con mTLS rigoroso e pinning SHA-256 per inviare metadati, file e testo
+/// Client HTTPS con mTLS rigoroso, pinning SHA-256, policy subnet LAN,
+/// handle sorgente verificato e letture JSON limitate per inviare metadati, file e testo
 /// a un peer LocalSend v2.2 senza fallback HTTP, redirect o proxy.
 /// </summary>
 public sealed class LocalSendClient
@@ -27,6 +29,11 @@ public sealed class LocalSendClient
     private readonly SendSafeLog _log;
 
     public Func<string, IPAddress, string, PeerTrustState, bool>? AuthorizePeerCallback { get; set; }
+    public LanScopePolicy? LanPolicy { get; set; }
+    public Func<bool>? RequireOnlineGuard { get; set; }
+    public CancellationToken NodeLifetimeToken { get; set; } = CancellationToken.None;
+    internal Action<string>? AfterHashBeforeSendForTest { get; set; }
+
     public event Action<TransferItemProgress>? ItemProgress;
     public event Action<SessionHistoryEntry>? HistoryAdded;
 
@@ -45,21 +52,27 @@ public sealed class LocalSendClient
     public async Task<(bool Ok, InfoResponseDtoV2? Info, string? VerifiedFingerprint, string? Error)> GetInfoAsync(
         IPAddress targetIp, int port, int localListeningPort, string? expectedFingerprint = null, CancellationToken ct = default)
     {
-        if (!NetworkInterfaceHelper.IsAllowedPeerIp(targetIp, _settings.AllowLoopbackForTests))
-            return (false, null, null, "Indirizzo peer non autorizzato (solo LAN privata).");
+        if (!CheckOnlineAndPeerAllowed(targetIp, out string? guardErr))
+            return (false, null, null, guardErr);
 
         string endpointKey = $"{targetIp}:{port}";
         string? observedFp = null;
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, NodeLifetimeToken);
+        linkedCts.CancelAfter(_settings.RequestTimeout);
         using var http = CreatePinnedClient(endpointKey, targetIp, expectedFingerprint, fp => observedFp = fp, allowFirstUseAuthorize: false);
+        http.Timeout = Timeout.InfiniteTimeSpan;
         try
         {
-            using var resp = await http.GetAsync($"https://{targetIp}:{port}{LocalSendProtocol.ApiPrefix}/info", ct).ConfigureAwait(false);
+            using var resp = await http.GetAsync(
+                $"https://{targetIp}:{port}{LocalSendProtocol.ApiPrefix}/info",
+                HttpCompletionOption.ResponseHeadersRead,
+                linkedCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
                 return (false, null, observedFp, $"HTTP {(int)resp.StatusCode}");
 
-            var info = await JsonSerializer.DeserializeAsync<InfoResponseDtoV2>(
-                await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false), JsonOptions, ct).ConfigureAwait(false);
-            return (info is not null, info, observedFp, info is null ? "Risposta /info non valida." : null);
+            var (ok, info, err) = await ReadBoundedResponseJsonAsync<InfoResponseDtoV2>(
+                resp, _settings.MaxRegisterJsonBytes, linkedCts.Token).ConfigureAwait(false);
+            return (ok, info, observedFp, err);
         }
         catch (Exception ex)
         {
@@ -70,23 +83,30 @@ public sealed class LocalSendClient
     public async Task<(bool Ok, RegisterResponseDtoV2? Response, string? VerifiedFingerprint, string? Error)> RegisterAsync(
         IPAddress targetIp, int port, int localListeningPort, string? expectedFingerprint = null, CancellationToken ct = default)
     {
-        if (!NetworkInterfaceHelper.IsAllowedPeerIp(targetIp, _settings.AllowLoopbackForTests))
-            return (false, null, null, "Indirizzo peer non autorizzato (solo LAN privata).");
+        if (!CheckOnlineAndPeerAllowed(targetIp, out string? guardErr))
+            return (false, null, null, guardErr);
 
         string endpointKey = $"{targetIp}:{port}";
         string? observedFp = null;
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, NodeLifetimeToken);
+        linkedCts.CancelAfter(_settings.RequestTimeout);
         using var http = CreatePinnedClient(endpointKey, targetIp, expectedFingerprint, fp => observedFp = fp, allowFirstUseAuthorize: false);
+        http.Timeout = Timeout.InfiniteTimeSpan;
         try
         {
             var reqDto = BuildLocalRegisterDto(localListeningPort);
             using var content = CreateJsonContent(reqDto);
-            using var resp = await http.PostAsync($"https://{targetIp}:{port}{LocalSendProtocol.ApiPrefix}/register", content, ct).ConfigureAwait(false);
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"https://{targetIp}:{port}{LocalSendProtocol.ApiPrefix}/register")
+            {
+                Content = content
+            };
+            using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
                 return (false, null, observedFp, $"HTTP {(int)resp.StatusCode}");
 
-            var value = await JsonSerializer.DeserializeAsync<RegisterResponseDtoV2>(
-                await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false), JsonOptions, ct).ConfigureAwait(false);
-            return (value is not null, value, observedFp, value is null ? "Risposta /register non valida." : null);
+            var (ok, value, err) = await ReadBoundedResponseJsonAsync<RegisterResponseDtoV2>(
+                resp, _settings.MaxRegisterJsonBytes, linkedCts.Token).ConfigureAwait(false);
+            return (ok, value, observedFp, err);
         }
         catch (Exception ex)
         {
@@ -121,7 +141,7 @@ public sealed class LocalSendClient
 
         return await SendPreparedPayloadsAsync(
             targetIp, port, localListeningPort, peerAlias,
-            [(dto, () => new MemoryStream(bytes, writable: false), null)],
+            [new PreparedPayload(dto, () => new MemoryStream(bytes, writable: false), null, VerifiedSource: null)],
             isTextMessage: true,
             textPreviewForHistory: text,
             pin: pin,
@@ -139,60 +159,85 @@ public sealed class LocalSendClient
         string? expectedFingerprint = null,
         CancellationToken ct = default)
     {
+        if (!CheckOnlineAndPeerAllowed(targetIp, out string? guardErr))
+            return new SendSessionResult(false, false, RequireOnlineGuard is not null && !RequireOnlineGuard() ? 0 : 403, null, guardErr, []);
+
         if (filePaths.Count == 0)
             return new SendSessionResult(false, false, 400, null, "Nessun file selezionato.", []);
 
-        var payloads = new List<(FileDto Dto, Func<Stream> OpenStream, string? SourcePath)>(filePaths.Count);
-        foreach (string path in filePaths)
+        var openedSources = new List<SendPathGuard.VerifiedSourceFile>(filePaths.Count);
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            string full = Path.GetFullPath(path);
-            var fi = new FileInfo(full);
-            if (!fi.Exists)
-                return new SendSessionResult(false, false, 400, null, $"File non trovato: {Path.GetFileName(full)}", []);
-
-            string sha256 = await ComputeFileSha256Async(full, ct).ConfigureAwait(false);
-            string id = "f_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
-            string fileName = fi.Name;
-            var dto = new FileDto
+            var payloads = new List<PreparedPayload>(filePaths.Count);
+            foreach (string path in filePaths)
             {
-                Id = id,
-                FileName = fileName,
-                Size = fi.Length,
-                FileType = GuessMimeType(fi.Extension),
-                Sha256 = sha256,
-                Metadata = new FileMetadataDto
-                {
-                    Modified = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero),
-                    Accessed = new DateTimeOffset(fi.LastAccessTimeUtc, TimeSpan.Zero)
-                }
-            };
-            string captured = full;
-            payloads.Add((dto, () => new FileStream(captured, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, useAsync: true), captured));
-        }
+                ct.ThrowIfCancellationRequested();
+                NodeLifetimeToken.ThrowIfCancellationRequested();
 
-        return await SendPreparedPayloadsAsync(
-            targetIp, port, localListeningPort, peerAlias,
-            payloads,
-            isTextMessage: false,
-            textPreviewForHistory: null,
-            pin: pin,
-            expectedFingerprint: expectedFingerprint,
-            ct: ct).ConfigureAwait(false);
+                if (!SendPathGuard.TryOpenVerifiedSourceFile(path, _settings.MaxFileBytes, out var verified, out string? openErr) || verified is null)
+                    return new SendSessionResult(false, false, 400, null, openErr ?? $"Impossibile aprire '{Path.GetFileName(path)}'.", []);
+
+                openedSources.Add(verified);
+
+                string sha256 = await ComputeHandleSha256Async(verified, ct).ConfigureAwait(false);
+                string id = "f_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+                var dto = new FileDto
+                {
+                    Id = id,
+                    FileName = verified.FileName,
+                    Size = verified.Length,
+                    FileType = GuessMimeType(Path.GetExtension(verified.FileName)),
+                    Sha256 = sha256,
+                    Metadata = new FileMetadataDto
+                    {
+                        Modified = new DateTimeOffset(verified.LastWriteUtc, TimeSpan.Zero),
+                        Accessed = new DateTimeOffset(verified.LastAccessUtc, TimeSpan.Zero)
+                    }
+                };
+
+                var captured = verified;
+                payloads.Add(new PreparedPayload(
+                    dto,
+                    () => new SendPathGuard.VerifiedHandleStream(captured.Handle, captured.Length, dto.Sha256),
+                    captured.CanonicalPath,
+                    captured));
+            }
+
+            return await SendPreparedPayloadsAsync(
+                targetIp, port, localListeningPort, peerAlias,
+                payloads,
+                isTextMessage: false,
+                textPreviewForHistory: null,
+                pin: pin,
+                expectedFingerprint: expectedFingerprint,
+                ct: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return new SendSessionResult(false, false, 0, null, "Invio annullato.", []);
+        }
+        finally
+        {
+            for (int i = openedSources.Count - 1; i >= 0; i--)
+                openedSources[i].Dispose();
+        }
     }
 
     public async Task CancelAsync(
         IPAddress targetIp, int port, string sessionId, string? expectedFingerprint = null, CancellationToken ct = default)
     {
-        if (!NetworkInterfaceHelper.IsAllowedPeerIp(targetIp, _settings.AllowLoopbackForTests))
+        if (!IsPeerPermitted(targetIp, out _))
             return;
 
         string endpointKey = $"{targetIp}:{port}";
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(_settings.CancelTimeout);
         using var http = CreatePinnedClient(endpointKey, targetIp, expectedFingerprint, _ => { }, allowFirstUseAuthorize: false);
+        http.Timeout = Timeout.InfiniteTimeSpan;
         try
         {
             string url = $"https://{targetIp}:{port}{LocalSendProtocol.ApiPrefix}/cancel?sessionId={Uri.EscapeDataString(sessionId)}";
-            using var resp = await http.PostAsync(url, content: null, ct).ConfigureAwait(false);
+            using var resp = await http.PostAsync(url, content: null, timeoutCts.Token).ConfigureAwait(false);
         }
         catch { }
     }
@@ -202,15 +247,18 @@ public sealed class LocalSendClient
         int port,
         int localListeningPort,
         string peerAlias,
-        IReadOnlyList<(FileDto Dto, Func<Stream> OpenStream, string? SourcePath)> payloads,
+        IReadOnlyList<PreparedPayload> payloads,
         bool isTextMessage,
         string? textPreviewForHistory,
         string? pin,
         string? expectedFingerprint,
         CancellationToken ct)
     {
-        if (!NetworkInterfaceHelper.IsAllowedPeerIp(targetIp, _settings.AllowLoopbackForTests))
-            return new SendSessionResult(false, false, 403, null, "Indirizzo peer non autorizzato (solo LAN privata).", []);
+        if (!CheckOnlineAndPeerAllowed(targetIp, out string? guardErr))
+            return new SendSessionResult(false, false, RequireOnlineGuard is not null && !RequireOnlineGuard() ? 0 : 403, null, guardErr, []);
+
+        using var lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(ct, NodeLifetimeToken);
+        var effectiveCt = lifetimeCts.Token;
 
         string endpointKey = $"{targetIp}:{port}";
         string? observedFp = null;
@@ -231,9 +279,10 @@ public sealed class LocalSendClient
         try
         {
             using var jsonContent = CreateJsonContent(prepDto);
-            using var prepCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var req = new HttpRequestMessage(HttpMethod.Post, prepUrl) { Content = jsonContent };
+            using var prepCts = CancellationTokenSource.CreateLinkedTokenSource(effectiveCt);
             prepCts.CancelAfter(_settings.RequestTimeout);
-            prepResp = await http.PostAsync(prepUrl, jsonContent, prepCts.Token).ConfigureAwait(false);
+            prepResp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, prepCts.Token).ConfigureAwait(false);
         }
         catch (AuthenticationException ex)
         {
@@ -259,17 +308,37 @@ public sealed class LocalSendClient
             int status = (int)prepResp.StatusCode;
             if (status == 204)
             {
+                bool validInlineText204 = isTextMessage && payloads.Count > 0 && payloads.All(p => p.Dto.Preview is not null);
+                if (!validInlineText204)
+                {
+                    const string bad204Err = "Risposta HTTP 204 inattesa per file non testuali: nessun file trasferito.";
+                    var failedItems = payloads.Select(p =>
+                        new TransferItemProgress("inline", p.Dto.Id, p.Dto.FileName, TransferDirection.Send,
+                            0, p.Dto.Size, TransferItemStatus.Failed, IntegrityVerification.Failed, Error: bad204Err)).ToList();
+                    foreach (var p in payloads)
+                    {
+                        HistoryAdded?.Invoke(new SessionHistoryEntry(
+                            DateTime.UtcNow, TransferDirection.Send, peerAlias, observedFp ?? "",
+                            isTextMessage ? "Messaggio di testo" : p.Dto.FileName,
+                            isTextMessage, textPreviewForHistory, p.SourcePath, p.Dto.Size,
+                            TransferItemStatus.Failed, IntegrityVerification.Failed,
+                            p.Dto.Sha256, null, bad204Err));
+                    }
+                    _log.Warn(bad204Err);
+                    return new SendSessionResult(false, false, 204, null, bad204Err, failedItems);
+                }
+
                 var items204 = payloads.Select(p =>
                     new TransferItemProgress("inline", p.Dto.Id, p.Dto.FileName, TransferDirection.Send,
-                        p.Dto.Size, p.Dto.Size, TransferItemStatus.Completed, IntegrityVerification.Sha256Verified)).ToList();
+                        p.Dto.Size, p.Dto.Size, TransferItemStatus.Completed, IntegrityVerification.LocalSha256Sent)).ToList();
                 foreach (var p in payloads)
                 {
                     HistoryAdded?.Invoke(new SessionHistoryEntry(
                         DateTime.UtcNow, TransferDirection.Send, peerAlias, observedFp ?? "",
-                        isTextMessage ? "Messaggio di testo" : p.Dto.FileName,
-                        isTextMessage, textPreviewForHistory, p.SourcePath, p.Dto.Size,
-                        TransferItemStatus.Completed, IntegrityVerification.Sha256Verified,
-                        p.Dto.Sha256, p.Dto.Sha256, "Inviato (HTTP 204)."));
+                        "Messaggio di testo",
+                        IsTextMessage: true, textPreviewForHistory, p.SourcePath, p.Dto.Size,
+                        TransferItemStatus.Completed, IntegrityVerification.LocalSha256Sent,
+                        p.Dto.Sha256, null, "Messaggio inline inviato (HTTP 204 dal peer)."));
                 }
                 return new SendSessionResult(true, false, 204, null, null, items204);
             }
@@ -280,6 +349,7 @@ public sealed class LocalSendClient
                 {
                     401 => "PIN richiesto o errato.",
                     403 => "Trasferimento rifiutato o certificato non autorizzato.",
+                    408 => "Timeout attesa conferma sul ricevente.",
                     409 => "Peer occupato con un'altra sessione.",
                     429 => "Troppi tentativi PIN: attendere prima di riprovare.",
                     _ => $"Errore prepare-upload (HTTP {status})."
@@ -287,33 +357,77 @@ public sealed class LocalSendClient
                 return new SendSessionResult(false, false, status, null, err, []);
             }
 
-            var prepResult = await JsonSerializer.DeserializeAsync<PrepareUploadResponseDtoV2>(
-                await prepResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false), JsonOptions, ct).ConfigureAwait(false);
-            if (prepResult is null || string.IsNullOrWhiteSpace(prepResult.SessionId))
-                return new SendSessionResult(false, false, 500, null, "Risposta prepare-upload non valida.", []);
+            var (prepOk, prepResult, prepReadErr) = await ReadBoundedResponseJsonAsync<PrepareUploadResponseDtoV2>(
+                prepResp, _settings.MaxMetadataJsonBytes, effectiveCt).ConfigureAwait(false);
+            if (!prepOk || prepResult is null || string.IsNullOrWhiteSpace(prepResult.SessionId))
+            {
+                return new SendSessionResult(false, false, 502, null, prepReadErr ?? "Risposta prepare-upload non valida.", []);
+            }
 
             string sessionId = prepResult.SessionId;
+            if (prepResult.Files.Count == 0)
+            {
+                await CancelAsync(targetIp, port, sessionId, observedFp ?? expectedFingerprint, CancellationToken.None).ConfigureAwait(false);
+                return new SendSessionResult(false, false, 403, sessionId, "Nessun file accettato dal ricevente.", []);
+            }
+
             bool partialAccept = prepResult.Files.Count < payloads.Count;
             var itemResults = new List<TransferItemProgress>(payloads.Count);
             bool anyFailed = false;
+            bool anyUncertain = false;
+            bool anyCancelled = false;
 
-            try
+            foreach (var p in payloads)
             {
-                foreach (var (dto, openStream, srcPath) in payloads)
+                var dto = p.Dto;
+                if (!prepResult.Files.TryGetValue(dto.Id, out string? token) || string.IsNullOrEmpty(token))
                 {
-                    if (!prepResult.Files.TryGetValue(dto.Id, out string? token) || string.IsNullOrEmpty(token))
+                    itemResults.Add(new TransferItemProgress(sessionId, dto.Id, dto.FileName, TransferDirection.Send,
+                        0, dto.Size, TransferItemStatus.Rejected, IntegrityVerification.NotVerified, Error: "Rifiutato dal ricevente."));
+                    continue;
+                }
+
+                if (effectiveCt.IsCancellationRequested)
+                {
+                    anyCancelled = true;
+                    itemResults.Add(new TransferItemProgress(sessionId, dto.Id, dto.FileName, TransferDirection.Send,
+                        0, dto.Size, TransferItemStatus.Cancelled, IntegrityVerification.NotVerified, Error: "Invio annullato."));
+                    continue;
+                }
+
+                // Verifica integrità e permanenza del file sorgente prima di trasmettere byte.
+                if (p.VerifiedSource is not null)
+                {
+                    AfterHashBeforeSendForTest?.Invoke(p.VerifiedSource.CanonicalPath);
+                    if (!SendPathGuard.VerifySourceFileUnchanged(p.VerifiedSource, out string? verifyErr))
                     {
-                        itemResults.Add(new TransferItemProgress(sessionId, dto.Id, dto.FileName, TransferDirection.Send,
-                            0, dto.Size, TransferItemStatus.Rejected, IntegrityVerification.NotVerified, Error: "Rifiutato dal ricevente."));
-                        continue;
+                        anyFailed = true;
+                        string err = verifyErr ?? "Il file sorgente è cambiato prima dell'invio.";
+                        var failedProg = new TransferItemProgress(sessionId, dto.Id, dto.FileName, TransferDirection.Send,
+                            0, dto.Size, TransferItemStatus.Failed, IntegrityVerification.Failed, Error: err);
+                        itemResults.Add(failedProg);
+                        ItemProgress?.Invoke(failedProg);
+                        HistoryAdded?.Invoke(new SessionHistoryEntry(
+                            DateTime.UtcNow, TransferDirection.Send, peerAlias, observedFp ?? "",
+                            dto.FileName, IsTextMessage: false, null, p.SourcePath, dto.Size,
+                            TransferItemStatus.Failed, IntegrityVerification.Failed,
+                            dto.Sha256, null, err));
+                        await CancelAsync(targetIp, port, sessionId, observedFp ?? expectedFingerprint, CancellationToken.None).ConfigureAwait(false);
+                        return new SendSessionResult(false, partialAccept, 409, sessionId, err, itemResults);
                     }
+                }
 
-                    ct.ThrowIfCancellationRequested();
-                    string uploadUrl = $"https://{targetIp}:{port}{LocalSendProtocol.ApiPrefix}/upload?sessionId={Uri.EscapeDataString(sessionId)}&fileId={Uri.EscapeDataString(dto.Id)}&token={Uri.EscapeDataString(token)}";
+                string uploadUrl = $"https://{targetIp}:{port}{LocalSendProtocol.ApiPrefix}/upload?sessionId={Uri.EscapeDataString(sessionId)}&fileId={Uri.EscapeDataString(dto.Id)}&token={Uri.EscapeDataString(token)}";
+                using var uploadCts = CancellationTokenSource.CreateLinkedTokenSource(effectiveCt);
+                uploadCts.CancelAfter(_settings.UploadTimeout);
+                bool bodyStarted = false;
 
-                    await using Stream fileStream = openStream();
-                    using var streamContent = new ProgressStreamContent(fileStream, dto.Size, sent =>
+                try
+                {
+                    await using Stream fileStream = p.OpenStream();
+                    using var streamContent = new ProgressStreamContent(fileStream, dto.Size, uploadCts.Token, sent =>
                     {
+                        bodyStarted = true;
                         ItemProgress?.Invoke(new TransferItemProgress(
                             sessionId, dto.Id, dto.FileName, TransferDirection.Send,
                             sent, dto.Size, TransferItemStatus.InProgress, IntegrityVerification.NotVerified));
@@ -321,19 +435,19 @@ public sealed class LocalSendClient
                     streamContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
                     streamContent.Headers.ContentLength = dto.Size;
 
-                    using var upResp = await http.PostAsync(uploadUrl, streamContent, ct).ConfigureAwait(false);
+                    using var upResp = await http.PostAsync(uploadUrl, streamContent, uploadCts.Token).ConfigureAwait(false);
                     if (upResp.IsSuccessStatusCode)
                     {
                         var prog = new TransferItemProgress(sessionId, dto.Id, dto.FileName, TransferDirection.Send,
-                            dto.Size, dto.Size, TransferItemStatus.Completed, IntegrityVerification.Sha256Verified);
+                            dto.Size, dto.Size, TransferItemStatus.Completed, IntegrityVerification.LocalSha256Sent);
                         itemResults.Add(prog);
                         ItemProgress?.Invoke(prog);
                         HistoryAdded?.Invoke(new SessionHistoryEntry(
                             DateTime.UtcNow, TransferDirection.Send, peerAlias, observedFp ?? "",
                             isTextMessage ? "Messaggio di testo" : dto.FileName,
-                            isTextMessage, textPreviewForHistory, srcPath, dto.Size,
-                            TransferItemStatus.Completed, IntegrityVerification.Sha256Verified,
-                            dto.Sha256, dto.Sha256, "Inviato e confermato dal ricevente."));
+                            isTextMessage, textPreviewForHistory, p.SourcePath, dto.Size,
+                            TransferItemStatus.Completed, IntegrityVerification.LocalSha256Sent,
+                            dto.Sha256, null, "Inviato e confermato HTTP 200 dal peer (SHA-256 locale inviato, non reverificato indipendentemente lato mittente)."));
                     }
                     else
                     {
@@ -348,26 +462,116 @@ public sealed class LocalSendClient
                         HistoryAdded?.Invoke(new SessionHistoryEntry(
                             DateTime.UtcNow, TransferDirection.Send, peerAlias, observedFp ?? "",
                             isTextMessage ? "Messaggio di testo" : dto.FileName,
-                            isTextMessage, textPreviewForHistory, srcPath, dto.Size,
+                            isTextMessage, textPreviewForHistory, p.SourcePath, dto.Size,
                             TransferItemStatus.Failed, IntegrityVerification.Failed,
                             dto.Sha256, null, err));
                     }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                await CancelAsync(targetIp, port, sessionId, observedFp ?? expectedFingerprint, CancellationToken.None).ConfigureAwait(false);
-                return new SendSessionResult(false, partialAccept, 0, sessionId, "Invio annullato.", itemResults);
-            }
-            catch (Exception ex)
-            {
-                await CancelAsync(targetIp, port, sessionId, observedFp ?? expectedFingerprint, CancellationToken.None).ConfigureAwait(false);
-                return new SendSessionResult(false, partialAccept, 0, sessionId, ex.Message, itemResults);
+                catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested)
+                {
+                    anyCancelled = true;
+                    const string err = "Invio annullato (utente o passaggio Offline).";
+                    var prog = new TransferItemProgress(sessionId, dto.Id, dto.FileName, TransferDirection.Send,
+                        0, dto.Size, TransferItemStatus.Cancelled, IntegrityVerification.NotVerified, Error: err);
+                    itemResults.Add(prog);
+                    ItemProgress?.Invoke(prog);
+                    HistoryAdded?.Invoke(new SessionHistoryEntry(
+                        DateTime.UtcNow, TransferDirection.Send, peerAlias, observedFp ?? "",
+                        isTextMessage ? "Messaggio di testo" : dto.FileName,
+                        isTextMessage, textPreviewForHistory, p.SourcePath, dto.Size,
+                        TransferItemStatus.Cancelled, IntegrityVerification.NotVerified,
+                        dto.Sha256, null, err));
+                    await CancelAsync(targetIp, port, sessionId, observedFp ?? expectedFingerprint, CancellationToken.None).ConfigureAwait(false);
+                    break;
+                }
+                catch (InvalidDataException ex)
+                {
+                    anyFailed = true;
+                    var prog = new TransferItemProgress(sessionId, dto.Id, dto.FileName, TransferDirection.Send,
+                        0, dto.Size, TransferItemStatus.Failed, IntegrityVerification.Failed, Error: ex.Message);
+                    itemResults.Add(prog);
+                    ItemProgress?.Invoke(prog);
+                    HistoryAdded?.Invoke(new SessionHistoryEntry(
+                        DateTime.UtcNow, TransferDirection.Send, peerAlias, observedFp ?? "",
+                        isTextMessage ? "Messaggio di testo" : dto.FileName,
+                        isTextMessage, textPreviewForHistory, p.SourcePath, dto.Size,
+                        TransferItemStatus.Failed, IntegrityVerification.Failed,
+                        dto.Sha256, null, ex.Message));
+                    await CancelAsync(targetIp, port, sessionId, observedFp ?? expectedFingerprint, CancellationToken.None).ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    bool uncertain = bodyStarted || ex is TaskCanceledException or OperationCanceledException or HttpRequestException or IOException;
+                    if (uncertain)
+                    {
+                        anyUncertain = true;
+                        string err = $"Esito incerto: connessione interrotta o timeout in attesa della risposta del ricevente ({ex.Message}).";
+                        var prog = new TransferItemProgress(sessionId, dto.Id, dto.FileName, TransferDirection.Send,
+                            0, dto.Size, TransferItemStatus.Uncertain, IntegrityVerification.NotVerified, Error: err);
+                        itemResults.Add(prog);
+                        ItemProgress?.Invoke(prog);
+                        HistoryAdded?.Invoke(new SessionHistoryEntry(
+                            DateTime.UtcNow, TransferDirection.Send, peerAlias, observedFp ?? "",
+                            isTextMessage ? "Messaggio di testo" : dto.FileName,
+                            isTextMessage, textPreviewForHistory, p.SourcePath, dto.Size,
+                            TransferItemStatus.Uncertain, IntegrityVerification.NotVerified,
+                            dto.Sha256, null, err));
+                    }
+                    else
+                    {
+                        anyFailed = true;
+                        var prog = new TransferItemProgress(sessionId, dto.Id, dto.FileName, TransferDirection.Send,
+                            0, dto.Size, TransferItemStatus.Failed, IntegrityVerification.Failed, Error: ex.Message);
+                        itemResults.Add(prog);
+                        ItemProgress?.Invoke(prog);
+                    }
+                    await CancelAsync(targetIp, port, sessionId, observedFp ?? expectedFingerprint, CancellationToken.None).ConfigureAwait(false);
+                    break;
+                }
             }
 
-            bool allOk = !anyFailed && itemResults.Any(i => i.Status == TransferItemStatus.Completed);
-            return new SendSessionResult(allOk, partialAccept, allOk ? 200 : 500, sessionId, anyFailed ? "Uno o più file non sono stati trasferiti." : null, itemResults);
+            bool allOk = !anyFailed && !anyUncertain && !anyCancelled && itemResults.Any(i => i.Status == TransferItemStatus.Completed);
+            string? summaryErr = anyUncertain
+                ? "Uno o più trasferimenti hanno esito incerto (connessione persa prima della conferma)."
+                : anyCancelled
+                    ? "Invio annullato."
+                    : anyFailed
+                        ? "Uno o più file non sono stati trasferiti."
+                        : null;
+            return new SendSessionResult(allOk, partialAccept, allOk ? 200 : (anyUncertain ? 0 : 500), sessionId, summaryErr, itemResults);
         }
+    }
+
+    private bool CheckOnlineAndPeerAllowed(IPAddress targetIp, out string? error)
+    {
+        if (RequireOnlineGuard is not null && !RequireOnlineGuard())
+        {
+            error = "SendREA è Offline: attiva il nodo sulla LAN selezionata prima di inviare.";
+            return false;
+        }
+        return IsPeerPermitted(targetIp, out error);
+    }
+
+    private bool IsPeerPermitted(IPAddress targetIp, out string? error)
+    {
+        error = null;
+        if (LanPolicy is not null)
+        {
+            if (!LanPolicy.IsPeerAllowed(targetIp))
+            {
+                error = $"Indirizzo peer fuori dalla subnet LAN selezionata ({targetIp}).";
+                return false;
+            }
+            return true;
+        }
+
+        if (!NetworkInterfaceHelper.IsAllowedPeerIp(targetIp, _settings.AllowLoopbackForTests))
+        {
+            error = "Indirizzo peer non autorizzato (solo LAN privata).";
+            return false;
+        }
+        return true;
     }
 
     private HttpClient CreatePinnedClient(
@@ -377,6 +581,7 @@ public sealed class LocalSendClient
         Action<string> onObservedFingerprint,
         bool allowFirstUseAuthorize)
     {
+        var lanPolicy = LanPolicy;
         var handler = new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
@@ -397,7 +602,6 @@ public sealed class LocalSendClient
                     string actualFp = SendIdentity.ComputeFingerprint(serverCert);
                     onObservedFingerprint(actualFp);
 
-                    // Se il chiamante si aspetta un fingerprint specifico, verificalo rigorosamente.
                     if (!string.IsNullOrWhiteSpace(expectedFingerprint) &&
                         !PeerTrustStore.FixedTimeEqualsIgnoreCase(actualFp, expectedFingerprint))
                     {
@@ -411,9 +615,8 @@ public sealed class LocalSendClient
                         return true;
 
                     if (!allowFirstUseAuthorize)
-                        return true; // Solo per /info e /register che non inviano file né dati utente.
+                        return true;
 
-                    // Prima associazione: richiede autorizzazione esplicita dell'utente.
                     bool approved = AuthorizePeerCallback?.Invoke(endpointKey, targetIp, actualFp, state) ?? false;
                     if (approved)
                         _trustStore.AuthorizePeer(endpointKey, actualFp, endpointKey);
@@ -422,7 +625,68 @@ public sealed class LocalSendClient
             }
         };
 
+        // Binding esplicito sull'interfaccia LAN selezionata (impedisce instradamento su VPN/altre schede).
+        if (lanPolicy is not null && !lanPolicy.LoopbackOnly)
+        {
+            IPAddress localBind = lanPolicy.BoundIp;
+            handler.ConnectCallback = async (context, connectCt) =>
+            {
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+                {
+                    NoDelay = true
+                };
+                try
+                {
+                    socket.Bind(new IPEndPoint(localBind, 0));
+                    await socket.ConnectAsync(targetIp, context.DnsEndPoint.Port, connectCt).ConfigureAwait(false);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            };
+        }
+
         return new HttpClient(handler, disposeHandler: true);
+    }
+
+    private static async Task<(bool Ok, T? Value, string? Error)> ReadBoundedResponseJsonAsync<T>(
+        HttpResponseMessage resp, int maxBytes, CancellationToken ct)
+    {
+        if (resp.Content.Headers.ContentLength.HasValue && resp.Content.Headers.ContentLength.Value > maxBytes)
+            return (false, default, $"Risposta JSON del peer oltre il limite consentito ({maxBytes} byte).");
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(8192);
+        using var ms = new MemoryStream();
+        try
+        {
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            int read;
+            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+            {
+                if (ms.Length + read > maxBytes)
+                    return (false, default, $"Risposta JSON del peer oltre il limite consentito ({maxBytes} byte).");
+                ms.Write(buffer, 0, read);
+            }
+
+            if (ms.Length == 0)
+                return (false, default, "Risposta JSON vuota dal peer.");
+
+            var value = JsonSerializer.Deserialize<T>(ms.GetBuffer().AsSpan(0, (int)ms.Length), JsonOptions);
+            return value is null
+                ? (false, default, "Risposta JSON non valida dal peer.")
+                : (true, value, null);
+        }
+        catch (JsonException)
+        {
+            return (false, default, "Risposta JSON malformata dal peer.");
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private RegisterDtoV2 BuildLocalRegisterDto(int localListeningPort) => new()
@@ -440,15 +704,15 @@ public sealed class LocalSendClient
     private static StringContent CreateJsonContent<T>(T value) =>
         new(JsonSerializer.Serialize(value, JsonOptions), Encoding.UTF8, "application/json");
 
-    private static async Task<string> ComputeFileSha256Async(string filePath, CancellationToken ct)
+    private static async Task<string> ComputeHandleSha256Async(SendPathGuard.VerifiedSourceFile source, CancellationToken ct)
     {
-        await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, useAsync: true);
+        using var stream = new SendPathGuard.VerifiedHandleStream(source.Handle, source.Length);
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         try
         {
             int read;
-            while ((read = await fs.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
                 hasher.AppendData(buffer, 0, read);
             return Convert.ToHexString(hasher.GetHashAndReset());
         }
@@ -472,7 +736,13 @@ public sealed class LocalSendClient
         _ => "application/octet-stream"
     };
 
-    private sealed class ProgressStreamContent(Stream source, long totalLength, Action<long> onProgress) : HttpContent
+    private sealed record PreparedPayload(
+        FileDto Dto,
+        Func<Stream> OpenStream,
+        string? SourcePath,
+        SendPathGuard.VerifiedSourceFile? VerifiedSource);
+
+    private sealed class ProgressStreamContent(Stream source, long totalLength, CancellationToken ct, Action<long> onProgress) : HttpContent
     {
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
         {
@@ -482,9 +752,9 @@ public sealed class LocalSendClient
                 long total = 0;
                 long lastReported = 0;
                 int read;
-                while ((read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length)).ConfigureAwait(false)) > 0)
+                while ((read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
                 {
-                    await stream.WriteAsync(buffer.AsMemory(0, read)).ConfigureAwait(false);
+                    await stream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                     total += read;
                     if (total - lastReported >= 256 * 1024 || total == totalLength)
                     {
