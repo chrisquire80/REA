@@ -390,8 +390,44 @@ static int RunEverythingContentPhase2Benchmark(string[] benchmarkArgs)
         long hostPeakMb = Process.GetCurrentProcess().PeakWorkingSet64 / (1024 * 1024);
         long workerPeakMb = p2Idx.PeakWorkerWorkingSetBytes / (1024 * 1024);
 
+        // Confronto apples-to-apples: corpus puro 100% TXT/MD (stesso numero di file actualFiles)
+        // indicizzato con il motore Fase 2 limitato a [".txt", ".md"] (nessun worker spawnato).
+        string pureTxtDir = Path.Combine(tempRoot, "pure_txt_md");
+        string pureDbPath = Path.Combine(tempRoot, "content-pure-txt.db");
+        Directory.CreateDirectory(pureTxtDir);
+        for (int d = 0; d < dirs; d++)
+        {
+            string dir = Path.Combine(pureTxtDir, $"sec_{d:D4}");
+            Directory.CreateDirectory(dir);
+            for (int f = 0; f < filesPerDir; f++)
+            {
+                int idx = d * filesPerDir + f;
+                string special = (idx % 20 == 0) ? " clausola rinnovo prioritaria" : "";
+                string body = $"Documento sintetico numero {idx}. Riepilogo operativo trimestre {(idx % 4) + 1}.{special}";
+                if (idx % 2 == 0)
+                    File.WriteAllText(Path.Combine(dir, $"doc_{idx:D6}.txt"), body, new UTF8Encoding(false));
+                else
+                    File.WriteAllText(Path.Combine(dir, $"doc_{idx:D6}.md"), $"# Nota {idx}\n\n{body}\n", new UTF8Encoding(false));
+            }
+        }
+        var pureSettings = new EverythingSettings
+        {
+            IndexedRoots = [pureTxtDir],
+            ContentIndexedRoots = [pureTxtDir],
+            ContentExtensions = [".txt", ".md"],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+        using var pureIdx = new ContentIndexService(pureDbPath);
+        var swPure = Stopwatch.StartNew();
+        var pureStatus = pureIdx.RebuildOrUpdateAsync(pureSettings).GetAwaiter().GetResult();
+        swPure.Stop();
+        var (pureP50, pureP95) = MeasureQueries(pureIdx, queryIterations);
+        long pureWorkerPeakMb = pureIdx.PeakWorkerWorkingSetBytes / (1024 * 1024);
+
         Console.WriteLine($"CORPUS_MIXED={actualFiles} (NameIndexed={nameCount} in {swName.ElapsedMilliseconds}ms)");
-        Console.WriteLine($"PHASE1_TXT_MD: Indexed={p1Status.IndexedFiles} | IndexMs={swP1.ElapsedMilliseconds} | QueryP50Ms={p1P50:F2} | QueryP95Ms={p1P95:F2} | DbMB={p1Status.IndexSizeBytes / (1024d * 1024d):F2} | Incomplete={p1Status.IsIncomplete}");
+        Console.WriteLine($"MIXED_TXT_MD:  Indexed={p1Status.IndexedFiles} | IndexMs={swP1.ElapsedMilliseconds} | QueryP50Ms={p1P50:F2} | QueryP95Ms={p1P95:F2} | DbMB={p1Status.IndexSizeBytes / (1024d * 1024d):F2} | Incomplete={p1Status.IsIncomplete}");
+        Console.WriteLine($"PURE_TXT_MD:   Indexed={pureStatus.IndexedFiles} | IndexMs={swPure.ElapsedMilliseconds} | QueryP50Ms={pureP50:F2} | QueryP95Ms={pureP95:F2} | DbMB={pureStatus.IndexSizeBytes / (1024d * 1024d):F2} | WorkerPeakMB={pureWorkerPeakMb} | Incomplete={pureStatus.IsIncomplete}");
         Console.WriteLine($"PHASE2_ALL4:   Indexed={p2Status.IndexedFiles} | IndexMs={swP2.ElapsedMilliseconds} | QueryP50Ms={p2P50:F2} | QueryP95Ms={p2P95:F2} | SingleTxtUpdMs={swUpdTxt.Elapsed.TotalMilliseconds:F2} | DbMB={p2Status.IndexSizeBytes / (1024d * 1024d):F2} | HostPeakMB={hostPeakMb} | WorkerPeakMB={workerPeakMb} | TotalPeakMB={hostPeakMb + workerPeakMb} | Incomplete={p2Status.IsIncomplete}");
         return 0;
     }

@@ -51,7 +51,8 @@ public sealed record ContentIndexStatus(
     int SkippedNoText = 0,
     int SkippedEncrypted = 0,
     int SkippedCorrupted = 0,
-    int SkippedTimeout = 0)
+    int SkippedTimeout = 0,
+    int SkippedWorkerErrors = 0)
 {
     public static ContentIndexStatus Empty { get; } = new(
         ContentIndexState.Idle, 0, 0, 0, 0, 0, null, 0, false, null, null);

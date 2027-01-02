@@ -11,6 +11,9 @@
     <SatelliteResourceLanguages>it;en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="PdfPig" Version="0.1.16" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\EverythingREA.Core\EverythingREA.Core.csproj" />
   </ItemGroup>
 </Project>

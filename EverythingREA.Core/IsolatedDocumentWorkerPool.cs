@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 
@@ -21,9 +20,11 @@ public sealed record WorkerExtractionResponse(
 
 /// <summary>
 /// Pool limitato (max 2) di processi worker isolati EverythingREA.DocWorker per l'estrazione
-/// di PDF e DOCX fuori processo, con Job Object Win32 (limite memoria, kill-on-close, no child process),
-/// timeout reale con terminazione del processo, IPC binario length-prefixed su stdin/stdout e
-/// drain completo su revoca/chiusura.
+/// di PDF e DOCX fuori processo, con assegnazione obbligatoria di un Job Object Win32
+/// (limite memoria, ActiveProcessLimit=1 e KILL_ON_JOB_CLOSE), timeout reale con terminazione
+/// del processo, IPC binario length-prefixed su stdin/stdout e revoca coordinata per generazione.
+/// Nota sicurezza: il Job Object Win32 garantisce limiti di risorse/processo e terminazione,
+/// ma NON costituisce una sandbox di permessi/ACL del sistema operativo (nessun AppContainer/token ristretto).
 /// </summary>
 public sealed class IsolatedDocumentWorkerPool : IDisposable
 {
@@ -39,12 +40,19 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
     private readonly HashSet<WorkerSlot> _activeWorkers = [];
     private readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
 
+    private CancellationTokenSource _generationCts = new();
+    private long _generation;
     private long _peakWorkerWorkingSetBytes;
     private int _killedWorkerCount;
     private int _lastKilledWorkerPid;
     private bool _disposed;
 
     internal int TestHangMsForTest { get; set; }
+    internal Func<Process, long, SafeFileHandle?>? AttachJobObjectOverrideForTest { get; set; }
+    internal Func<string>? ResolveWorkerPathOverrideForTest { get; set; }
+    internal Action? BeforeSpawnCommitForTest { get; set; }
+    internal Action? OnWorkerRequestStartedForTest { get; set; }
+
     internal int KilledWorkerCount => Volatile.Read(ref _killedWorkerCount);
     internal int LastKilledWorkerPid => Volatile.Read(ref _lastKilledWorkerPid);
     internal long PeakWorkerWorkingSetBytes => Volatile.Read(ref _peakWorkerWorkingSetBytes);
@@ -72,90 +80,134 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
         TimeSpan timeout,
         CancellationToken ct = default)
     {
-        if (_disposed)
-            return new DocumentExtractionResult(ContentExtractionOutcome.WorkerError, "", [], "Pool worker chiuso.");
+        long myGen;
+        CancellationToken genToken;
+        lock (_workersGate)
+        {
+            if (_disposed)
+                return new DocumentExtractionResult(ContentExtractionOutcome.WorkerError, "", [], "Pool worker chiuso.");
+            myGen = _generation;
+            genToken = _generationCts.Token;
+        }
 
-        await _slotGate.WaitAsync(ct).ConfigureAwait(false);
+        using var opCts = CancellationTokenSource.CreateLinkedTokenSource(ct, genToken);
+        await _slotGate.WaitAsync(opCts.Token).ConfigureAwait(false);
         WorkerSlot? slot = null;
         bool reusable = false;
         try
         {
-            if (_disposed || ct.IsCancellationRequested)
-                throw new OperationCanceledException(ct);
+            lock (_workersGate)
+            {
+                if (_disposed || _generation != myGen || opCts.IsCancellationRequested)
+                    throw new OperationCanceledException(opCts.Token);
+            }
 
-            slot = RentOrSpawnWorker();
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            slot = RentOrSpawnWorker(myGen, opCts.Token);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(opCts.Token);
             timeoutCts.CancelAfter(timeout);
 
-            try
-            {
-                await WriteRequestFrameAsync(slot.Stdin, format, limits, TestHangMsForTest, verifiedBytes, timeoutCts.Token).ConfigureAwait(false);
-                var resp = await ReadResponseFrameAsync(slot.Stdout, timeoutCts.Token).ConfigureAwait(false);
-                UpdatePeakWorkingSet(slot.Process);
+            await WriteRequestFrameAsync(slot.Stdin, format, limits, TestHangMsForTest, verifiedBytes, timeoutCts.Token).ConfigureAwait(false);
+            OnWorkerRequestStartedForTest?.Invoke();
 
-                slot.DocsProcessed++;
-                reusable = !_disposed && !slot.Process.HasExited && slot.DocsProcessed < RecycleAfterDocs;
+            var resp = await ReadResponseFrameAsync(slot.Stdout, timeoutCts.Token).ConfigureAwait(false);
+            UpdatePeakWorkingSet(slot.Process);
 
-                return new DocumentExtractionResult(
-                    resp.Outcome,
-                    resp.Text ?? "",
-                    resp.Sections ?? [],
-                    resp.Detail);
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            lock (_workersGate)
             {
-                KillWorker(slot);
-                return new DocumentExtractionResult(
-                    ContentExtractionOutcome.Timeout,
-                    "",
-                    [],
-                    $"Estrazione scaduta dopo {timeout.TotalSeconds:F1} s: worker terminato.");
+                if (_disposed || _generation != myGen || opCts.IsCancellationRequested)
+                {
+                    KillWorker(slot, trackAsKilled: false);
+                    throw new OperationCanceledException(opCts.Token);
+                }
             }
-            catch (OperationCanceledException)
-            {
+
+            slot.DocsProcessed++;
+            reusable = !slot.Process.HasExited && slot.DocsProcessed < RecycleAfterDocs;
+
+            return new DocumentExtractionResult(
+                resp.Outcome,
+                resp.Text ?? "",
+                resp.Sections ?? [],
+                resp.Detail);
+        }
+        catch (WorkerStartupException ex)
+        {
+            return new DocumentExtractionResult(
+                ContentExtractionOutcome.WorkerError,
+                "",
+                [],
+                ex.Message);
+        }
+        catch (OperationCanceledException) when (!opCts.IsCancellationRequested)
+        {
+            if (slot is not null)
                 KillWorker(slot);
-                throw;
-            }
-            catch (Exception ex)
-            {
+            return new DocumentExtractionResult(
+                ContentExtractionOutcome.Timeout,
+                "",
+                [],
+                $"Estrazione scaduta dopo {timeout.TotalSeconds:F1} s: worker terminato.");
+        }
+        catch (OperationCanceledException)
+        {
+            if (slot is not null)
+                KillWorker(slot, trackAsKilled: false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            if (slot is not null)
                 KillWorker(slot);
-                return new DocumentExtractionResult(
-                    ContentExtractionOutcome.WorkerError,
-                    "",
-                    [],
-                    $"Errore IPC worker: {ex.Message}");
-            }
+            return new DocumentExtractionResult(
+                ContentExtractionOutcome.WorkerError,
+                "",
+                [],
+                $"Errore IPC worker: {ex.Message}");
         }
         finally
         {
             if (slot is not null)
-                ReturnOrDisposeWorker(slot, reusable);
-            _slotGate.Release();
+                ReturnOrDisposeWorker(slot, myGen, reusable);
+            try { _slotGate.Release(); }
+            catch (ObjectDisposedException) { }
         }
     }
 
     /// <summary>
-    /// Termina immediatamente tutti i worker attivi o in attesa (usato su revoca/clear/dispose)
-    /// evitando processi orfani o risultati tardivi.
+    /// Avanza la generazione del pool, annulla immediatamente le richieste attive, in coda
+    /// o in fase di spawn e termina tutti i worker esistenti senza lasciare processi orfani.
     /// </summary>
     public void CancelAndDrainAllWorkers()
     {
         List<WorkerSlot> toKill;
+        CancellationTokenSource prevGenCts;
         lock (_workersGate)
         {
+            _generation++;
+            prevGenCts = _generationCts;
+            if (!_disposed)
+                _generationCts = new CancellationTokenSource();
+
             toKill = [.. _idleWorkers, .. _activeWorkers];
             _idleWorkers.Clear();
             _activeWorkers.Clear();
         }
 
+        // Annulla senza Dispose immediato (CTS privo di timer) per evitare ObjectDisposedException
+        // su chiamanti concorrenti che stanno creando LinkedTokenSource.
+        try { prevGenCts.Cancel(); } catch (ObjectDisposedException) { }
+
         foreach (var w in toKill)
             KillWorker(w, trackAsKilled: false);
     }
 
-    private WorkerSlot RentOrSpawnWorker()
+    private WorkerSlot RentOrSpawnWorker(long expectedGeneration, CancellationToken opToken)
     {
         lock (_workersGate)
         {
+            if (_disposed || _generation != expectedGeneration || opToken.IsCancellationRequested)
+                throw new OperationCanceledException(opToken);
+
             while (_idleWorkers.Count > 0)
             {
                 int last = _idleWorkers.Count - 1;
@@ -171,37 +223,41 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
         }
 
         var spawned = SpawnWorker();
+        BeforeSpawnCommitForTest?.Invoke();
+
         lock (_workersGate)
         {
-            if (_disposed)
+            if (_disposed || _generation != expectedGeneration || opToken.IsCancellationRequested)
             {
                 KillWorker(spawned, trackAsKilled: false);
-                throw new ObjectDisposedException(nameof(IsolatedDocumentWorkerPool));
+                throw new OperationCanceledException(opToken);
             }
             _activeWorkers.Add(spawned);
         }
         return spawned;
     }
 
-    private void ReturnOrDisposeWorker(WorkerSlot slot, bool reusable)
+    private void ReturnOrDisposeWorker(WorkerSlot slot, long expectedGeneration, bool reusable)
     {
+        bool keep;
         lock (_workersGate)
         {
             _activeWorkers.Remove(slot);
-            if (reusable && !_disposed && !slot.IsDisposed && !slot.Process.HasExited)
+            keep = reusable && !_disposed && _generation == expectedGeneration && !slot.IsDisposed && !slot.Process.HasExited;
+            if (keep)
             {
                 _idleWorkers.Add(slot);
                 return;
             }
         }
-        slot.Dispose();
+        KillWorker(slot, trackAsKilled: false);
     }
 
     private WorkerSlot SpawnWorker()
     {
-        string workerExe = ResolveWorkerExecutablePath();
-        if (!File.Exists(workerExe))
-            throw new FileNotFoundException($"Worker isolato non trovato: {workerExe}", workerExe);
+        string workerExe = ResolveWorkerPathOverrideForTest?.Invoke() ?? ResolveWorkerExecutablePath();
+        if (string.IsNullOrWhiteSpace(workerExe) || !File.Exists(workerExe))
+            throw new WorkerStartupException($"Worker isolato non trovato: {workerExe}");
 
         var psi = new ProcessStartInfo
         {
@@ -215,12 +271,43 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
         };
 
         var process = new Process { StartInfo = psi };
-        if (!process.Start())
-            throw new InvalidOperationException("Impossibile avviare il processo worker isolato.");
+        try
+        {
+            if (!process.Start())
+                throw new WorkerStartupException("Impossibile avviare il processo worker isolato.");
+        }
+        catch (WorkerStartupException)
+        {
+            try { process.Dispose(); } catch { }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            try { process.Dispose(); } catch { }
+            throw new WorkerStartupException($"Avvio worker isolato fallito: {ex.Message}", ex);
+        }
 
         SafeFileHandle? jobHandle = null;
         if (OperatingSystem.IsWindows())
-            jobHandle = TryAttachJobObject(process, _maxWorkerMemoryBytes);
+        {
+            try
+            {
+                var attachFn = AttachJobObjectOverrideForTest ?? TryAttachJobObject;
+                jobHandle = attachFn(process, _maxWorkerMemoryBytes);
+            }
+            catch
+            {
+                jobHandle = null;
+            }
+
+            if (jobHandle is null || jobHandle.IsInvalid)
+            {
+                try { jobHandle?.Dispose(); } catch { }
+                TerminateUnisolatedProcess(process);
+                throw new WorkerStartupException(
+                    "Impossibile applicare il Job Object Win32 al worker isolato (limiti di memoria/processi figli/terminazione non garantiti): avvio bloccato.");
+            }
+        }
 
         // Consuma stderr in background per evitare deadlock su pipe piena.
         _ = Task.Run(async () =>
@@ -235,6 +322,26 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
 
         UpdatePeakWorkingSet(process);
         return new WorkerSlot(process, jobHandle);
+    }
+
+    private void TerminateUnisolatedProcess(Process process)
+    {
+        try
+        {
+            int pid = process.Id;
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(2000);
+            }
+            Interlocked.Increment(ref _killedWorkerCount);
+            Volatile.Write(ref _lastKilledWorkerPid, pid);
+        }
+        catch { }
+        finally
+        {
+            try { process.Dispose(); } catch { }
+        }
     }
 
     private void KillWorker(WorkerSlot slot, bool trackAsKilled = true)
@@ -278,6 +385,10 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
         string? envOverride = Environment.GetEnvironmentVariable("EVERYTHINGREA_WORKER_PATH");
         if (!string.IsNullOrWhiteSpace(envOverride))
             return Path.GetFullPath(envOverride);
+
+        string isolatedSubdir = Path.Combine(AppContext.BaseDirectory, "docworker", "EverythingREA.DocWorker.exe");
+        if (File.Exists(isolatedSubdir))
+            return isolatedSubdir;
 
         return Path.Combine(AppContext.BaseDirectory, "EverythingREA.DocWorker.exe");
     }
@@ -373,11 +484,16 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        lock (_workersGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
         CancelAndDrainAllWorkers();
-        _slotGate.Dispose();
+        try { _slotGate.Dispose(); } catch { }
     }
+
+    private sealed class WorkerStartupException(string message, Exception? inner = null) : Exception(message, inner);
 
     private sealed class WorkerSlot(Process process, SafeFileHandle? jobHandle) : IDisposable
     {

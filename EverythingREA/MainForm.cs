@@ -960,6 +960,8 @@ public sealed class MainForm : Form
             baseText += $" · {status.SkippedCorrupted} corrotti";
         if (status.SkippedTimeout > 0 && status.State != ContentIndexState.Error)
             baseText += $" · {status.SkippedTimeout} timeout";
+        if (status.SkippedWorkerErrors > 0 && status.State != ContentIndexState.Error)
+            baseText += $" · {status.SkippedWorkerErrors} errori worker";
         if (status.IsIncomplete && !string.IsNullOrWhiteSpace(status.IncompleteReason) && status.State != ContentIndexState.Error)
             baseText += $" · ⚠ Indice incompleto ({status.IncompleteReason})";
         _statusLabel.Text = baseText;
@@ -1872,7 +1874,7 @@ public sealed class MainForm : Form
             lblContentStats.Text =
                 $"Indice separato: {_contentIndexService.DatabasePath}\n" +
                 $"Indicizzati: {st.IndexedFiles:N0} · Spazio: {SearchSession.FormatSize(st.IndexSizeBytes)} · Troppo grandi: {st.SkippedTooLarge} · Bloccati: {st.SkippedLocked}\n" +
-                $"Senza testo: {st.SkippedNoText} · Cifrati: {st.SkippedEncrypted} · Corrotti: {st.SkippedCorrupted} · Timeout: {st.SkippedTimeout}";
+                $"Senza testo: {st.SkippedNoText} · Cifrati: {st.SkippedEncrypted} · Corrotti: {st.SkippedCorrupted} · Timeout: {st.SkippedTimeout} · Worker: {st.SkippedWorkerErrors}";
         }
         RefreshStatsLabel();
         btnClearContent.Clicked += (_, _) =>

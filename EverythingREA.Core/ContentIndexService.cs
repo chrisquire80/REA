@@ -45,6 +45,7 @@ public sealed class ContentIndexService : IDisposable
     internal Action<string>? BeforeReadFileForTest { get; set; }
     internal Action<string>? BeforeSubtreeFileForTest { get; set; }
     internal Action<string>? AfterWorkerExtractBeforeCommitForTest { get; set; }
+    internal Action<string>? AfterPreviewWorkerExtractBeforeVerifyForTest { get; set; }
     internal Action? BeforeSearchForTest { get; set; }
     internal long PeakWorkerWorkingSetBytes => _workerPool?.PeakWorkerWorkingSetBytes ?? 0;
 
@@ -687,11 +688,20 @@ public sealed class ContentIndexService : IDisposable
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        long startEpoch = Volatile.Read(ref _epoch);
         var filter = new ContentPathFilter(settings);
         string? owner = filter.FindOwningRoot(fullPath);
         string? skip = null;
         if (owner is null || !filter.IsFileAllowed(fullPath, owner, out skip))
             return (false, null, $"Anteprima bloccata: percorso o formato non autorizzato ({skip ?? "non autorizzato"}).");
+
+        var currentActive = _activeFilter;
+        if (currentActive is not null)
+        {
+            string? activeOwner = currentActive.FindOwningRoot(fullPath);
+            if (activeOwner is null || !currentActive.IsExtensionAllowed(fullPath))
+                return (false, null, "Anteprima bloccata: percorso o formato non più autorizzato.");
+        }
 
         string ext = Path.GetExtension(fullPath);
         long maxFileBytes = settings.GetMaxFileBytesForExtension(ext);
@@ -713,25 +723,49 @@ public sealed class ContentIndexService : IDisposable
 
         var limits = DocumentExtractionLimits.FromSettings(settings);
         DocumentExtractionResult extracted;
-        if (ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            extracted = await EnsureWorkerPool(settings)
-                .ExtractAsync(WorkerDocumentFormat.Pdf, read.Bytes, limits, TimeSpan.FromSeconds(Math.Max(1, settings.ContentExtractionTimeoutSeconds)), ct)
-                .ConfigureAwait(false);
+            if (ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+            {
+                extracted = await EnsureWorkerPool(settings)
+                    .ExtractAsync(WorkerDocumentFormat.Pdf, read.Bytes, limits, TimeSpan.FromSeconds(Math.Max(1, settings.ContentExtractionTimeoutSeconds)), ct)
+                    .ConfigureAwait(false);
+            }
+            else if (ext.Equals(".docx", StringComparison.OrdinalIgnoreCase))
+            {
+                extracted = await EnsureWorkerPool(settings)
+                    .ExtractAsync(WorkerDocumentFormat.Docx, read.Bytes, limits, TimeSpan.FromSeconds(Math.Max(1, settings.ContentExtractionTimeoutSeconds)), ct)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                extracted = PlainTextContentExtractor.Extract(read.Bytes, limits);
+            }
         }
-        else if (ext.Equals(".docx", StringComparison.OrdinalIgnoreCase))
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && Volatile.Read(ref _epoch) != startEpoch)
         {
-            extracted = await EnsureWorkerPool(settings)
-                .ExtractAsync(WorkerDocumentFormat.Docx, read.Bytes, limits, TimeSpan.FromSeconds(Math.Max(1, settings.ContentExtractionTimeoutSeconds)), ct)
-                .ConfigureAwait(false);
-        }
-        else
-        {
-            extracted = PlainTextContentExtractor.Extract(read.Bytes, limits);
+            return (false, null, "Anteprima scartata: consenso o indice modificato durante l'estrazione.");
         }
 
         if (extracted.Outcome != ContentExtractionOutcome.Success)
             return (false, null, extracted.Detail ?? $"Estrazione non riuscita ({extracted.Outcome}).");
+
+        AfterPreviewWorkerExtractBeforeVerifyForTest?.Invoke(read.FinalPath);
+
+        if (Volatile.Read(ref _epoch) != startEpoch)
+            return (false, null, "Anteprima scartata: consenso o indice modificato durante l'estrazione.");
+
+        var activeAfter = _activeFilter;
+        if (activeAfter is not null)
+        {
+            string? activeOwnerAfter = activeAfter.FindOwningRoot(fullPath);
+            if (activeOwnerAfter is null || !activeAfter.IsExtensionAllowed(fullPath))
+                return (false, null, "Anteprima scartata: consenso revocato durante l'estrazione.");
+        }
+
+        var (unchanged, verifyReason) = ReverifyVerifiedRead(filter, fullPath, maxFileBytes, read);
+        if (!unchanged)
+            return (false, null, $"Anteprima scartata: file modificato o non più verificabile ({verifyReason}).");
 
         var slice = BuildPreviewSliceFromText(extracted.Text, read.Bytes.LongLength, terms, extracted.Sections);
         return (true, slice, null);
@@ -1408,42 +1442,14 @@ public sealed class ContentIndexService : IDisposable
             // scarta l'estratto obsoleto e riprova (o rimuove la voce se non più autorizzato).
             if (isRich)
             {
-                VerifiedFileRead? verifyRead;
-                try
-                {
-                    verifyRead = ReadVerifiedFileBytesAndSha256(filter, fullPath, maxFileBytes, out string? vSkip);
-                    if (verifyRead is null)
-                        return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, vSkip ?? "revoked_during_extract");
-                }
-                catch (FileTooLargeException)
-                {
-                    return new ExtractOutcome(null, null, ContentExtractionOutcome.TooLarge, "file_too_large_after_extract");
-                }
-                catch (FileNotFoundException)
-                {
-                    return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, "file_removed_during_extract");
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, ex.Message);
-                }
-
-                bool unchanged = string.Equals(verifyRead.Sha256, read.Sha256, StringComparison.OrdinalIgnoreCase)
-                    && verifyRead.Bytes.LongLength == read.Bytes.LongLength
-                    && verifyRead.ModifiedUtcTicks == read.ModifiedUtcTicks
-                    && string.Equals(verifyRead.FinalPath, read.FinalPath, StringComparison.OrdinalIgnoreCase);
-
-                if (read.Identity.HasValue && verifyRead.Identity.HasValue)
-                {
-                    unchanged &= read.Identity.Value.VolumeSerialNumber == verifyRead.Identity.Value.VolumeSerialNumber
-                        && read.Identity.Value.FileIndex == verifyRead.Identity.Value.FileIndex;
-                }
-
+                var (unchanged, verifyReason) = ReverifyVerifiedRead(filter, fullPath, maxFileBytes, read);
                 if (!unchanged)
                 {
-                    if (attempt < MaxMidExtractionRetries)
+                    if (verifyReason is "file_mutated_during_extraction" && attempt < MaxMidExtractionRetries)
                         continue;
-                    return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, "file_mutated_during_extraction");
+                    if (verifyReason is "file_too_large_after_extract")
+                        return new ExtractOutcome(null, null, ContentExtractionOutcome.TooLarge, verifyReason);
+                    return new ExtractOutcome(null, null, ContentExtractionOutcome.LockedOrInaccessible, verifyReason ?? "revoked_during_extract");
                 }
             }
 
@@ -2245,6 +2251,7 @@ public sealed class ContentIndexService : IDisposable
         SetMeta(conn, "skipped_encrypted", counters.Encrypted.ToString(CultureInfo.InvariantCulture));
         SetMeta(conn, "skipped_corrupted", counters.Corrupted.ToString(CultureInfo.InvariantCulture));
         SetMeta(conn, "skipped_timeout", counters.Timeout.ToString(CultureInfo.InvariantCulture));
+        SetMeta(conn, "skipped_worker_errors", counters.WorkerErrors.ToString(CultureInfo.InvariantCulture));
     }
 
     private static void SetMeta(SqliteConnection conn, string key, string value, SqliteTransaction? tx = null)
@@ -2293,7 +2300,8 @@ public sealed class ContentIndexService : IDisposable
                     NoText = ParseInt(meta.GetValueOrDefault("skipped_no_text")),
                     Encrypted = ParseInt(meta.GetValueOrDefault("skipped_encrypted")),
                     Corrupted = ParseInt(meta.GetValueOrDefault("skipped_corrupted")),
-                    Timeout = ParseInt(meta.GetValueOrDefault("skipped_timeout"))
+                    Timeout = ParseInt(meta.GetValueOrDefault("skipped_timeout")),
+                    WorkerErrors = ParseInt(meta.GetValueOrDefault("skipped_worker_errors"))
                 };
 
                 SetStatus(c.ToStatus(
@@ -2387,6 +2395,7 @@ public sealed class ContentIndexService : IDisposable
         if (hitLimit) parts.Add("limite spazio disco indice raggiunto");
         if (counters.Locked > 0) parts.Add($"{counters.Locked} file bloccati o non leggibili");
         if (counters.Timeout > 0) parts.Add($"{counters.Timeout} file in timeout");
+        if (counters.WorkerErrors > 0) parts.Add($"{counters.WorkerErrors} errori worker isolato PDF/DOCX");
         if (counters.Corrupted > 0) parts.Add($"{counters.Corrupted} file corrotti");
         if (counters.Encrypted > 0) parts.Add($"{counters.Encrypted} file cifrati");
         if (counters.NoText > 0) parts.Add($"{counters.NoText} file senza testo");
@@ -2450,8 +2459,9 @@ public sealed class ContentIndexService : IDisposable
         public int Encrypted;
         public int Corrupted;
         public int Timeout;
+        public int WorkerErrors;
 
-        public bool HasIncompleteCondition => Locked > 0 || Timeout > 0 || Corrupted > 0 || Encrypted > 0;
+        public bool HasIncompleteCondition => Locked > 0 || Timeout > 0 || WorkerErrors > 0 || Corrupted > 0 || Encrypted > 0;
 
         public void Add(ContentExtractionOutcome outcome)
         {
@@ -2462,7 +2472,7 @@ public sealed class ContentIndexService : IDisposable
                 case ContentExtractionOutcome.CorruptedOrMalformed: Corrupted++; break;
                 case ContentExtractionOutcome.TooLarge: TooLarge++; break;
                 case ContentExtractionOutcome.Timeout: Timeout++; break;
-                case ContentExtractionOutcome.WorkerError: Corrupted++; break;
+                case ContentExtractionOutcome.WorkerError: WorkerErrors++; break;
                 case ContentExtractionOutcome.LockedOrInaccessible: Locked++; break;
             }
         }
@@ -2476,7 +2486,8 @@ public sealed class ContentIndexService : IDisposable
             NoText = s.SkippedNoText,
             Encrypted = s.SkippedEncrypted,
             Corrupted = s.SkippedCorrupted,
-            Timeout = s.SkippedTimeout
+            Timeout = s.SkippedTimeout,
+            WorkerErrors = s.SkippedWorkerErrors
         };
 
         public static SkipCounters Merge(SkipCounters a, SkipCounters b) => new()
@@ -2488,7 +2499,8 @@ public sealed class ContentIndexService : IDisposable
             NoText = a.NoText + b.NoText,
             Encrypted = a.Encrypted + b.Encrypted,
             Corrupted = a.Corrupted + b.Corrupted,
-            Timeout = a.Timeout + b.Timeout
+            Timeout = a.Timeout + b.Timeout,
+            WorkerErrors = a.WorkerErrors + b.WorkerErrors
         };
 
         public ContentIndexStatus ToStatus(
@@ -2512,7 +2524,52 @@ public sealed class ContentIndexService : IDisposable
             SkippedNoText: NoText,
             SkippedEncrypted: Encrypted,
             SkippedCorrupted: Corrupted,
-            SkippedTimeout: Timeout);
+            SkippedTimeout: Timeout,
+            SkippedWorkerErrors: WorkerErrors);
+    }
+
+    private (bool Unchanged, string? Reason) ReverifyVerifiedRead(
+        ContentPathFilter filter,
+        string fullPath,
+        long maxFileBytes,
+        VerifiedFileRead originalRead)
+    {
+        VerifiedFileRead? verifyRead;
+        try
+        {
+            verifyRead = ReadVerifiedFileBytesAndSha256(filter, fullPath, maxFileBytes, out string? vSkip);
+            if (verifyRead is null)
+                return (false, vSkip ?? "revoked_during_extract");
+        }
+        catch (FileTooLargeException)
+        {
+            return (false, "file_too_large_after_extract");
+        }
+        catch (FileNotFoundException)
+        {
+            return (false, "file_removed_during_extract");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (false, ex.Message);
+        }
+
+        bool unchanged = string.Equals(verifyRead.Sha256, originalRead.Sha256, StringComparison.OrdinalIgnoreCase)
+            && verifyRead.Bytes.LongLength == originalRead.Bytes.LongLength
+            && verifyRead.ModifiedUtcTicks == originalRead.ModifiedUtcTicks
+            && string.Equals(verifyRead.FinalPath, originalRead.FinalPath, StringComparison.OrdinalIgnoreCase);
+
+        if (originalRead.Identity.HasValue && verifyRead.Identity.HasValue)
+        {
+            unchanged &= originalRead.Identity.Value.VolumeSerialNumber == verifyRead.Identity.Value.VolumeSerialNumber
+                && originalRead.Identity.Value.FileIndex == verifyRead.Identity.Value.FileIndex;
+        }
+        else if (originalRead.Identity.HasValue != verifyRead.Identity.HasValue)
+        {
+            unchanged = false;
+        }
+
+        return unchanged ? (true, null) : (false, "file_mutated_during_extraction");
     }
 
     private sealed class FileTooLargeException : Exception;

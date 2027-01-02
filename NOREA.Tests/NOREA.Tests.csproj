@@ -41,8 +41,8 @@
   </ItemGroup>
   <Target Name="CopyEverythingDocWorkerForTests" AfterTargets="Build">
     <ItemGroup>
-      <_DocWorkerFiles Include="..\EverythingREA.DocWorker\bin\$(Configuration)\net10.0\EverythingREA.DocWorker.*" />
+      <_DocWorkerFiles Include="..\EverythingREA.DocWorker\bin\$(Configuration)\net10.0\**\*.*" />
     </ItemGroup>
-    <Copy SourceFiles="@(_DocWorkerFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_DocWorkerFiles)" DestinationFiles="@(_DocWorkerFiles->'$(OutDir)docworker\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
 </Project>

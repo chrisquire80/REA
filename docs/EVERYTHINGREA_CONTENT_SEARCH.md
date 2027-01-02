@@ -97,23 +97,25 @@ Output di `crea_pacchetto_portatile.ps1` (modalità framework-dependent, `Publis
 
 ### 7.1 Scelta dei parser e audit dipendenze
 
-| Formato | Libreria / Approccio | Licenza | Motivazione |
-| --- | --- | --- | --- |
-| **PDF (solo testo nativo)** | **`PdfPig` `0.1.16`** | Apache 2.0 | Estrazione testo per pagina senza rendering, esecuzione JS, form, azioni o allegati incorporati |
-| **DOCX (solo corpo)** | **`ZipArchive` + `XmlReader` built-in** | .NET Runtime (MIT) | Zero dipendenze NuGet aggiuntive, zero estrazione ZIP su disco, DTD proibiti (`DtdProcessing.Prohibit`), risolutore nullo (`XmlResolver = null`), `MaxCharactersFromEntities = 0` |
-| **TXT / MD** | Pipeline Fase 1 invariata | — | Decodifica UTF-8/UTF-16/UTF-32 con BOM |
+| Formato | Libreria / Approccio | Licenza | Progetto | Motivazione |
+| --- | --- | --- | --- | --- |
+| **PDF (solo testo nativo)** | **`PdfPig` `0.1.16`** | Apache 2.0 | **Solo `EverythingREA.DocWorker`** | Estrazione testo per pagina senza rendering, esecuzione JS, form, azioni o allegati incorporati |
+| **DOCX (solo corpo)** | **`ZipArchive` + `XmlReader` built-in** | .NET Runtime (MIT) | **Solo `EverythingREA.DocWorker`** | Zero dipendenze NuGet aggiuntive, zero estrazione ZIP su disco, DTD proibiti (`DtdProcessing.Prohibit`), risolutore nullo (`XmlResolver = null`), `MaxCharactersFromEntities = 0` |
+| **TXT / MD** | Pipeline Fase 1 invariata | — | `EverythingREA.Core` | Decodifica UTF-8/UTF-16/UTF-32 con BOM |
 
-Fuori perimetro: OCR, DOC legacy, XLSX, PPTX, PDF cifrati/protetti da password e allegati incorporati.  
-Audit transitivo (`dotnet list NOREA.slnx package --vulnerable --include-transitive`): **0 pacchetti vulnerabili** su tutti i **21 progetti** della soluzione. Documentato anche in `THIRD_PARTY_NOTICES.md` (Sezione 8).
+- **`PdfPig` assente da Core, Host e CLI**: verificato con `dotnet list ... package --include-transitive` su `EverythingREA.Core` e `NoreaCli`. Nelle build di sviluppo l'output completo del worker è isolato in `docworker\`; nel pacchetto portatile `EverythingREA.DocWorker.exe` è pubblicato single-file accanto all'host.
+- Fuori perimetro: OCR, DOC legacy, XLSX, PPTX, PDF cifrati/protetti da password e allegati incorporati.
+- Audit transitivo (`dotnet list NOREA.slnx package --vulnerable --include-transitive`): **0 pacchetti vulnerabili** su tutti i **21 progetti**. Documentato anche in `THIRD_PARTY_NOTICES.md` (Sezione 8).
 
 ### 7.2 Architettura ad isolamento di processo (`EverythingREA.DocWorker`)
 
-- **Worker dedicato fuori processo**: `EverythingREA.DocWorker.exe`, pool limitato (`IsolatedDocumentWorkerPool`, **max 2 worker**), avvio solo su richiesta per PDF e DOCX.
-- **Sandboxing Win32 Job Object**: `KILL_ON_JOB_CLOSE`, `ActiveProcessLimit = 1` (nessun processo figlio) e limite memoria per worker (`384 MB`).
+- **Worker dedicato fuori processo**: `EverythingREA.DocWorker.exe`, pool limitato (`IsolatedDocumentWorkerPool`, **max 2 worker**), avvio solo su richiesta per PDF e DOCX (**0 worker** quando sono selezionati solo TXT/MD).
+- **Job Object Win32 obbligatorio (limiti di risorsa/processo)**: `KILL_ON_JOB_CLOSE`, `ActiveProcessLimit = 1` (nessun processo figlio) e limite memoria per worker (`384 MB`). Se l'assegnazione del Job Object fallisce o l'handle è invalido, il worker viene **terminato immediatamente prima dell'invio di qualsiasi documento** e viene restituito `WorkerError` esplicito (`SkippedWorkerErrors`), senza interrompere l'indicizzazione TXT/MD. Anche un eseguibile worker mancante o un avvio fallito producono `SkippedWorkerErrors` controllato (`IsIncomplete = true`).
+  - *Precisazione di sicurezza*: il Job Object Win32 impone limiti di risorse, processi figli e terminazione; **non costituisce una sandbox di permessi/ACL del sistema operativo** (nessun AppContainer o token ristretto).
 - **IPC binario length-prefixed (`NDW1`) su stdin/stdout**: riceve solo byte già verificati tramite `TryOpenVerifiedReadStream` (nessun percorso file passato al worker, nessun file temporaneo, nessun dump del testo nei log).
-- **Timeout reale e drain immediato**: in caso di timeout (`15 s` per documento) o annullamento/revoca/chiusura (`CancelAndDrainAllWorkers()`), il processo worker viene terminato con `Kill(entireProcessTree: true)` senza processi orfani.
-- **Solo corpo e metadati esclusi**:
-  - **DOCX**: legge solo `word/document.xml` (paragrafi, run spezzati concatenati senza spazi artificiali, tabelle), saltando `docProps`, `comments`, `w:del`, `w:moveFrom`, `w:instrText`, `w:fldChar`, oggetti incorporati e relazioni esterne.
+- **Revoca coordinata per generazione e timeout reale**: il pool mantiene un contatore `_generation` e un `_generationCts`. `CancelAndDrainAllWorkers()` avanza la generazione, annulla tutte le richieste attive, in coda sul semaforo o in fase di spawn, e termina i worker (`Kill(entireProcessTree: true)`) impedendo che vecchi lavori restituiscano risultati o riavviino worker dopo revoca/reset/pausa.
+- **Solo corpo e validazione DOCX rigorosa**:
+  - **DOCX** (`RichDocumentExtractors.cs`): rifiuta percorsi assoluti, `:`, `..`, `.` e `word/document.xml` duplicati/ambigui (case-insensitive dopo normalizzazione `\` → `/`). In `ParseDocumentBody` rifiuta `<w:body>` duplicati e continua a leggere fino a EOF dopo `</w:body>` validando `</w:document>` e rifiutando XML malformati anche dopo il corpo; salta `docProps`, `comments`, `w:del`, `w:moveFrom`, `w:instrText`, `w:fldChar`, oggetti incorporati e relazioni esterne.
   - **PDF**: estrae il testo pagina per pagina (`Pag. N`), senza eseguire azioni/form/JavaScript.
 
 ### 7.3 Consenso esplicito, migrazione, limiti e contabilizzazione budget
@@ -124,49 +126,60 @@ Audit transitivo (`dotnet list NOREA.slnx package --vulnerable --include-transit
   - TXT / MD: **2 MiB** per file.
   - PDF / DOCX: **20 MiB** per file, **200 pagine PDF**, **32 MiB** di XML DOCX decompresso (verificato in streaming con `BoundedReadStream`), **2 MiB** di testo estratto, **15 s** timeout, **max 2 worker**.
   - Budget indice FTS5: **256 MiB** (`ContentMaxIndexBytes`), contabilizzato su **testo estratto UTF-8 + `sections_json` + margine WAL** (non solo sulla dimensione compressa del file).
-- **Esiti distinti**: scansione vuota (`NoTextScanOrEmpty`), file cifrato (`Encrypted`), file corrotto/XML ostile (`CorruptedOrMalformed`), file bloccato, troppo grande (`TooLarge`) e timeout (`Timeout`). Nessun estratto parziale indicizzato come completo; gli estratti obsoleti vengono rimossi quando il file diventa non leggibile o non più autorizzato.
-- **Revoca per formato o cartella (anche in modalità Nome)**: annulla e drena i worker, invalida query/lista/anteprima, elimina i contenuti revocati, ricostruisce FTS5, esegue `VACUUM` e verifica `PRAGMA wal_checkpoint(TRUNCATE)`. Verifica TOCTOU pre-commit con scarto e ritentativo se il sorgente muta durante l'estrazione nel worker.
+- **Esiti distinti**: scansione vuota (`NoTextScanOrEmpty`), file cifrato (`Encrypted`), file corrotto/XML ostile (`CorruptedOrMalformed`), file bloccato, troppo grande (`TooLarge`), timeout (`Timeout`) ed errore worker isolato (`WorkerError`, persistito come `skipped_worker_errors`). Nessun estratto parziale indicizzato come completo; gli estratti obsoleti vengono rimossi quando il file diventa non leggibile o non più autorizzato.
+- **Revoca per formato o cartella (anche in modalità Nome)**: annulla e drena i worker per generazione, invalida query/lista/anteprima, elimina i contenuti revocati, ricostruisce FTS5, esegue `VACUUM` e verifica `PRAGMA wal_checkpoint(TRUNCATE)`. Verifica TOCTOU condivisa (`ReverifyVerifiedRead`) sia in indicizzazione sia in `BuildPreviewForVerifiedFileAsync` (controllando anche `startEpoch` e `_activeFilter`).
 
 ### 7.4 UI, localizzazione delle corrispondenze e anteprima
 
-- Filtro **Tipo** esteso a `.txt`, `.md`, `.pdf`, `.docx`; Impostazioni con **4 checkbox esplicite**, limite `Max PDF/DOCX (MB)` e contatori degli esiti saltati (`⚠ Indice incompleto` quando applicabile).
+- Filtro **Tipo** esteso a `.txt`, `.md`, `.pdf`, `.docx`; Impostazioni con **4 checkbox esplicite**, limite `Max PDF/DOCX (MB)` e contatori degli esiti saltati inclusi gli errori worker (`⚠ Indice incompleto` quando applicabile).
 - Colonna **Estratto** con prefisso di posizione reale (`[Pag. N]` per PDF; `[Sez. "..." · Par. N]` o `[Tabella T]` per DOCX, senza inventare numeri di pagina Word) ed evidenziazione grafica dei termini trovati.
-- **Anteprima rapida unificata**: passa dalla stessa pipeline verificata (incluso il worker isolato) con annullamento su cambio selezione (`_previewGeneration` / `_previewCts`).
-- Screenshot reali Dark/Light acquisiti dal pacchetto portatile estratto in isolamento su corpus sintetico TXT/MD/PDF/DOCX (`--export-content-preview --query "clausola rinnovo"`): **4/4 documenti trovati in 27 ms**, `Corrispondenze evidenziate: 4` su DOCX con paragrafo split-run e riga tabella, `[Pag. 2]` su PDF.
+- **Anteprima rapida unificata**: passa dalla stessa pipeline verificata (incluso il worker isolato e riconvalida post-worker `ReverifyVerifiedRead` + consenso) con annullamento su cambio selezione (`_previewGeneration` / `_previewCts`).
+- Screenshot reali Dark/Light acquisiti dal pacchetto portatile estratto in isolamento su corpus sintetico TXT/MD/PDF/DOCX (`--export-content-preview --query "clausola rinnovo"`): **4/4 documenti trovati in 22 ms**, `Corrispondenze evidenziate: 4` su DOCX con paragrafo split-run e riga tabella, `[Pag. 2]` su PDF.
 
-### 7.5 Benchmark misti comparativi (`everything-content-phase2`)
+### 7.5 Benchmark misti e apples-to-apples (`everything-content-phase2` e `everything-content`)
 
-Eseguiti con `NOREA.Benchmarks` sullo stesso PC, corpus sintetico misto in parti uguali (25% `.txt`, 25% `.md`, 25% `.pdf` 2 pagine, 25% `.docx`), impostazioni e cache isolate, `WatchFileSystem = false`, 20 iterazioni query (`"clausola rinnovo prioritaria"`, presente nel 5% dei file):
+Eseguiti con `NOREA.Benchmarks` sullo stesso PC, impostazioni e cache isolate, `WatchFileSystem = false`, 20 iterazioni query:
 
-| Corpus | Motore | Indicizzazione | Query p50 | Query p95 | Aggiornamento 1 TXT | DB (MB) | RAM Host picco | RAM Worker picco | RAM Totale picco | Incompleto |
+| Corpus | Profilo | Indicizzazione | Query p50 | Query p95 | Single TXT upd | DB (MB) | RAM Host | RAM Worker | RAM Totale | Incompleto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **100 doc** (`Name`: 19 ms / 101 voci) | `PHASE1_TXT_MD` (50 doc) | 284 ms | 24,89 ms | 28,88 ms | — | 0,12 | — | — | — | `False` |
-| **100 doc** | `PHASE2_ALL4` (100 doc) | 1.356 ms | 50,57 ms | 71,38 ms | 15,94 ms | 0,18 | 61 MB | 53 MB | 114 MB | `False` |
-| **1.000 doc** (`Name`: 20 ms / 1.010 voci) | `PHASE1_TXT_MD` (500 doc) | 1.851 ms | 103,61 ms | 109,91 ms | — | 0,58 | — | — | — | `False` |
-| **1.000 doc** | `PHASE2_ALL4` (1.000 doc) | 8.752 ms | 106,26 ms | 115,52 ms | 16,83 ms | 1,11 | 63 MB | 65 MB | 128 MB | `False` |
-| **10.000 doc** (`Name`: 34 ms / 10.100 voci) | `PHASE1_TXT_MD` (5.000 doc) | 17.060 ms | 110,86 ms | 141,71 ms | — | 5,32 | — | — | — | `False` |
-| **10.000 doc** | `PHASE2_ALL4` (10.000 doc) | 86.073 ms | 110,20 ms | 114,81 ms | 15,81 ms | 10,43 | 88 MB | 66 MB | 154 MB | `False` |
+| **100 doc** (`Name`: 17 ms) | `MIXED_TXT_MD` (50/100) | 257 ms | 25,01 ms | 28,15 ms | — | 0,12 | — | — | — | `False` |
+| **100 doc** (puro TXT/MD) | `PURE_TXT_MD` (100/100) | 317 ms | 39,87 ms | 46,87 ms | — | 0,18 | — | **0 MB** | — | `False` |
+| **100 doc** (misto 4 tipi) | `PHASE2_ALL4` (100/100) | 1.339 ms | 49,98 ms | 80,49 ms | 11,75 ms | 0,18 | 64 MB | 53 MB | 117 MB | `False` |
+| **1.000 doc** (`Name`: 22 ms) | `MIXED_TXT_MD` (500/1.000) | 1.943 ms | 102,31 ms | 109,09 ms | — | 0,58 | — | — | — | `False` |
+| **1.000 doc** (puro TXT/MD) | `PURE_TXT_MD` (1.000/1.000) | 3.024 ms | 81,60 ms | 86,61 ms | — | 1,02 | — | **0 MB** | — | `False` |
+| **1.000 doc** (misto 4 tipi) | `PHASE2_ALL4` (1.000/1.000) | 8.616 ms | 97,64 ms | 106,55 ms | 24,50 ms | 1,11 | 65 MB | 66 MB | 131 MB | `False` |
+| **10.000 doc** (`Name`: 32 ms) | `MIXED_TXT_MD` (5.000/10.000) | 16.950 ms | 110,02 ms | 115,08 ms | — | 5,32 | — | — | — | `False` |
+| **10.000 doc** (puro TXT/MD) | `PURE_TXT_MD` (10.000/10.000) | 31.964 ms | 108,17 ms | 121,14 ms | — | 9,56 | — | **0 MB** | — | `False` |
+| **10.000 doc** (misto 4 tipi) | `PHASE2_ALL4` (10.000/10.000) | 85.012 ms | 116,85 ms | 124,00 ms | 18,96 ms | 10,43 | 89 MB | 66 MB | 155 MB | `False` |
 
-> Osservazioni: la ricerca per nome e la latenza query di ricerca nel contenuto non mostrano regressioni (a 10.000 documenti: **p50 110,20 ms** vs **110,86 ms**, **p95 114,81 ms** vs **141,71 ms**). L'aggiornamento incrementale di un singolo file TXT resta stabile (~15,8–16,8 ms). Il picco di memoria del worker isolato resta contenuto a **66 MB** (**154 MB** totali host + worker su 10k doc). *Nota*: i valori p50/p95 sono più alti rispetto ai 5,39 ms della tabella Fase 1 perché la query del benchmark Fase 2 colpisce intenzionalmente il 5% del corpus (fino a 500 risultati con calcolo snippet e posizione).
+Confronto diretto 1:1 comando baseline **`everything-content 10000 20`** sullo stesso PC (10.000 TXT/MD):
+- `BASELINE_NAME`: `IndexMs=37`, `QueryP95Ms=8,95`, `CacheMB=4,02`, `PeakWsMB=71`.
+- `CONTENT_FTS5`: `IndexMs=34.405`, `QueryP95Ms=121,07`, `SingleUpdateMs=17,62`, `DbMB=9,95`, `PeakWsMB=92`.
+
+> Osservazioni: sul medesimo PC e corpus da 10.000 file TXT/MD puri, `PURE_TXT_MD` (Fase 2) registra **0 MB di RAM worker** (nessun processo `DocWorker` avviato), **`31.964 ms`** di indicizzazione e **`9,56 MB`** di DB, in linea con `CONTENT_FTS5` (`34.405 ms`, `9,95 MB`). Con tutti e 4 i formati (inclusi PDF/DOCX tramite worker isolato), il picco worker resta fermo a **66 MB** (**155 MB** totali host + worker su 10k doc).
 
 ### 7.6 Delta peso del pacchetto portatile (`win-x64`)
 
-Output reale di `crea_pacchetto_portatile.ps1` (framework-dependent, `PublishSingleFile=true`; aggiunto `Condition="'$(PublishSingleFile)' != 'true'"` al `ProjectReference` di `EverythingREA.DocWorker` in `EverythingREA.csproj` per evitare `NETSDK1151`, con pubblicazione dedicata dell'eseguibile worker):
+Output reale di `crea_pacchetto_portatile.ps1` dopo lo spostamento di `PdfPig 0.1.16` nel solo `EverythingREA.DocWorker`:
 
-| Artefatto | Fase 1 | Fase 2 | Delta |
-| --- | ---: | ---: | ---: |
-| `EverythingREA.exe` | 1.505.046 byte (1,44 MB) | 9.686.991 byte (9,24 MB) | +7,80 MB |
-| `EverythingREA.DocWorker.exe` | — | 6.366.334 byte (6,07 MB) | +6,07 MB (nuovo) |
-| `e_sqlite3.dll` (SQLite FTS5) | 2.008.576 byte (1,92 MB) | 2.008.576 byte (1,92 MB) | 0,00 MB |
-| `NoreaCli.exe` | 17.472.729 byte (16,66 MB) | 25.617.810 byte (24,43 MB) | +7,77 MB (`EverythingREA.Core` include `PdfPig`) |
-| `NOREA_Suite_Portable.zip` totale | 31.070.926 byte (29,63 MB) | 42.237.921 byte (40,28 MB) | +10,65 MB |
+| Artefatto | Fase 1 | Fase 2 (pre-split) | Fase 2 (post-split) | Delta vs Fase 1 |
+| --- | ---: | ---: | ---: | ---: |
+| `EverythingREA.exe` | 1.505.046 byte (1,44 MB) | 9.686.991 byte (9,24 MB) | **1.730.326 byte (1,65 MB)** | **+0,21 MB** |
+| `EverythingREA.DocWorker.exe` | — | 6.366.334 byte (6,07 MB) | **6.372.990 byte (6,08 MB)** | +6,08 MB (nuovo, contiene `PdfPig`) |
+| `e_sqlite3.dll` (SQLite FTS5) | 2.008.576 byte (1,92 MB) | 2.008.576 byte (1,92 MB) | **2.008.576 byte (1,92 MB)** | 0,00 MB |
+| `NoreaCli.exe` | 17.472.729 byte (16,66 MB) | 25.617.810 byte (24,43 MB) | **17.661.145 byte (16,84 MB)** | **+0,18 MB** |
+| `NOREA_Suite_Portable.zip` totale | 31.070.926 byte (29,63 MB) | 42.237.921 byte (40,28 MB) | **33.466.732 byte (31,92 MB)** | **+2,29 MB** |
 
 ### 7.7 Test e smoke test portatile
 
 - **Build Release `NOREA.slnx`**: **0 avvisi, 0 errori** (21/21 progetti).
-- **Suite `NOREA.Tests`**: **339 / 339 superati** (0 falliti, 0 ignorati) — 334 esistenti + 5 nuovi test end-to-end (Core + UI) su documenti sintetici PDF 1.4 e DOCX:
-  - PDF multipagina (`Pag. 2`), DOCX con run spezzati, accenti italiani e tabelle (`Sez. ... · Par. N` / `Tabella 1`), esclusione di nome file, `docProps`, commenti e revisioni eliminate `w:del`, anteprima unificata tramite worker e zero alterazioni SHA-256/mtime degli originali.
-  - Classificazione distinta di PDF vuoto/scansione, cifrato, corrotto, oltre 200 pagine, DOCX con XML malformato, DTD/XXE ostile e ZIP bomb (34 MiB); timeout reale del worker con terminazione del processo (`KilledWorkerCount >= 1`, PID verificato terminato).
-  - Revoca del solo formato `.pdf` con assenza della sentinella in DB/WAL compattato, modifica TOCTOU durante estrazione nel worker, blocco junction esterna e rimozione di estratti obsoleti per file divenuti corrotti.
+- **Suite `NOREA.Tests`**: **344 / 344 superati** (0 falliti, 0 ignorati) — 334 esistenti + 10 test end-to-end dedicati a Fase 2 (Core + UI):
+  - PDF multipagina (`Pag. 2`), DOCX con run spezzati, accenti italiani e tabelle, esclusione nome/metadati/commenti/revisioni `w:del`, anteprima unificata e zero alterazioni agli originali.
+  - Classificazione distinta di PDF vuoto/scansione, cifrato, corrotto, oltre 200 pagine, DOCX malformato, DTD/XXE ostile, ZIP bomb (34 MiB); timeout reale del worker con terminazione verificata del PID.
+  - `WorkerJobObjectFailure_BlocksExecution_KillsWorker_AndPreservesTxtMdIndexing`: Job Object negato → blocco prima dell'invio, worker terminato, `SkippedWorkerErrors == 2`, TXT/MD indicizzati.
+  - `MissingWorkerExecutable_ReportsWorkerError_WithoutBreakingTxtMdIndexing`: worker assente → `SkippedWorkerErrors == 1`, TXT/MD indicizzati.
+  - `RevocationDuringActiveWorker_QueuedRequest_MidSpawn_Pause_AndPreview_LeavesZeroOrphansAndSentinels`: worker attivo + richiesta accodata, race mid-spawn, revoca live con anteprima e revoca in pausa → zero orfani, zero sentinelle in DB/WAL.
+  - `Preview_ReverifiesHashAndConsentAfterWorker_DiscardsOnMutationOrRevocation`: mutazione del file o revoca `.pdf` post-worker → anteprima scartata.
+  - `Docx_DuplicateDocumentXml_AndMalformedXmlAfterBody_AreRejected`: `word/document.xml` duplicato, XML malformato dopo `</w:body>` e doppio `<w:body>` → tutti rifiutati (`SkippedCorrupted == 3`, `IndexedFiles == 0`).
   - Test UI STA (`ContentMode_PdfDocxFilters_LocationPreview_AndFormatRevocation`): filtri per tipo, visualizzazione posizione, anteprima evidenziata e revoca formato live.
-- **Smoke test da `NOREA_Suite_Portable.zip` estratto in `%TEMP%`**: `EverythingREA.exe --export-content-preview ... --query "clausola rinnovo"` → exit code **`0`**, `content-index.db` creato (`53.248 byte`), **`ORPHAN_WORKERS=0`**, 4/4 file indicizzati e visualizzati correttamente in Dark e Light.
+- **Smoke test da `NOREA_Suite_Portable.zip` estratto in `%TEMP%`**: `EverythingREA.exe --export-content-preview ... --query "clausola rinnovo"` → exit code **`0`**, `content-index.db` creato (`53.248 byte`), **`PDFPIG_IN_APP=0`**, **`ORPHAN_WORKERS=0`**, 4/4 file indicizzati e visualizzati correttamente in Dark e Light.

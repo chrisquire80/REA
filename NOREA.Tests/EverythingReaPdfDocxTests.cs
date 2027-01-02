@@ -373,6 +373,292 @@ public sealed class EverythingReaPdfDocxTests : IDisposable
         Assert.True(afterCorrupt.SkippedCorrupted >= 1);
     }
 
+    [Fact]
+    public async Task WorkerJobObjectFailure_BlocksExecution_KillsWorker_AndPreservesTxtMdIndexing()
+    {
+        string docs = Path.Combine(_tempDir, "job_fail");
+        Directory.CreateDirectory(docs);
+
+        File.WriteAllText(Path.Combine(docs, "ok.txt"), "Contenuto TXT regolare sempre indicizzato.", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(docs, "ok.md"), "# Titolo\n\nContenuto MD regolare sempre indicizzato.", Encoding.UTF8);
+        File.WriteAllBytes(Path.Combine(docs, "bloccato.pdf"), SyntheticOfficeFixtures.BuildPdf(["NON_DEVE_ESSERE_INDICIZZATO_PDF"]));
+        File.WriteAllBytes(Path.Combine(docs, "bloccato.docx"), SyntheticOfficeFixtures.BuildRichDocx("", "", "", "T", ["NON_DEVE_ESSERE_INDICIZZATO_DOCX"], []));
+
+        var settings = new EverythingSettings
+        {
+            IndexedRoots = [docs],
+            ContentIndexedRoots = [docs],
+            ContentExtensions = [".txt", ".md", ".pdf", ".docx"],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+
+        using var svc = new ContentIndexService(DbPath);
+        var pool = svc.EnsureWorkerPool(settings);
+        pool.AttachJobObjectOverrideForTest = (_, _) => null;
+
+        var status = await svc.RebuildOrUpdateAsync(settings);
+        pool.AttachJobObjectOverrideForTest = null;
+
+        Assert.Equal(2, status.IndexedFiles);
+        Assert.Equal(2, status.SkippedWorkerErrors);
+        Assert.Equal(0, status.SkippedCorrupted);
+        Assert.True(status.IsIncomplete);
+        Assert.True(pool.KilledWorkerCount >= 2);
+        Assert.Equal(0, pool.ActiveWorkerCount);
+        Assert.Single(svc.Search("TXT regolare"));
+        Assert.Single(svc.Search("MD regolare"));
+        Assert.Empty(svc.Search("NON_DEVE_ESSERE_INDICIZZATO_PDF"));
+        Assert.Empty(svc.Search("NON_DEVE_ESSERE_INDICIZZATO_DOCX"));
+    }
+
+    [Fact]
+    public async Task MissingWorkerExecutable_ReportsWorkerError_WithoutBreakingTxtMdIndexing()
+    {
+        string docs = Path.Combine(_tempDir, "missing_worker");
+        Directory.CreateDirectory(docs);
+
+        File.WriteAllText(Path.Combine(docs, "nota.txt"), "Testo locale integro senza worker.", Encoding.UTF8);
+        File.WriteAllBytes(Path.Combine(docs, "doc.pdf"), SyntheticOfficeFixtures.BuildPdf(["PDF non estraibile"]));
+
+        var settings = new EverythingSettings
+        {
+            IndexedRoots = [docs],
+            ContentIndexedRoots = [docs],
+            ContentExtensions = [".txt", ".md", ".pdf", ".docx"],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+
+        using var svc = new ContentIndexService(DbPath);
+        var pool = svc.EnsureWorkerPool(settings);
+        pool.ResolveWorkerPathOverrideForTest = () => Path.Combine(_tempDir, "worker_inesistente_xyz.exe");
+
+        var status = await svc.RebuildOrUpdateAsync(settings);
+        pool.ResolveWorkerPathOverrideForTest = null;
+
+        Assert.Equal(1, status.IndexedFiles);
+        Assert.Equal(1, status.SkippedWorkerErrors);
+        Assert.Equal(0, status.SkippedCorrupted);
+        Assert.True(status.IsIncomplete);
+        Assert.Single(svc.Search("integro senza worker"));
+        Assert.Empty(svc.Search("PDF non estraibile"));
+    }
+
+    [Fact]
+    public async Task RevocationDuringActiveWorker_QueuedRequest_MidSpawn_Pause_AndPreview_LeavesZeroOrphansAndSentinels()
+    {
+        byte[] samplePdf = SyntheticOfficeFixtures.BuildPdf(["CONTENUTO_PROVA_REVOCA_POOL"]);
+        var limits = new DocumentExtractionLimits(200, 32L * 1024 * 1024, 2 * 1024 * 1024);
+
+        // 1) Worker attivo + richiesta in coda sul semaforo -> CancelAndDrainAllWorkers()
+        using (var pool = new IsolatedDocumentWorkerPool(maxWorkers: 1))
+        {
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pool.TestHangMsForTest = 5_000;
+            pool.OnWorkerRequestStartedForTest = () => started.TrySetResult();
+
+            var activeTask = pool.ExtractAsync(WorkerDocumentFormat.Pdf, samplePdf, limits, TimeSpan.FromSeconds(15));
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            var queuedTask = pool.ExtractAsync(WorkerDocumentFormat.Pdf, samplePdf, limits, TimeSpan.FromSeconds(15));
+            await Task.Delay(50); // lascia la seconda richiesta in attesa sul semaforo
+
+            pool.CancelAndDrainAllWorkers();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await activeTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await queuedTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(0, pool.ActiveWorkerCount);
+        }
+
+        // 2) Race mid-spawn -> il worker appena creato viene terminato e scartato
+        using (var pool = new IsolatedDocumentWorkerPool(maxWorkers: 1))
+        {
+            var spawnHookHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSpawn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pool.BeforeSpawnCommitForTest = () =>
+            {
+                spawnHookHit.TrySetResult();
+                releaseSpawn.Task.GetAwaiter().GetResult();
+            };
+
+            var spawnTask = Task.Run(() => pool.ExtractAsync(WorkerDocumentFormat.Pdf, samplePdf, limits, TimeSpan.FromSeconds(10)));
+            await spawnHookHit.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            pool.CancelAndDrainAllWorkers();
+            releaseSpawn.TrySetResult();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await spawnTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(0, pool.ActiveWorkerCount);
+        }
+
+        // 3) Revoca live durante indicizzazione attiva e anteprima attiva sul PDF
+        string docs = Path.Combine(_tempDir, "live_revoke");
+        Directory.CreateDirectory(docs);
+        const string pdfSentinel = "SENTINELLA_REVOCA_ATTIVA_5544";
+        string pdfPath = Path.Combine(docs, "segreto_attivo.pdf");
+        string docxPath = Path.Combine(docs, "superstite.docx");
+        File.WriteAllBytes(pdfPath, SyntheticOfficeFixtures.BuildPdf([$"Dato sensibile {pdfSentinel}."]));
+        File.WriteAllBytes(docxPath, SyntheticOfficeFixtures.BuildRichDocx("", "", "", "T", ["DOCX_SUPERSTITE_LIVE"], []));
+
+        var allSettings = new EverythingSettings
+        {
+            IndexedRoots = [docs],
+            ContentIndexedRoots = [docs],
+            ContentExtensions = [".txt", ".md", ".pdf", ".docx"],
+            ContentMaxWorkers = 1,
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+        var noPdfSettings = new EverythingSettings
+        {
+            IndexedRoots = [docs],
+            ContentIndexedRoots = [docs],
+            ContentExtensions = [".txt", ".md", ".docx"],
+            ContentMaxWorkers = 1,
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+
+        using (var svc = new ContentIndexService(DbPath))
+        {
+            var pool = svc.EnsureWorkerPool(allSettings);
+            var activeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pool.TestHangMsForTest = 5_000;
+            pool.OnWorkerRequestStartedForTest = () => activeStarted.TrySetResult();
+
+            var rebuildTask = svc.RebuildOrUpdateAsync(allSettings);
+            await activeStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var previewTask = svc.BuildPreviewForVerifiedFileAsync(pdfPath, allSettings, [pdfSentinel]);
+            await Task.Delay(50);
+
+            // Revoca .pdf mentre worker e anteprima sono in corso
+            var postRevoke = svc.EnforceScope(noPdfSettings);
+            pool.TestHangMsForTest = 0;
+            pool.OnWorkerRequestStartedForTest = null;
+
+            await rebuildTask.WaitAsync(TimeSpan.FromSeconds(5));
+            var prevRes = await previewTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(prevRes.Ok);
+            Assert.Null(prevRes.Slice);
+            Assert.Empty(svc.Search(pdfSentinel));
+            Assert.Equal(0, pool.ActiveWorkerCount);
+            Assert.Equal(0, postRevoke.IndexedFiles);
+
+            byte[] sentinelBytes = Encoding.UTF8.GetBytes(pdfSentinel);
+            ByteSpanAssertExtensions.AssertDoesNotContain(ByteSpanAssertExtensions.ReadBytesShared(DbPath), sentinelBytes);
+            if (File.Exists(DbPath + "-wal"))
+                ByteSpanAssertExtensions.AssertDoesNotContain(ByteSpanAssertExtensions.ReadBytesShared(DbPath + "-wal"), sentinelBytes);
+
+            // 4) Revoca durante pausa: uscita pulita e zero sentinelle
+            svc.Pause();
+            var pausedRebuild = svc.RebuildOrUpdateAsync(allSettings);
+            await Task.Delay(50);
+            svc.EnforceScope(noPdfSettings);
+            await pausedRebuild.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty(svc.Search(pdfSentinel));
+            Assert.Equal(0, pool.ActiveWorkerCount);
+
+            // Il DOCX autorizzato resta indicizzabile dopo la revoca del solo .pdf
+            var rebuiltNoPdf = await svc.RebuildOrUpdateAsync(noPdfSettings);
+            Assert.Equal(1, rebuiltNoPdf.IndexedFiles);
+            Assert.Single(svc.Search("DOCX_SUPERSTITE_LIVE"));
+            Assert.Empty(svc.Search(pdfSentinel));
+        }
+    }
+
+    [Fact]
+    public async Task Preview_ReverifiesHashAndConsentAfterWorker_DiscardsOnMutationOrRevocation()
+    {
+        string docs = Path.Combine(_tempDir, "preview_verify");
+        Directory.CreateDirectory(docs);
+
+        string pdfPath = Path.Combine(docs, "doc_prev.pdf");
+        File.WriteAllBytes(pdfPath, SyntheticOfficeFixtures.BuildPdf(["TESTO_ANTEPRIMA_ORIGINALE"]));
+
+        var settings = new EverythingSettings
+        {
+            IndexedRoots = [docs],
+            ContentIndexedRoots = [docs],
+            ContentExtensions = [".txt", ".md", ".pdf", ".docx"],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+
+        using var svc = new ContentIndexService(DbPath, settings);
+
+        // (a) Mutazione del file dopo il worker ma prima della verifica finale dell'anteprima
+        bool mutated = false;
+        svc.AfterPreviewWorkerExtractBeforeVerifyForTest = p =>
+        {
+            if (!mutated)
+            {
+                mutated = true;
+                File.WriteAllBytes(p, SyntheticOfficeFixtures.BuildPdf(["TESTO_ANTEPRIMA_SOSTITUITO"]));
+            }
+        };
+        var mutRes = await svc.BuildPreviewForVerifiedFileAsync(pdfPath, settings, ["TESTO_ANTEPRIMA_ORIGINALE"]);
+        svc.AfterPreviewWorkerExtractBeforeVerifyForTest = null;
+        Assert.True(mutated);
+        Assert.False(mutRes.Ok);
+        Assert.Null(mutRes.Slice);
+
+        // (b) Revoca del formato .pdf dopo il worker ma prima della verifica finale dell'anteprima
+        var noPdf = new EverythingSettings
+        {
+            IndexedRoots = [docs],
+            ContentIndexedRoots = [docs],
+            ContentExtensions = [".txt", ".md", ".docx"],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+        svc.AfterPreviewWorkerExtractBeforeVerifyForTest = _ => svc.EnforceScope(noPdf);
+        var revRes = await svc.BuildPreviewForVerifiedFileAsync(pdfPath, settings, ["TESTO_ANTEPRIMA_SOSTITUITO"]);
+        svc.AfterPreviewWorkerExtractBeforeVerifyForTest = null;
+        Assert.False(revRes.Ok);
+        Assert.Null(revRes.Slice);
+    }
+
+    [Fact]
+    public async Task Docx_DuplicateDocumentXml_AndMalformedXmlAfterBody_AreRejected()
+    {
+        string docs = Path.Combine(_tempDir, "strict_docx");
+        Directory.CreateDirectory(docs);
+
+        File.WriteAllBytes(
+            Path.Combine(docs, "duplicato.docx"),
+            SyntheticOfficeFixtures.BuildDuplicateDocumentXmlDocx("PRIMO_SEGRETO", "SECONDO_SEGRETO"));
+
+        File.WriteAllBytes(
+            Path.Combine(docs, "malformato_dopo_body.docx"),
+            SyntheticOfficeFixtures.BuildDocxWithRawDocumentXml(
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>TESTO_PRE_ERRORE</w:t></w:r></w:p></w:body></w:document_ROTTO>"));
+
+        File.WriteAllBytes(
+            Path.Combine(docs, "doppio_body.docx"),
+            SyntheticOfficeFixtures.BuildDocxWithRawDocumentXml(
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>UNO</w:t></w:r></w:p></w:body><w:body><w:p><w:r><w:t>DUE</w:t></w:r></w:p></w:body></w:document>"));
+
+        var settings = new EverythingSettings
+        {
+            IndexedRoots = [docs],
+            ContentIndexedRoots = [docs],
+            ContentExtensions = [".docx"],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = false
+        };
+
+        using var svc = new ContentIndexService(DbPath);
+        var st = await svc.RebuildOrUpdateAsync(settings);
+        Assert.Equal(0, st.IndexedFiles);
+        Assert.Equal(3, st.SkippedCorrupted);
+        Assert.True(st.IsIncomplete);
+        Assert.Empty(svc.Search("PRIMO_SEGRETO"));
+        Assert.Empty(svc.Search("SECONDO_SEGRETO"));
+        Assert.Empty(svc.Search("TESTO_PRE_ERRORE"));
+        Assert.Empty(svc.Search("UNO"));
+        Assert.Empty(svc.Search("DUE"));
+    }
+
     private static class AssertionHelper
     {
         public static bool ContainsBytes(byte[] haystack, byte[] needle) =>
@@ -565,6 +851,19 @@ public static class SyntheticOfficeFixtures
                 written += chunk.Length;
             }
             s.Write(footer);
+        }
+        return ms.ToArray();
+    }
+
+    public static byte[] BuildDuplicateDocumentXmlDocx(string firstText, string secondText)
+    {
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            AddZipText(zip, "word/document.xml",
+                $"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>{EscapeXml(firstText)}</w:t></w:r></w:p></w:body></w:document>");
+            AddZipText(zip, "word/Document.xml",
+                $"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>{EscapeXml(secondText)}</w:t></w:r></w:p></w:body></w:document>");
         }
         return ms.ToArray();
     }
