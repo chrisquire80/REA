@@ -103,3 +103,12 @@ EverythingREA.Core uses `Microsoft.Data.Sqlite` 10.0.16 (with transitive `SQLite
 - **Microsoft.Data.Sqlite**: Copyright (c) .NET Foundation and Contributors. Licensed under the MIT License (`https://github.com/dotnet/efcore/blob/main/LICENSE.txt`).
 - **SQLitePCLRaw.bundle_e_sqlite3**: Copyright (c) Eric Sink / SourceGear. Licensed under the Apache License 2.0 (`https://github.com/ericsink/SQLitePCL.raw/blob/master/LICENSE`).
 - **SQLite (`e_sqlite3`)**: Dedicated to the Public Domain (`https://www.sqlite.org/copyright.html`).
+
+---
+
+## 7. LocalSend Protocol Specification and ASP.NET Core / Kestrel
+
+SendREA implements an independent client/server compatible with the **LocalSend Protocol v2.2** specification (and v1.19.1 security/DTO conventions) using the built-in ASP.NET Core / Kestrel HTTP/TLS server:
+
+- **LocalSend Protocol Specification** (`localsend/protocol`, commit `62bd3406ec80d62f2ed46269cdc06c4dcc391083`): Copyright (c) Tienisto and LocalSend contributors. Licensed under the Apache License 2.0 (`https://github.com/localsend/protocol/blob/main/LICENSE`). No LocalSend source code is copied or embedded.
+- **ASP.NET Core / Kestrel** (`Microsoft.AspNetCore.App`): Copyright (c) .NET Foundation and Contributors. Licensed under the MIT License (`https://github.com/dotnet/aspnetcore/blob/main/LICENSE.txt`).

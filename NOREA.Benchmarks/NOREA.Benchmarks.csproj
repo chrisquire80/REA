@@ -10,6 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="..\NotepadREA\NotepadREA.csproj" />
     <ProjectReference Include="..\EverythingREA.Core\EverythingREA.Core.csproj" />
+    <ProjectReference Include="..\SendREA.Core\SendREA.Core.csproj" />
   </ItemGroup>
 
 </Project>
