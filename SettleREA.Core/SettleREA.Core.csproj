@@ -7,4 +7,10 @@
     <AssemblyName>SettleREA.Core</AssemblyName>
     <RootNamespace>SettleREA</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="NOREA.Tests" />
+  </ItemGroup>
 </Project>

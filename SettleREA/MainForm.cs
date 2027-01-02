@@ -13,8 +13,10 @@ internal sealed class MainForm : Form
     private MarkdownNote? _currentNote;
     private bool _loadingNote;
     private bool _dirty;
+    private bool _hasUnresolvedConflict;
+    private bool _suppressListSelection;
     private bool _relayouting;
-    private string _activeView = "editor"; // dashboard | editor | table | board
+    private string _activeView = "editor"; // dashboard | editor | table | board | bases
     private string _statusFilter = ""; // "" | "Da fare" | "In corso" | "Completato"
     private string _priorityFilter = ""; // "" | "Alta" | "Media" | "Bassa"
 
@@ -81,6 +83,8 @@ internal sealed class MainForm : Form
 
     // 2. Editor view
     private readonly Panel _editorView = new();
+    private readonly NoreaCardPanel _readOnlyBanner = new() { CornerRadius = 8, Visible = false };
+    private readonly Label _lblReadOnlyWarning = new() { AutoSize = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
     private readonly NoreaCardPanel _editorHeaderCard = new() { CornerRadius = 10 };
     private readonly TextBox _titleBox = new() { BorderStyle = BorderStyle.None, PlaceholderText = "Titolo della nota...", AccessibleName = "Titolo nota" };
     private readonly NoreaFluentButton _btnNotepad = new() { Kind = NoreaButtonKind.Secondary, IconGlyph = "doc", Text = "NotepadREA", AccessibleName = "Apri nota in NotepadREA" };
@@ -151,6 +155,9 @@ internal sealed class MainForm : Form
         AccessibleName = "Colonne bacheca Kanban"
     };
 
+    // 5. Bases view (dynamic views, formulas, saved layouts, read-only .base import)
+    private readonly BasesViewControl _basesView;
+
     // Status bar
     private readonly Panel _statusBar = new() { Dock = DockStyle.Bottom };
     private readonly Label _statusLabel = new() { AutoSize = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
@@ -171,9 +178,27 @@ internal sealed class MainForm : Form
     private readonly Font _metaFont = NoreaStyles.CreateUiFont(8.2f);
     private readonly Font _uiFont = NoreaStyles.CreateUiFont(9f);
 
+    internal enum ConflictResolutionChoice
+    {
+        ReloadFromDisk,
+        SaveAsCopy,
+        KeepInEditor
+    }
+
+    internal enum UnsavedNavigationChoice
+    {
+        SaveAndContinue,
+        DiscardAndContinue,
+        Cancel
+    }
+
     // Internal test / diagnostics hooks
     internal bool? HighContrastOverride { get; set; }
     internal Func<string, bool>? ConfirmDeleteOverride { get; set; }
+    internal Func<ExternalNoteChangedException, ConflictResolutionChoice>? ConflictResolutionOverride { get; set; }
+    internal Func<string, UnsavedNavigationChoice>? UnsavedChangesOverride { get; set; }
+    internal bool IsDirty => _dirty;
+    internal bool HasUnresolvedConflict => _hasUnresolvedConflict;
     internal NoreaPalette CurrentPalette => _palette;
     internal SettleWorkspace Workspace => _workspace;
     internal string ActiveView => _activeView;
@@ -181,6 +206,7 @@ internal sealed class MainForm : Form
     internal int TotalNoteCount => _allNotes.Count;
     internal string CurrentNoteTitle => _currentNote?.Title ?? "";
     internal string CurrentNoteFileName => _currentNote?.FileName ?? "";
+    internal string CurrentNoteKey => _currentNote is not null ? GetNoteKey(_currentNote) : "";
     internal NoreaSearchBox SearchBoxControl => _searchBox;
     internal TextBox TitleBoxControl => _titleBox;
     internal TextBox BodyEditorControl => _bodyEditor;
@@ -194,6 +220,8 @@ internal sealed class MainForm : Form
     internal NoreaFluentButton ThemeButton => _btnTheme;
     internal NoreaFluentButton SaveButton => _btnSave;
     internal NoreaFluentButton DeleteNoteButton => _btnDeleteNote;
+    internal BasesViewControl BasesView => _basesView;
+    internal NoreaCardPanel ReadOnlyBannerControl => _readOnlyBanner;
     internal string StatusText => _statusLabel.Text;
 
     public MainForm(string? workspaceDir = null)
@@ -224,6 +252,19 @@ internal sealed class MainForm : Form
             if (File.Exists(icoPath)) Icon = new Icon(icoPath);
         }
         catch { }
+
+        _basesView = new BasesViewControl(
+            _workspace,
+            _palette,
+            note =>
+            {
+                if (SelectNote(note))
+                    SwitchView("editor");
+            },
+            msg => UpdateStatus(msg))
+        {
+            Visible = false
+        };
 
         BuildLayout();
         WireEvents();
@@ -260,7 +301,8 @@ internal sealed class MainForm : Form
             ("dashboard", "Dashboard", "hash"),
             ("editor", "Editor", "doc"),
             ("table", "Tabella", "sidebar"),
-            ("board", "Kanban", "columns")
+            ("board", "Kanban", "columns"),
+            ("bases", "Bases", "calendar")
         ];
         foreach (var (key, label, glyph) in views)
         {
@@ -363,6 +405,8 @@ internal sealed class MainForm : Form
         _dashboardView.Controls.AddRange([_kpiTotalCard, _kpiTodoCard, _kpiProgressCard, _kpiDoneCard, _recentCard, _quickCard]);
 
         // Editor view
+        _lblReadOnlyWarning.Font = _metaFont;
+        _readOnlyBanner.Controls.Add(_lblReadOnlyWarning);
         _titleBox.Font = _titleFont;
         _editorHeaderCard.Controls.AddRange([_titleBox, _btnNotepad, _btnSave]);
 
@@ -400,7 +444,7 @@ internal sealed class MainForm : Form
 
         _bodyEditor.Font = _editorFont;
         _bodyCard.Controls.AddRange([_mdToolbar, _bodyEditor]);
-        _editorView.Controls.AddRange([_editorHeaderCard, _propsCard, _bodyCard]);
+        _editorView.Controls.AddRange([_readOnlyBanner, _editorHeaderCard, _propsCard, _bodyCard]);
 
         // Table view
         _lblTableInfo.Font = _metaFont;
@@ -414,7 +458,7 @@ internal sealed class MainForm : Form
         _boardTopCard.Controls.AddRange([_lblGroupBy, _groupByCombo, _lblBoardHint]);
         _boardView.Controls.AddRange([_boardTopCard, _boardColumns]);
 
-        _viewHost.Controls.AddRange([_dashboardView, _editorView, _tableView, _boardView]);
+        _viewHost.Controls.AddRange([_dashboardView, _editorView, _tableView, _boardView, _basesView]);
         _bodyHost.Controls.AddRange([_filterCard, _sidebarCard, _viewHost]);
 
         // Status bar
@@ -477,13 +521,17 @@ internal sealed class MainForm : Form
         _searchBox.QueryChanged += (_, _) =>
         {
             UpdateFilterPills();
-            ReloadWorkspace(_currentNote?.FileName);
+            ReloadWorkspace(_currentNote is not null ? GetNoteKey(_currentNote) : null);
         };
 
         _notesList.SelectedIndexChanged += (_, _) =>
         {
-            if (_notesList.SelectedItem is NoteListItem item && !ReferenceEquals(item.Note, _currentNote))
-                SelectNote(item.Note);
+            if (_suppressListSelection) return;
+            if (_notesList.SelectedItem is NoteListItem item && !IsSameNote(item.Note, _currentNote))
+            {
+                if (!SelectNote(item.Note))
+                    RestoreNotesListSelection();
+            }
         };
         _btnDeleteNote.Clicked += (_, _) => DeleteCurrentNote();
 
@@ -509,8 +557,8 @@ internal sealed class MainForm : Form
         _tableGrid.CellDoubleClick += (_, e) =>
         {
             if (e.RowIndex < 0 || e.RowIndex >= _notes.Count) return;
-            SelectNote(_notes[e.RowIndex]);
-            SwitchView("editor");
+            if (SelectNote(_notes[e.RowIndex]))
+                SwitchView("editor");
         };
 
         _groupByCombo.SelectedIndexChanged += (_, _) =>
@@ -521,7 +569,7 @@ internal sealed class MainForm : Form
         _autosaveTimer.Tick += (_, _) =>
         {
             _autosaveTimer.Stop();
-            if (_dirty) SaveCurrentNote();
+            if (_dirty && !_hasUnresolvedConflict) SaveCurrentNote();
         };
 
         KeyDown += (_, e) =>
@@ -533,7 +581,11 @@ internal sealed class MainForm : Form
             }
         };
 
-        FormClosing += (_, _) => { if (_dirty) SaveCurrentNote(); };
+        FormClosing += (_, e) =>
+        {
+            if (!CanLeaveCurrentNote("chiudere SettleREA"))
+                e.Cancel = true;
+        };
     }
 
     internal bool HandleKeyShortcut(Keys keyData)
@@ -549,6 +601,7 @@ internal sealed class MainForm : Form
         if (ctrl && key == Keys.D2) { SwitchView("editor"); return true; }
         if (ctrl && key == Keys.D3) { SwitchView("table"); return true; }
         if (ctrl && key == Keys.D4) { SwitchView("board"); return true; }
+        if (ctrl && key == Keys.D5) { SwitchView("bases"); return true; }
         if (key == Keys.Escape && (HasActiveFilters() || !string.IsNullOrEmpty(_searchBox.Text)))
         {
             ResetAllFilters();
@@ -565,7 +618,7 @@ internal sealed class MainForm : Form
         _priorityFilter = "";
         _searchBox.ClearInput();
         UpdateFilterPills();
-        ReloadWorkspace(_currentNote?.FileName);
+        ReloadWorkspace(_currentNote is not null ? GetNoteKey(_currentNote) : null);
     }
 
     private void UpdateFilterPills()
@@ -590,7 +643,7 @@ internal sealed class MainForm : Form
         _priorityFilter = priority;
         if (search is not null) _searchBox.Text = search;
         UpdateFilterPills();
-        ReloadWorkspace(_currentNote?.FileName);
+        ReloadWorkspace(_currentNote is not null ? GetNoteKey(_currentNote) : null);
     }
 
     internal void ApplyTheme(NoreaPalette? explicitPalette = null)
@@ -652,6 +705,10 @@ internal sealed class MainForm : Form
 
         // Editor
         _editorView.BackColor = _palette.Bg;
+        _readOnlyBanner.FillColor = _palette.IsDark ? Color.FromArgb(66, 36, 20) : Color.FromArgb(255, 243, 224);
+        _readOnlyBanner.BorderColor = _palette.StatusAmber;
+        _lblReadOnlyWarning.BackColor = _readOnlyBanner.FillColor;
+        _lblReadOnlyWarning.ForeColor = _palette.IsDark ? Color.FromArgb(255, 222, 165) : Color.FromArgb(128, 72, 0);
         _editorHeaderCard.ApplyPalette(_palette);
         _titleBox.BackColor = _palette.CardBg;
         _titleBox.ForeColor = _palette.TextPrimary;
@@ -702,6 +759,9 @@ internal sealed class MainForm : Form
         _groupByCombo.ForeColor = _palette.TextPrimary;
         _boardColumns.BackColor = _palette.Bg;
         NoreaFluentChrome.ApplyDarkScrollbars(_boardColumns, _palette.IsDark);
+
+        // Bases
+        _basesView.ApplyPalette(_palette);
 
         // Status bar
         _statusBar.BackColor = _palette.HeaderBg;
@@ -763,6 +823,10 @@ internal sealed class MainForm : Form
             int colGap = S(12);
             int cw = Math.Max(S(360), _bodyHost.ClientSize.Width - outer * 2);
 
+            bool fullCanvasBases = _activeView == "bases";
+            _filterCard.Visible = !fullCanvasBases;
+            _sidebarCard.Visible = !fullCanvasBases;
+
             _filterCard.Bounds = new Rectangle(outer, outer, cw, S(42));
             LayoutFilterCard();
 
@@ -776,7 +840,10 @@ internal sealed class MainForm : Form
             _btnDeleteNote.Bounds = new Rectangle(S(10), ih - S(42), sideW - S(20), S(32));
             _notesList.Bounds = new Rectangle(S(6), S(38), sideW - S(12), Math.Max(S(60), _btnDeleteNote.Top - S(46)));
 
-            _viewHost.Bounds = new Rectangle(_sidebarCard.Right + colGap, top, Math.Max(S(300), cw - sideW - colGap), ih);
+            if (fullCanvasBases)
+                _viewHost.Bounds = new Rectangle(outer, outer, cw, Math.Max(S(240), _bodyHost.ClientSize.Height - outer * 2));
+            else
+                _viewHost.Bounds = new Rectangle(_sidebarCard.Right + colGap, top, Math.Max(S(300), cw - sideW - colGap), ih);
             LayoutViews();
         }
         finally
@@ -822,6 +889,7 @@ internal sealed class MainForm : Form
         _editorView.Bounds = new Rectangle(0, 0, vw, vh);
         _tableView.Bounds = new Rectangle(0, 0, vw, vh);
         _boardView.Bounds = new Rectangle(0, 0, vw, vh);
+        _basesView.Bounds = new Rectangle(0, 0, vw, vh);
 
         int gap = S(10);
 
@@ -852,14 +920,22 @@ internal sealed class MainForm : Form
         }
 
         // Editor
+        int edTop = 0;
+        if (_readOnlyBanner.Visible)
+        {
+            int bh = S(30);
+            _readOnlyBanner.Bounds = new Rectangle(0, 0, vw, bh);
+            _lblReadOnlyWarning.Bounds = new Rectangle(S(12), 0, Math.Max(S(80), vw - S(24)), bh);
+            edTop = bh + S(6);
+        }
         int eh = S(52);
-        _editorHeaderCard.Bounds = new Rectangle(0, 0, vw, eh);
+        _editorHeaderCard.Bounds = new Rectangle(0, edTop, vw, eh);
         _btnSave.Bounds = new Rectangle(vw - S(104), (eh - S(32)) / 2, S(92), S(32));
         _btnNotepad.Bounds = new Rectangle(_btnSave.Left - S(122), (eh - S(32)) / 2, S(114), S(32));
         _titleBox.Bounds = new Rectangle(S(14), (eh - _titleBox.PreferredHeight) / 2, Math.Max(S(120), _btnNotepad.Left - S(28)), _titleBox.PreferredHeight);
 
-        int propsH = S(194);
-        _propsCard.Bounds = new Rectangle(0, eh + gap, vw, propsH);
+        int propsH = S(186);
+        _propsCard.Bounds = new Rectangle(0, edTop + eh + gap, vw, propsH);
         _lblPropsTitle.Location = new Point(S(12), S(8));
         int addBarY = propsH - S(38);
         _propsGrid.Bounds = new Rectangle(S(8), S(28), vw - S(16), Math.Max(S(40), addBarY - S(34)));
@@ -902,14 +978,19 @@ internal sealed class MainForm : Form
             lane.Height = Math.Max(S(240), _boardColumns.ClientSize.Height - S(14));
     }
 
-    internal void SwitchView(string view)
+    internal bool SwitchView(string view)
     {
-        if (_dirty) SaveCurrentNote();
+        if (_activeView == "editor" && !string.Equals(view, "editor", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!CanLeaveCurrentNote("cambiare vista"))
+                return false;
+        }
         _activeView = view;
         _dashboardView.Visible = view == "dashboard";
         _editorView.Visible = view == "editor";
         _tableView.Visible = view == "table";
         _boardView.Visible = view == "board";
+        _basesView.Visible = view == "bases";
 
         foreach (var kv in _viewTabs)
         {
@@ -920,7 +1001,14 @@ internal sealed class MainForm : Form
         if (view == "dashboard") RenderDashboard();
         else if (view == "table") RenderAutoTable();
         else if (view == "board") RenderKanbanBoard();
+        else if (view == "bases")
+        {
+            _basesView.SetQuickSearch(_searchBox.Text);
+            _basesView.RefreshData();
+        }
+        LayoutChrome();
         UpdateStatus();
+        return true;
     }
 
     private static void ApplyDataGridScrollbars(DataGridView grid, bool isDark)
@@ -933,7 +1021,37 @@ internal sealed class MainForm : Form
         }
     }
 
-    private void ReloadWorkspace(string? keepFileName = null)
+    private static string GetNoteKey(MarkdownNote note) =>
+        !string.IsNullOrWhiteSpace(note.RelativePath) ? note.RelativePath.Replace('\\', '/') : note.FileName;
+
+    private static bool IsSameNote(MarkdownNote? a, MarkdownNote? b)
+    {
+        if (a is null || b is null) return false;
+        return string.Equals(Path.GetFullPath(a.FullPath), Path.GetFullPath(b.FullPath), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void RestoreNotesListSelection()
+    {
+        if (_currentNote is null) return;
+        _suppressListSelection = true;
+        try
+        {
+            for (int i = 0; i < _notesList.Items.Count; i++)
+            {
+                if (_notesList.Items[i] is NoteListItem item && IsSameNote(item.Note, _currentNote))
+                {
+                    _notesList.SelectedIndex = i;
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _suppressListSelection = false;
+        }
+    }
+
+    private void ReloadWorkspace(string? keepNoteKey = null)
     {
         _allNotes = _workspace.LoadAllNotes();
         var filtered = _workspace.LoadAllNotes(_searchBox.Text);
@@ -945,17 +1063,28 @@ internal sealed class MainForm : Form
 
         _notes = filtered;
 
-        _notesList.BeginUpdate();
-        _notesList.Items.Clear();
-        int selectIdx = -1;
-        for (int i = 0; i < _notes.Count; i++)
+        string? normalizedKeep = keepNoteKey?.Replace('\\', '/');
+        _suppressListSelection = true;
+        try
         {
-            _notesList.Items.Add(new NoteListItem(_notes[i]));
-            if (keepFileName != null && _notes[i].FileName.Equals(keepFileName, StringComparison.OrdinalIgnoreCase))
-                selectIdx = i;
+            _notesList.BeginUpdate();
+            _notesList.Items.Clear();
+            int selectIdx = -1;
+            for (int i = 0; i < _notes.Count; i++)
+            {
+                _notesList.Items.Add(new NoteListItem(_notes[i]));
+                if (normalizedKeep is not null &&
+                    (string.Equals(GetNoteKey(_notes[i]), normalizedKeep, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(_notes[i].FileName, normalizedKeep, StringComparison.OrdinalIgnoreCase)))
+                    selectIdx = i;
+            }
+            _notesList.EndUpdate();
+            if (selectIdx >= 0) _notesList.SelectedIndex = selectIdx;
         }
-        _notesList.EndUpdate();
-        if (selectIdx >= 0) _notesList.SelectedIndex = selectIdx;
+        finally
+        {
+            _suppressListSelection = false;
+        }
         _notesCountBadge.Invalidate();
 
         // Combo proprietà raggruppamento Kanban
@@ -978,6 +1107,11 @@ internal sealed class MainForm : Form
         if (_activeView == "dashboard") RenderDashboard();
         else if (_activeView == "table") RenderAutoTable();
         else if (_activeView == "board") RenderKanbanBoard();
+        else if (_activeView == "bases")
+        {
+            _basesView.SetQuickSearch(_searchBox.Text);
+            _basesView.RefreshData();
+        }
 
         UpdateStatus();
     }
@@ -1000,31 +1134,132 @@ internal sealed class MainForm : Form
     {
         if (_recentList.SelectedItem is NoteListItem item)
         {
-            SelectNote(item.Note);
-            SwitchView("editor");
+            if (SelectNote(item.Note))
+                SwitchView("editor");
         }
     }
 
-    internal void SelectNote(MarkdownNote note)
+    internal bool SelectNote(MarkdownNote note)
     {
-        if (_dirty && _currentNote != null && !_currentNote.FileName.Equals(note.FileName, StringComparison.OrdinalIgnoreCase))
-            SaveCurrentNote();
+        if (_dirty && _currentNote is not null && !IsSameNote(_currentNote, note))
+        {
+            if (!CanLeaveCurrentNote("cambiare nota"))
+                return false;
+        }
 
+        ForceLoadNoteIntoEditor(note);
+        return true;
+    }
+
+    private void ForceLoadNoteIntoEditor(MarkdownNote note)
+    {
         _currentNote = note;
         _loadingNote = true;
         _dirty = false;
+        _hasUnresolvedConflict = false;
+        _autosaveTimer.Stop();
         try
         {
             _titleBox.Text = note.Title;
             _bodyEditor.Text = note.Body.Replace("\r\n", "\n").Replace("\n", "\r\n");
+
+            bool readOnly = note.IsReadOnlyDueToFormat;
+            _readOnlyBanner.Visible = readOnly;
+            _lblReadOnlyWarning.Text = readOnly ? $"🔒 Sola lettura: {note.FormatWarning ?? "formato YAML non modificabile senza perdita."}" : "";
+            _titleBox.ReadOnly = readOnly;
+            _bodyEditor.ReadOnly = readOnly;
+            _propsGrid.ReadOnly = readOnly;
+            _btnSave.Enabled = !readOnly;
+            _btnAddProp.Enabled = !readOnly;
+            _btnDelProp.Enabled = !readOnly;
+            LayoutViews();
+
             BindPropertiesGrid();
-            UpdateStatus();
+            RestoreNotesListSelection();
+            UpdateStatus(readOnly ? $"Sola lettura: {GetNoteKey(note)}" : null);
             _statusBar.Invalidate();
         }
         finally
         {
             _loadingNote = false;
         }
+    }
+
+    internal bool CanLeaveCurrentNote(string actionDescription)
+    {
+        if (!_dirty || _currentNote is null || _currentNote.IsReadOnlyDueToFormat)
+            return true;
+
+        _autosaveTimer.Stop();
+        if (!_hasUnresolvedConflict)
+        {
+            if (SaveCurrentNote())
+                return true;
+        }
+
+        string noteKey = GetNoteKey(_currentNote);
+        UnsavedNavigationChoice choice = UnsavedChangesOverride is not null
+            ? UnsavedChangesOverride(noteKey)
+            : PromptUnsavedNavigation(noteKey, actionDescription);
+
+        switch (choice)
+        {
+            case UnsavedNavigationChoice.SaveAndContinue:
+                return SaveCurrentNote();
+
+            case UnsavedNavigationChoice.DiscardAndContinue:
+                _dirty = false;
+                _hasUnresolvedConflict = false;
+                _statusBar.Invalidate();
+                return true;
+
+            default:
+                UpdateStatus($"Operazione annullata per proteggere le modifiche locali su '{noteKey}'.");
+                return false;
+        }
+    }
+
+    private UnsavedNavigationChoice PromptUnsavedNavigation(string noteKey, string actionDescription)
+    {
+        var dr = MessageBox.Show(
+            this,
+            $"Ci sono modifiche non salvate (o in conflitto) su \"{noteKey}\".\n\n" +
+            $"Prima di {actionDescription}:\n" +
+            "• Sì = riprova a salvare / risolvi conflitto\n" +
+            "• No = scarta esplicitamente le modifiche locali\n" +
+            "• Annulla = resta sulla nota corrente",
+            "Modifiche non salvate",
+            MessageBoxButtons.YesNoCancel,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button3);
+
+        return dr switch
+        {
+            DialogResult.Yes => UnsavedNavigationChoice.SaveAndContinue,
+            DialogResult.No => UnsavedNavigationChoice.DiscardAndContinue,
+            _ => UnsavedNavigationChoice.Cancel
+        };
+    }
+
+    private ConflictResolutionChoice PromptConflictResolution(ExternalNoteChangedException ex)
+    {
+        var dr = MessageBox.Show(
+            this,
+            $"{ex.Message}\n\n" +
+            "• Sì = ricarica la versione su disco (scarta modifiche locali)\n" +
+            "• No = salva le modifiche locali come nuova copia separata\n" +
+            "• Annulla = mantieni il testo locale nell'editor",
+            "Conflitto di modifica esterna",
+            MessageBoxButtons.YesNoCancel,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button3);
+
+        return dr switch
+        {
+            DialogResult.Yes => ConflictResolutionChoice.ReloadFromDisk,
+            DialogResult.No => ConflictResolutionChoice.SaveAsCopy,
+            _ => ConflictResolutionChoice.KeepInEditor
+        };
     }
 
     private void BindPropertiesGrid()
@@ -1083,50 +1318,145 @@ internal sealed class MainForm : Form
         UpdateStatus("Modifiche non salvate");
     }
 
-    internal void SaveCurrentNote()
+    internal bool SaveCurrentNote()
     {
-        if (_currentNote == null) return;
-        var saved = _workspace.CreateOrUpdateNote(_titleBox.Text, _bodyEditor.Text, _currentNote.Properties, _currentNote.FileName);
-        _currentNote = saved;
-        _dirty = false;
-        _autosaveTimer.Stop();
-        _statusBar.Invalidate();
-        ReloadWorkspace(saved.FileName);
-        UpdateStatus($"Salvato: {saved.FileName}");
+        if (_currentNote == null) return false;
+        if (_currentNote.IsReadOnlyDueToFormat)
+        {
+            UpdateStatus($"Salvataggio bloccato (sola lettura): {_currentNote.FormatWarning}");
+            return false;
+        }
+
+        string noteKey = GetNoteKey(_currentNote);
+        try
+        {
+            var saved = _workspace.CreateOrUpdateNote(
+                _titleBox.Text,
+                _bodyEditor.Text,
+                _currentNote.Properties,
+                noteKey,
+                expectedSnapshot: _currentNote.DiskSnapshot,
+                writeMode: AtomicWriteMode.UpdateExistingOnly);
+            _currentNote = saved;
+            _dirty = false;
+            _hasUnresolvedConflict = false;
+            _autosaveTimer.Stop();
+            _statusBar.Invalidate();
+            ReloadWorkspace(GetNoteKey(saved));
+            UpdateStatus($"Salvato: {GetNoteKey(saved)}");
+            return true;
+        }
+        catch (ExternalNoteChangedException ex)
+        {
+            _autosaveTimer.Stop();
+            _dirty = true;
+            _hasUnresolvedConflict = true;
+            _statusBar.Invalidate();
+            UpdateStatus($"Conflitto rilevato: {ex.Message}");
+
+            var choice = ConflictResolutionOverride is not null
+                ? ConflictResolutionOverride(ex)
+                : PromptConflictResolution(ex);
+
+            if (choice == ConflictResolutionChoice.ReloadFromDisk)
+            {
+                if (!File.Exists(_currentNote.FullPath))
+                {
+                    UpdateStatus($"File '{noteKey}' non più presente su disco: testo mantenuto in editor.");
+                    return false;
+                }
+                var reloaded = _workspace.ReadNoteFromFile(_currentNote.FullPath);
+                if (reloaded is not null)
+                {
+                    ForceLoadNoteIntoEditor(reloaded);
+                    ReloadWorkspace(GetNoteKey(reloaded));
+                    return true;
+                }
+                return false;
+            }
+
+            if (choice == ConflictResolutionChoice.SaveAsCopy)
+            {
+                string folder = Path.GetDirectoryName(noteKey)?.Replace('\\', '/') ?? "";
+                string stem = Path.GetFileNameWithoutExtension(noteKey);
+                string stamp = DateTime.Now.ToString("yyyyMMddHHmmss");
+                string copyRel = string.IsNullOrEmpty(folder)
+                    ? $"{stem}-copia-{stamp}.md"
+                    : $"{folder}/{stem}-copia-{stamp}.md";
+                var savedCopy = _workspace.CreateOrUpdateNote(
+                    _titleBox.Text,
+                    _bodyEditor.Text,
+                    _currentNote.Properties,
+                    copyRel,
+                    writeMode: AtomicWriteMode.CreateNewOnly);
+                ForceLoadNoteIntoEditor(savedCopy);
+                ReloadWorkspace(GetNoteKey(savedCopy));
+                UpdateStatus($"Salvata copia separata: {GetNoteKey(savedCopy)}");
+                return true;
+            }
+
+            // KeepInEditor: preserva esplicitamente _dirty e _hasUnresolvedConflict.
+            UpdateStatus($"Conflitto irrisolto su '{noteKey}': testo locale mantenuto nell'editor.");
+            return false;
+        }
+        catch (ReadOnlyNoteException ex)
+        {
+            _autosaveTimer.Stop();
+            UpdateStatus($"Scrittura bloccata: {ex.Message}");
+            if (ConflictResolutionOverride is null)
+                MessageBox.Show(this, ex.Message, "Nota in sola lettura", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _autosaveTimer.Stop();
+            UpdateStatus($"Errore salvataggio: {ex.Message}");
+            return false;
+        }
     }
 
     private void CreateNewNote()
     {
+        if (!CanLeaveCurrentNote("creare una nuova nota")) return;
         string? title = QuickPromptDialog.Show(this, "Nuova nota Markdown", "Titolo della nota (.md):", _palette, "Nuova nota");
         if (string.IsNullOrWhiteSpace(title)) return;
 
-        var created = _workspace.CreateOrUpdateNote(
-            title,
-            $"# {title.Trim()}\n\n",
-            new Dictionary<string, string> { ["status"] = "Da fare", ["priority"] = "Media" });
-        ReloadWorkspace(created.FileName);
-        SelectNote(created);
-        SwitchView("editor");
-        _bodyEditor.Focus();
+        try
+        {
+            var created = _workspace.CreateOrUpdateNote(
+                title,
+                $"# {title.Trim()}\n\n",
+                new Dictionary<string, string> { ["status"] = "Da fare", ["priority"] = "Media" },
+                writeMode: AtomicWriteMode.CreateNewOnly);
+            ReloadWorkspace(GetNoteKey(created));
+            ForceLoadNoteIntoEditor(created);
+            SwitchView("editor");
+            _bodyEditor.Focus();
+        }
+        catch (ExternalNoteChangedException ex)
+        {
+            MessageBox.Show(this, ex.Message, "Nota già esistente", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     internal bool DeleteCurrentNote()
     {
         if (_currentNote == null) return false;
-        string fileName = _currentNote.FileName;
+        string noteKey = GetNoteKey(_currentNote);
         bool confirmed = ConfirmDeleteOverride is not null
-            ? ConfirmDeleteOverride(fileName)
+            ? ConfirmDeleteOverride(noteKey)
             : MessageBox.Show(this,
-                $"Eliminare definitivamente il file \"{fileName}\"?\n(Suggerimento: puoi creare prima un Checkpoint Git.)",
+                $"Eliminare definitivamente il file \"{noteKey}\"?\n(Suggerimento: puoi creare prima un Checkpoint Git.)",
                 "Elimina nota", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
 
         if (!confirmed) return false;
 
-        _workspace.DeleteNote(fileName, allowHumanDelete: true);
+        _workspace.DeleteNote(noteKey, allowHumanDelete: true);
         _currentNote = null;
         _dirty = false;
+        _hasUnresolvedConflict = false;
         ReloadWorkspace();
-        if (_notes.Count > 0) SelectNote(_notes[0]);
+        if (_notes.Count > 0) ForceLoadNoteIntoEditor(_notes[0]);
         else
         {
             _loadingNote = true;
@@ -1135,19 +1465,19 @@ internal sealed class MainForm : Form
             _propsGrid.Rows.Clear();
             _loadingNote = false;
         }
-        UpdateStatus($"Eliminato: {fileName}");
+        UpdateStatus($"Eliminato: {noteKey}");
         return true;
     }
 
-    internal bool MoveNoteToLane(string fileName, string groupByProperty, string targetLane)
+    internal bool MoveNoteToLane(string fileNameOrRelative, string groupByProperty, string targetLane)
     {
-        if (string.IsNullOrWhiteSpace(fileName) || string.IsNullOrWhiteSpace(groupByProperty) || string.IsNullOrWhiteSpace(targetLane))
+        if (string.IsNullOrWhiteSpace(fileNameOrRelative) || string.IsNullOrWhiteSpace(groupByProperty) || string.IsNullOrWhiteSpace(targetLane))
             return false;
-        var updated = _workspace.SetNoteProperty(fileName, groupByProperty, targetLane.Trim());
+        var updated = _workspace.SetNoteProperty(fileNameOrRelative, groupByProperty, targetLane.Trim());
         if (updated is null) return false;
-        if (_currentNote is not null && _currentNote.FileName.Equals(updated.FileName, StringComparison.OrdinalIgnoreCase))
+        if (IsSameNote(_currentNote, updated))
             _currentNote = updated;
-        ReloadWorkspace(updated.FileName);
+        ReloadWorkspace(GetNoteKey(updated));
         UpdateStatus($"Spostato '{updated.Title}' in '{targetLane.Trim()}'");
         return true;
     }
@@ -1290,14 +1620,14 @@ internal sealed class MainForm : Form
                     foreach (string targetLane in laneNames.Where(l => !l.Equals(lane, StringComparison.OrdinalIgnoreCase)))
                     {
                         string dest = targetLane;
-                        menu.Items.Add($"Sposta in: {dest}", null, (_, _) => MoveNoteToLane(note.FileName, groupBy, dest));
+                        menu.Items.Add($"Sposta in: {dest}", null, (_, _) => MoveNoteToLane(GetNoteKey(note), groupBy, dest));
                     }
                     menu.Items.Add(new ToolStripSeparator());
                     menu.Items.Add("Nuova colonna...", null, (_, _) =>
                     {
                         string? customLane = QuickPromptDialog.Show(this, "Nuova colonna Kanban", $"Nuovo valore per '{groupBy}':", _palette);
                         if (!string.IsNullOrWhiteSpace(customLane))
-                            MoveNoteToLane(note.FileName, groupBy, customLane.Trim());
+                            MoveNoteToLane(GetNoteKey(note), groupBy, customLane.Trim());
                     });
                     NoreaFluentChrome.ApplyMenuTheme(menu, _palette);
                     menu.Show(btnMove, new Point(0, btnMove.Height));
@@ -1305,8 +1635,8 @@ internal sealed class MainForm : Form
 
                 void OpenCard(object? s, EventArgs ev)
                 {
-                    SelectNote(note);
-                    SwitchView("editor");
+                    if (SelectNote(note))
+                        SwitchView("editor");
                 }
                 card.Click += OpenCard;
                 titleLbl.Click += OpenCard;
@@ -1366,13 +1696,13 @@ internal sealed class MainForm : Form
 
     private void OpenGitCheckpoints()
     {
-        if (_dirty) SaveCurrentNote();
+        if (!CanLeaveCurrentNote("aprire i checkpoint Git")) return;
         using var dlg = new GitCheckpointsDialog(_workspace.WorkspaceDir, _palette);
         dlg.ShowDialog(this);
         if (dlg.WorkspaceChanged)
         {
             ReloadWorkspace();
-            if (_notes.Count > 0) SelectNote(_notes[0]);
+            if (_notes.Count > 0) ForceLoadNoteIntoEditor(_notes[0]);
         }
     }
 
@@ -1407,8 +1737,11 @@ internal sealed class MainForm : Form
 
     private void UpdateStatus(string? msg = null)
     {
+        int noteCount = _activeView == "bases" && _basesView.LastQueryResult is not null
+            ? _basesView.LastQueryResult.TotalSourceCount
+            : _notes.Count;
         _statusLabel.Text = msg ?? (_currentNote != null ? $"{_currentNote.FileName} — {_activeView.ToUpperInvariant()}" : "Pronto");
-        _statusRightLabel.Text = $"Note .md: {_notes.Count} · {_workspace.WorkspaceDir}";
+        _statusRightLabel.Text = $"Note .md: {noteCount} · {_workspace.WorkspaceDir}";
     }
 
     internal void RunExportPreview(string outDir)
@@ -1438,6 +1771,54 @@ internal sealed class MainForm : Form
         LayoutChrome();
         RenderDashboard();
         NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_dashboard_dark.png"));
+    }
+
+    internal void RunExportBasesPreview(string outDir, DateOnly? referenceDate = null)
+    {
+        Directory.CreateDirectory(outDir);
+        var today = referenceDate ?? new DateOnly(2027, 1, 15);
+        _basesView.SetReferenceDateForPreview(today);
+
+        // Assicura che la Base dimostrativa Progetti IT sia selezionata.
+        var progettiBase = BaseTemplates.CreateProgettiItBase();
+        _basesView.SelectBase(progettiBase);
+        SwitchView("bases");
+
+        // 1. Tabella Progetti IT (KPIs + tabella configurabile) — Dark & Light
+        _basesView.SelectViewByType(BaseViewType.Table);
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_progetti_table_dark.png"));
+
+        ApplyTheme(NoreaStyles.Light);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_progetti_table_light.png"));
+
+        // 2. Kanban per stato con proprietà sulle card — Dark & Light
+        _basesView.SelectViewByType(BaseViewType.Kanban);
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_kanban_dark.png"));
+
+        ApplyTheme(NoreaStyles.Light);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_kanban_light.png"));
+
+        // 3. Calendario scadenze e viste salvate — Dark & Light
+        _basesView.SelectViewByType(BaseViewType.Calendar);
+        ApplyTheme(NoreaStyles.Dark);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_calendar_dark.png"));
+
+        ApplyTheme(NoreaStyles.Light);
+        LayoutChrome();
+        Application.DoEvents();
+        NoreaFluentChrome.CaptureWindowPng(this, Path.Combine(outDir, "settlerea_bases_calendar_light.png"));
     }
 
     protected override void Dispose(bool disposing)
