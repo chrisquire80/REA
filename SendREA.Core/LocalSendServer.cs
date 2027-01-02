@@ -46,6 +46,7 @@ public sealed class LocalSendServer : IAsyncDisposable
     private volatile bool _isStopping;
 
     internal Action<string, string>? BeforePromoteForTest { get; set; }
+    internal Action<string, string>? SessionReapedForTest { get; set; }
     internal Func<string, DateTimeOffset>? ClockForTest { get; set; }
 
     public bool IsRunning => _app is not null;
@@ -197,25 +198,28 @@ public sealed class LocalSendServer : IAsyncDisposable
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
+                (string SessionId, string Reason)? reaped;
                 await _sessionLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    ReapExpiredSessionLocked();
+                    reaped = ReapExpiredSessionLocked();
                 }
                 finally
                 {
                     _sessionLock.Release();
                 }
+                if (reaped is not null)
+                    SessionReapedForTest?.Invoke(reaped.Value.SessionId, reaped.Value.Reason);
             }
         }
         catch (OperationCanceledException) { }
     }
 
-    private void ReapExpiredSessionLocked()
+    private (string SessionId, string Reason)? ReapExpiredSessionLocked()
     {
         var cur = _currentSession;
         if (cur is null)
-            return;
+            return null;
 
         var now = UtcNow;
         string? reason = null;
@@ -233,12 +237,13 @@ public sealed class LocalSendServer : IAsyncDisposable
         }
 
         if (reason is null)
-            return;
+            return null;
 
         _currentSession = null;
         cur.MarkTimedOutAndClosed();
         cur.DisposeIfIdleLocked();
         _log.Info($"Sessione {cur.SessionId[..8]} rimossa automaticamente: {reason}");
+        return (cur.SessionId, reason);
     }
 
     private Task HandleInfoAsync(HttpContext ctx)
@@ -462,10 +467,11 @@ public sealed class LocalSendServer : IAsyncDisposable
             isPendingDecision: true);
 
         CancellationTokenSource decisionCts;
+        (string SessionId, string Reason)? reapedPrep = null;
         await _sessionLock.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
         try
         {
-            ReapExpiredSessionLocked();
+            reapedPrep = ReapExpiredSessionLocked();
             if (_isStopping)
             {
                 pending.MarkCancelledAndClosed();
@@ -489,6 +495,8 @@ public sealed class LocalSendServer : IAsyncDisposable
         {
             _sessionLock.Release();
         }
+        if (reapedPrep is not null)
+            SessionReapedForTest?.Invoke(reapedPrep.Value.SessionId, reapedPrep.Value.Reason);
 
         try
         {
@@ -749,10 +757,11 @@ public sealed class LocalSendServer : IAsyncDisposable
         AuthorizedReceiveRoot? acceptedRoot;
         CancellationTokenSource? linkedCts = null;
 
+        (string SessionId, string Reason)? reapedUpload = null;
         await _sessionLock.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
         try
         {
-            ReapExpiredSessionLocked();
+            reapedUpload = ReapExpiredSessionLocked();
             session = _currentSession;
             if (_isStopping || session is null || session.IsPendingDecision || session.IsCancelled || session.IsClosed ||
                 !string.Equals(session.SessionId, sessionId, StringComparison.Ordinal) ||
@@ -799,6 +808,8 @@ public sealed class LocalSendServer : IAsyncDisposable
         {
             _sessionLock.Release();
         }
+        if (reapedUpload is not null)
+            SessionReapedForTest?.Invoke(reapedUpload.Value.SessionId, reapedUpload.Value.Reason);
 
         var ct = linkedCts.Token;
         var fileDto = slot.Dto;

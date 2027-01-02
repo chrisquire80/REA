@@ -173,14 +173,19 @@ public sealed class SendReaHardeningTests : IDisposable
     [Fact]
     public async Task IdleSessionAndPendingConfirmation_ExpireAutomaticallyWithoutAnotherUpload()
     {
+        var baseNow = new DateTimeOffset(2027, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        long offsetTicks = 0;
+
         var (sender1, _) = CreateNode("S1");
         var (sender2, _) = CreateNode("S2");
         var (receiver, _) = CreateNode("R_ttl", cfg =>
         {
-            cfg.SessionIdleTimeout = TimeSpan.FromMilliseconds(220);
-            cfg.PendingDecisionTimeout = TimeSpan.FromMilliseconds(220);
+            cfg.SessionIdleTimeout = TimeSpan.FromSeconds(10);
+            cfg.PendingDecisionTimeout = TimeSpan.FromSeconds(10);
             cfg.ReaperInterval = TimeSpan.FromMilliseconds(50);
         });
+        receiver.Server.ClockForTest = _ => baseNow.AddTicks(Interlocked.Read(ref offsetTicks));
+
         await using var _s1 = sender1;
         await using var _s2 = sender2;
         await using var _r = receiver;
@@ -208,23 +213,39 @@ public sealed class SendReaHardeningTests : IDisposable
             new StringContent(JsonSerializer.Serialize(prepReq), Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.OK, resp1.StatusCode);
 
-        // Subito dopo, Sender2 è bloccato con 409.
+        // A clock fermo (t=0), Sender2 è deterministicamente bloccato con 409.
         var busy = await sender2.SendTextAsync(IPAddress.Loopback, receiver.BoundPort, "R_ttl", "subito");
         Assert.False(busy.Success);
         Assert.Equal(409, busy.HttpStatusCode);
 
-        // Dopo TTL + reaper (senza alcun upload!), Sender2 viene accettato.
-        await Task.Delay(500);
+        // Avanzando il clock virtuale oltre SessionIdleTimeout, il reaper reale libera lo slot senza alcun upload.
+        var idleReaped = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.Server.SessionReapedForTest = (_, reason) => idleReaped.TrySetResult(reason);
+        Interlocked.Add(ref offsetTicks, TimeSpan.FromSeconds(15).Ticks);
+        await idleReaped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        receiver.Server.SessionReapedForTest = null;
+
         var okAfterTtl = await sender2.SendTextAsync(IPAddress.Loopback, receiver.BoundPort, "R_ttl", "dopo_ttl");
         Assert.True(okAfterTtl.Success, okAfterTtl.ErrorMessage);
 
-        // 2. Anche un'attesa conferma bloccata scade automaticamente (408) e libera lo slot.
+        // 2. Anche un'attesa conferma bloccata scade deterministicamente (408) e libera lo slot.
+        var decisionEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         receiver.Server.OnIncomingTransferAsync = async (_, ct) =>
         {
-            await Task.Delay(TimeSpan.FromSeconds(10), ct);
+            decisionEntered.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(30), ct);
             return IncomingTransferDecision.Decline;
         };
-        var timedOut = await sender1.SendTextAsync(IPAddress.Loopback, receiver.BoundPort, "R_ttl", "pendente");
+        var pendingReaped = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.Server.SessionReapedForTest = (_, reason) => pendingReaped.TrySetResult(reason);
+
+        var timedOutTask = sender1.SendTextAsync(IPAddress.Loopback, receiver.BoundPort, "R_ttl", "pendente");
+        await decisionEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Interlocked.Add(ref offsetTicks, TimeSpan.FromSeconds(15).Ticks);
+        await pendingReaped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        receiver.Server.SessionReapedForTest = null;
+
+        var timedOut = await timedOutTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.False(timedOut.Success);
         Assert.Equal(408, timedOut.HttpStatusCode);
 
@@ -459,11 +480,18 @@ public sealed class SendReaHardeningTests : IDisposable
         await using var _s = sender;
         await using var _r = receiver;
 
-        var uploadStarted = new ManualResetEventSlim(false);
+        using var uploadAtGate = new ManualResetEventSlim(false);
+        using var releasePromote = new ManualResetEventSlim(false);
+        var receiverUploadDone = new TaskCompletionSource<TransferItemStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.Server.HistoryAdded += entry =>
+        {
+            if (entry.ItemName == "durante_offline.bin")
+                receiverUploadDone.TrySetResult(entry.Status);
+        };
         receiver.Server.BeforePromoteForTest = (_, _) =>
         {
-            uploadStarted.Set();
-            Thread.Sleep(400);
+            uploadAtGate.Set();
+            releasePromote.Wait(TimeSpan.FromSeconds(10));
         };
 
         await sender.StartAsync(IPAddress.Loopback, 0);
@@ -472,11 +500,22 @@ public sealed class SendReaHardeningTests : IDisposable
         string src = Path.Combine(_tempDir, "durante_offline.bin");
         File.WriteAllBytes(src, Encoding.UTF8.GetBytes("test_offline_cancel"));
 
-        var sendTask = sender.SendFilesAsync(IPAddress.Loopback, receiver.BoundPort, "R_off", [src]);
-        Assert.True(uploadStarted.Wait(5000));
+        SendSessionResult res;
+        try
+        {
+            var sendTask = sender.SendFilesAsync(IPAddress.Loopback, receiver.BoundPort, "R_off", [src]);
+            Assert.True(uploadAtGate.Wait(TimeSpan.FromSeconds(10)));
 
-        await sender.StopAsync();
-        var res = await sendTask;
+            await sender.StopAsync();
+            res = await sendTask.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            releasePromote.Set();
+        }
+
+        var recvStatus = await receiverUploadDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(TransferItemStatus.Cancelled, recvStatus);
         Assert.False(res.Success);
         Assert.DoesNotContain(res.Items, i => i.Status == TransferItemStatus.Completed);
         Assert.False(File.Exists(Path.Combine(recvDir, "durante_offline.bin")));
