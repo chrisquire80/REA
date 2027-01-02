@@ -64,6 +64,7 @@ public sealed class SendSettings
     public int MaxPinAttemptsPerMinute { get; set; } = 5;
     public int MaxDiscoveredPeers { get; set; } = 64;
     public int MaxConcurrentRegistrations { get; set; } = 4;
+    public int MaxRegistrationQueueSize { get; set; } = 16;
     public TimeSpan TokenTtl { get; set; } = TimeSpan.FromMinutes(10);
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public TimeSpan PrepareUploadTimeout { get; set; } = TimeSpan.FromSeconds(70);

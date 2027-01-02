@@ -1,23 +1,32 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Threading.Channels;
 
 namespace SendREA;
 
 /// <summary>
 /// Nodo locale SendREA che coordina identità mTLS, trust store di sessione, policy LAN unica,
-/// ciclo di vita/shutdown reale, server Kestrel, client HTTPS e discovery UDP multicast.
-/// Parte sempre OFFLINE.
+/// coda limitata per le registrazioni, ciclo di vita/shutdown reale, server Kestrel, client HTTPS
+/// e discovery UDP multicast. Parte sempre OFFLINE.
 /// </summary>
 public sealed class SendReaNode : IAsyncDisposable
 {
     private readonly ConcurrentDictionary<string, DiscoveredPeer> _peers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _queuedOrActiveRegistrations = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<SessionHistoryEntry> _history = new();
     private readonly ConcurrentDictionary<Task, byte> _trackedTasks = new();
-    private readonly SemaphoreSlim _regLimiter;
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
     private CancellationTokenSource? _nodeCts;
+    private Channel<DiscoveredPeer>? _regChannel;
     private LanScopePolicy? _activeLanPolicy;
+    private volatile bool _acceptingWork;
+    private int _droppedRegistrationCount;
+
+    internal int DroppedRegistrationCount => Volatile.Read(ref _droppedRegistrationCount);
+    internal int ActiveTrackedTaskCount => _trackedTasks.Count;
+    internal Func<DiscoveredPeer, CancellationToken, Task>? RegisterPeerOverrideForTest { get; set; }
+    internal void InjectDiscoveryAnnouncementForTest(DiscoveredPeer peer, bool shouldReply) => HandleDiscoveryAnnouncement(peer, shouldReply);
 
     public SendIdentity Identity { get; }
     public PeerTrustStore TrustStore { get; } = new();
@@ -27,7 +36,7 @@ public sealed class SendReaNode : IAsyncDisposable
     public LocalSendClient Client { get; }
     public UdpMulticastDiscovery Discovery { get; }
 
-    public bool IsOnline => Server.IsRunning;
+    public bool IsOnline => _acceptingWork && Server.IsRunning;
     public int BoundPort => Server.BoundPort;
     public IPAddress? BoundIp => Server.BoundIp;
     public LanScopePolicy? ActiveLanPolicy => _activeLanPolicy;
@@ -41,12 +50,11 @@ public sealed class SendReaNode : IAsyncDisposable
     {
         Identity = identity;
         Settings = settings;
-        _regLimiter = new SemaphoreSlim(Math.Max(1, settings.MaxConcurrentRegistrations));
 
         Server = new LocalSendServer(identity, TrustStore, settings, Log);
         Client = new LocalSendClient(identity, TrustStore, settings, Log)
         {
-            RequireOnlineGuard = () => IsOnline
+            RequireOnlineGuard = () => _acceptingWork && Server.IsRunning
         };
         Discovery = new UdpMulticastDiscovery(identity, settings, Log);
 
@@ -58,17 +66,7 @@ public sealed class SendReaNode : IAsyncDisposable
         Client.ItemProgress += p => ProgressChanged?.Invoke(p);
         Client.HistoryAdded += AddHistory;
 
-        Discovery.PeerAnnounced += (peer, shouldReply) =>
-        {
-            var policy = _activeLanPolicy;
-            if (policy is null || !policy.IsPeerAllowed(peer.Address))
-                return;
-
-            UpsertPeer(peer);
-            var cts = _nodeCts;
-            if (shouldReply && Server.IsRunning && cts is not null && !cts.IsCancellationRequested)
-                TrackBackgroundTask(RegisterDiscoveredPeerAsync(peer, cts.Token));
-        };
+        Discovery.PeerAnnounced += HandleDiscoveryAnnouncement;
     }
 
     public IReadOnlyList<DiscoveredPeer> GetPeers() =>
@@ -86,9 +84,20 @@ public sealed class SendReaNode : IAsyncDisposable
 
             var lanPolicy = NetworkInterfaceHelper.ResolveLanScope(bindIp, Settings.AllowLoopbackForTests, subnetMaskOverride);
             var nodeCts = new CancellationTokenSource();
+            int queueCapacity = Math.Max(1, Settings.MaxRegistrationQueueSize);
+            int workerCount = Math.Max(1, Settings.MaxConcurrentRegistrations);
+            var regChannel = Channel.CreateBounded<DiscoveredPeer>(new BoundedChannelOptions(queueCapacity)
+            {
+                // Con TryWrite non bloccante, Wait fa restituire false a coda piena (nessun drop silenzioso né leak di chiavi).
+                FullMode = BoundedChannelFullMode.Wait,
+                SingleReader = false,
+                SingleWriter = false
+            });
 
             _activeLanPolicy = lanPolicy;
             _nodeCts = nodeCts;
+            _regChannel = regChannel;
+            _droppedRegistrationCount = 0;
             Client.LanPolicy = lanPolicy;
             Client.NodeLifetimeToken = nodeCts.Token;
 
@@ -96,6 +105,15 @@ public sealed class SendReaNode : IAsyncDisposable
             {
                 int targetPort = httpPortOverride ?? Settings.Port;
                 await Server.StartAsync(bindIp, targetPort, subnetMaskOverride, ct).ConfigureAwait(false);
+
+                for (int i = 0; i < workerCount; i++)
+                {
+                    var workerTask = Task.Run(() => RegistrationWorkerLoopAsync(regChannel.Reader, nodeCts.Token));
+                    TrackBackgroundTask(workerTask);
+                }
+
+                // Accetta nuovo lavoro solo dopo l'avvio effettivo del server e del pool limitato.
+                _acceptingWork = true;
 
                 if (Settings.EnableUdpDiscovery)
                 {
@@ -124,6 +142,10 @@ public sealed class SendReaNode : IAsyncDisposable
 
     public async Task StopAsync(CancellationToken ct = default)
     {
+        // Blocca nuovi invii e registrazioni fin dall'inizio dello Stop, prima del lock o dello shutdown listener.
+        _acceptingWork = false;
+        _regChannel?.Writer.TryComplete();
+
         await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -137,6 +159,11 @@ public sealed class SendReaNode : IAsyncDisposable
 
     private async Task StopCoreAsync(CancellationToken ct)
     {
+        _acceptingWork = false;
+
+        var regChannel = Interlocked.Exchange(ref _regChannel, null);
+        regChannel?.Writer.TryComplete();
+
         var nodeCts = Interlocked.Exchange(ref _nodeCts, null);
         if (nodeCts is not null)
         {
@@ -162,6 +189,7 @@ public sealed class SendReaNode : IAsyncDisposable
 
         bool clientDone = await Client.WaitForInFlightAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
 
+        _queuedOrActiveRegistrations.Clear();
         _activeLanPolicy = null;
         Client.LanPolicy = null;
         Client.NodeLifetimeToken = CancellationToken.None;
@@ -179,8 +207,8 @@ public sealed class SendReaNode : IAsyncDisposable
         string? expectedFingerprint = null,
         CancellationToken ct = default)
     {
-        if (!IsOnline)
-            return Task.FromResult(new SendSessionResult(false, false, 0, null, "SendREA è Offline: attiva il nodo sulla LAN selezionata prima di inviare.", []));
+        if (!_acceptingWork || !Server.IsRunning)
+            return Task.FromResult(new SendSessionResult(false, false, 0, null, "SendREA è Offline o in arresto: impossibile avviare nuovi invii.", []));
 
         var task = Client.SendFilesAsync(targetIp, port, BoundPort, peerAlias, filePaths, pin, expectedFingerprint, ct);
         TrackBackgroundTask(task);
@@ -196,8 +224,8 @@ public sealed class SendReaNode : IAsyncDisposable
         string? expectedFingerprint = null,
         CancellationToken ct = default)
     {
-        if (!IsOnline)
-            return Task.FromResult(new SendSessionResult(false, false, 0, null, "SendREA è Offline: attiva il nodo sulla LAN selezionata prima di inviare.", []));
+        if (!_acceptingWork || !Server.IsRunning)
+            return Task.FromResult(new SendSessionResult(false, false, 0, null, "SendREA è Offline o in arresto: impossibile avviare nuovi invii.", []));
 
         var task = Client.SendTextAsync(targetIp, port, BoundPort, peerAlias, text, pin, expectedFingerprint, ct);
         TrackBackgroundTask(task);
@@ -228,6 +256,87 @@ public sealed class SendReaNode : IAsyncDisposable
     public void AddOrUpdateSyntheticPeerForPreview(DiscoveredPeer peer) => UpsertPeer(peer);
     public void AddSyntheticHistoryForPreview(SessionHistoryEntry entry) => AddHistory(entry);
 
+    private void HandleDiscoveryAnnouncement(DiscoveredPeer peer, bool shouldReply)
+    {
+        if (!_acceptingWork)
+            return;
+
+        var policy = _activeLanPolicy;
+        if (policy is null || !policy.IsPeerAllowed(peer.Address))
+            return;
+
+        UpsertPeer(peer);
+        if (!shouldReply || !_acceptingWork)
+            return;
+
+        // Coalescing per endpoint: non accoda duplicati già presenti o in corso.
+        if (!_queuedOrActiveRegistrations.TryAdd(peer.EndpointKey, 0))
+            return;
+
+        var ch = _regChannel;
+        if (ch is null || !ch.Writer.TryWrite(peer))
+        {
+            _queuedOrActiveRegistrations.TryRemove(peer.EndpointKey, out _);
+            Interlocked.Increment(ref _droppedRegistrationCount);
+        }
+    }
+
+    private async Task RegistrationWorkerLoopAsync(ChannelReader<DiscoveredPeer> reader, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var peer in reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                try
+                {
+                    if (!_acceptingWork || ct.IsCancellationRequested)
+                        continue;
+
+                    var overrideHandler = RegisterPeerOverrideForTest;
+                    if (overrideHandler is not null)
+                    {
+                        await overrideHandler(peer, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (!Server.IsRunning)
+                        continue;
+
+                    var (ok, reg, verifiedFp, _) = await Client.RegisterAsync(peer.Address, peer.Port, Server.BoundPort, ct: ct).ConfigureAwait(false);
+                    if (!_acceptingWork || ct.IsCancellationRequested)
+                        continue;
+
+                    if (ok && reg is not null && !string.IsNullOrEmpty(verifiedFp))
+                    {
+                        var trust = TrustStore.Evaluate(peer.EndpointKey, verifiedFp);
+                        UpsertPeer(peer with
+                        {
+                            Alias = string.IsNullOrWhiteSpace(reg.Alias) ? peer.Alias : reg.Alias,
+                            VerifiedFingerprint = verifiedFp,
+                            TrustState = trust,
+                            LastSeenUtc = DateTime.UtcNow,
+                            DiscoverySource = "udp+mtls"
+                        });
+                    }
+                    else if (_acceptingWork && Discovery.IsRunning)
+                    {
+                        await Discovery.SendAnnouncementAsync(announce: false).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch { }
+                finally
+                {
+                    _queuedOrActiveRegistrations.TryRemove(peer.EndpointKey, out _);
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
     private LanScopePolicy ResolveEffectivePeerPolicy()
     {
         if (_activeLanPolicy is not null)
@@ -243,46 +352,6 @@ public sealed class SendReaNode : IAsyncDisposable
             return new LanScopePolicy(IPAddress.Loopback, IPAddress.Parse("255.0.0.0"), LoopbackOnly: true);
 
         throw new InvalidOperationException("Seleziona e attiva prima un'interfaccia LAN privata.");
-    }
-
-    private async Task RegisterDiscoveredPeerAsync(DiscoveredPeer peer, CancellationToken ct)
-    {
-        bool acquired = false;
-        try
-        {
-            await _regLimiter.WaitAsync(ct).ConfigureAwait(false);
-            acquired = true;
-            if (!Server.IsRunning || ct.IsCancellationRequested)
-                return;
-
-            var (ok, reg, verifiedFp, _) = await Client.RegisterAsync(peer.Address, peer.Port, Server.BoundPort, ct: ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested)
-                return;
-
-            if (ok && reg is not null && !string.IsNullOrEmpty(verifiedFp))
-            {
-                var trust = TrustStore.Evaluate(peer.EndpointKey, verifiedFp);
-                UpsertPeer(peer with
-                {
-                    Alias = string.IsNullOrWhiteSpace(reg.Alias) ? peer.Alias : reg.Alias,
-                    VerifiedFingerprint = verifiedFp,
-                    TrustState = trust,
-                    LastSeenUtc = DateTime.UtcNow,
-                    DiscoverySource = "udp+mtls"
-                });
-            }
-            else if (Discovery.IsRunning)
-            {
-                await Discovery.SendAnnouncementAsync(announce: false).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException) { }
-        catch { }
-        finally
-        {
-            if (acquired)
-                _regLimiter.Release();
-        }
     }
 
     private void TrackBackgroundTask(Task task)
@@ -339,7 +408,6 @@ public sealed class SendReaNode : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await StopAsync().ConfigureAwait(false);
-        _regLimiter.Dispose();
         _lifecycleLock.Dispose();
         Identity.Dispose();
     }

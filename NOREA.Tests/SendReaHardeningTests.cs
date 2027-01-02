@@ -743,6 +743,152 @@ public sealed class SendReaHardeningTests : IDisposable
         probe.Stop();
     }
 
+    [Fact]
+    public async Task AnnouncementBurstWithBlockedRegistrations_BoundsQueueAndTasks_AndStopBlocksNewWorkImmediately()
+    {
+        var (node, _) = CreateNode("N_burst", cfg =>
+        {
+            cfg.MaxConcurrentRegistrations = 2;
+            cfg.MaxRegistrationQueueSize = 4;
+            cfg.EnableUdpDiscovery = false;
+        });
+        await using var _n = node;
+
+        int active = 0;
+        int peak = 0;
+        var workersSaturated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        node.RegisterPeerOverrideForTest = async (_, ct) =>
+        {
+            int cur = Interlocked.Increment(ref active);
+            int prevPeak;
+            while (cur > (prevPeak = Volatile.Read(ref peak)))
+                Interlocked.CompareExchange(ref peak, cur, prevPeak);
+
+            if (cur >= 2)
+                workersSaturated.TrySetResult();
+
+            try
+            {
+                await releaseGate.Task.WaitAsync(ct);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref active);
+            }
+        };
+
+        await node.StartAsync(IPAddress.Loopback, 0);
+
+        // Raffica di 60 annunci distinti + 20 duplicati con registrazioni bloccate.
+        for (int i = 0; i < 60; i++)
+        {
+            var peer = new DiscoveredPeer(
+                EndpointKey: $"127.0.0.1:{41001 + i}",
+                Alias: $"Peer_{i}",
+                DeviceModel: "Test",
+                DeviceType: "mobile",
+                Address: IPAddress.Loopback,
+                Port: 41001 + i,
+                ClaimedFingerprint: "",
+                VerifiedFingerprint: null,
+                TrustState: PeerTrustState.Untrusted,
+                LastSeenUtc: DateTime.UtcNow,
+                DiscoverySource: "udp-multicast");
+            node.InjectDiscoveryAnnouncementForTest(peer, shouldReply: true);
+        }
+        var dupPeer = new DiscoveredPeer(
+            EndpointKey: "127.0.0.1:41001",
+            Alias: "Peer_0_dup",
+            DeviceModel: "Test",
+            DeviceType: "mobile",
+            Address: IPAddress.Loopback,
+            Port: 41001,
+            ClaimedFingerprint: "",
+            VerifiedFingerprint: null,
+            TrustState: PeerTrustState.Untrusted,
+            LastSeenUtc: DateTime.UtcNow,
+            DiscoverySource: "udp-multicast");
+        for (int i = 0; i < 20; i++)
+            node.InjectDiscoveryAnnouncementForTest(dupPeer, shouldReply: true);
+
+        await workersSaturated.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(50);
+
+        Assert.True(Volatile.Read(ref peak) <= 2, $"Concorrenza oltre limite: {peak}");
+        Assert.True(node.DroppedRegistrationCount > 0, "Gli annunci eccedenti la coda limitata devono essere scartati.");
+        Assert.True(node.ActiveTrackedTaskCount <= 2, $"Task tracciati non limitati: {node.ActiveTrackedTaskCount}");
+
+        // Avvio Stop mentre le registrazioni sono bloccate: nuovi invii/annunci rifiutati subito.
+        var stopTask = node.StopAsync();
+        var rejectedSend = await node.SendTextAsync(IPAddress.Loopback, 41999, "Late", "non_inviare");
+        Assert.False(rejectedSend.Success);
+        Assert.Contains("Offline", rejectedSend.ErrorMessage ?? "", StringComparison.OrdinalIgnoreCase);
+
+        int droppedBefore = node.DroppedRegistrationCount;
+        node.InjectDiscoveryAnnouncementForTest(dupPeer with { EndpointKey = "127.0.0.1:42000", Port = 42000 }, shouldReply: true);
+        Assert.Equal(droppedBefore, node.DroppedRegistrationCount); // Scartato all'ingresso prima della coda.
+
+        releaseGate.TrySetResult();
+        await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(node.IsOnline);
+    }
+
+    [Fact]
+    public async Task NonCooperativeConfirmationHandler_EnforcesTimeout_IgnoresLateTrust_AndStartsNewSession()
+    {
+        var (sender1, _) = CreateNode("S_noncoop_1");
+        var (sender2, _) = CreateNode("S_noncoop_2");
+        var (receiver, _) = CreateNode("R_noncoop", cfg =>
+        {
+            cfg.PendingDecisionTimeout = TimeSpan.FromMilliseconds(200);
+            cfg.ReaperInterval = TimeSpan.FromMilliseconds(50);
+        });
+        await using var _s1 = sender1;
+        await using var _s2 = sender2;
+        await using var _r = receiver;
+
+        await sender1.StartAsync(IPAddress.Loopback, 0);
+        await sender2.StartAsync(IPAddress.Loopback, 0);
+        await receiver.StartAsync(IPAddress.Loopback, 0);
+
+        var lateDecisionTcs = new TaskCompletionSource<IncomingTransferDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
+        IReadOnlySet<string>? capturedIds = null;
+        receiver.Server.OnIncomingTransferAsync = (req, _) =>
+        {
+            // Handler volutamente non cooperativo: ignora il CancellationToken.
+            capturedIds = req.Files.Select(f => f.Id).ToHashSet(StringComparer.Ordinal);
+            return lateDecisionTcs.Task;
+        };
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var timedOut = await sender1.SendTextAsync(IPAddress.Loopback, receiver.BoundPort, "R_noncoop", "messaggio_tardivo");
+        sw.Stop();
+
+        Assert.False(timedOut.Success);
+        Assert.Equal(408, timedOut.HttpStatusCode);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"Il timeout non ha sbloccato l'attesa: {sw.Elapsed}");
+        Assert.NotNull(capturedIds);
+
+        // Completa la decisione tardiva con TrustPeerForSession = true: deve essere completamente ignorata.
+        lateDecisionTcs.TrySetResult(new IncomingTransferDecision(true, capturedIds!, TrustPeerForSession: true));
+        await Task.Delay(120);
+
+        Assert.Equal(
+            PeerTrustState.Untrusted,
+            receiver.TrustStore.Evaluate($"{IPAddress.Loopback}:{sender1.BoundPort}", sender1.Identity.Fingerprint));
+        Assert.Empty(receiver.GetHistory());
+
+        // Una nuova sessione successiva deve ripartire normalmente.
+        receiver.Server.OnIncomingTransferAsync = (req, _) =>
+            Task.FromResult(new IncomingTransferDecision(true, req.Files.Select(f => f.Id).ToHashSet(StringComparer.Ordinal)));
+
+        var okNext = await sender2.SendTextAsync(IPAddress.Loopback, receiver.BoundPort, "R_noncoop", "nuova_sessione_ok");
+        Assert.True(okNext.Success, okNext.ErrorMessage);
+        Assert.Equal(204, okNext.HttpStatusCode);
+    }
+
     private sealed class StalledPushContent(string partialJson) : HttpContent
     {
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)

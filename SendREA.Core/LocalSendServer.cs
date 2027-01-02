@@ -511,7 +511,28 @@ public sealed class LocalSendServer : IAsyncDisposable
                 return;
             }
 
-            IncomingTransferDecision decision = await OnIncomingTransferAsync(reqModel, decisionCts.Token).ConfigureAwait(false);
+            // Impone il timeout anche se l'handler non osserva il CancellationToken.
+            Task<IncomingTransferDecision> decisionTask = OnIncomingTransferAsync(reqModel, decisionCts.Token);
+            _ = decisionTask.ContinueWith(
+                t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            IncomingTransferDecision decision = await decisionTask.WaitAsync(decisionCts.Token).ConfigureAwait(false);
+
+            // Ignora qualsiasi decisione arrivata in micro-race dopo scadenza/annullamento (incluso il trust).
+            if (pending.IsCancelled || pending.IsTimedOut || decisionCts.IsCancellationRequested || ctx.RequestAborted.IsCancellationRequested)
+            {
+                await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
+                if (!ctx.Response.HasStarted)
+                {
+                    bool timedOut = pending.IsTimedOut || (!ctx.RequestAborted.IsCancellationRequested && !pending.IsCancelled);
+                    int code = timedOut ? StatusCodes.Status408RequestTimeout : StatusCodes.Status403Forbidden;
+                    await WriteStatusAsync(ctx, code, timedOut ? "Confirmation timeout" : "Cancelled by sender").ConfigureAwait(false);
+                }
+                return;
+            }
+
             if (!decision.Accepted)
             {
                 await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
@@ -533,17 +554,6 @@ public sealed class LocalSendServer : IAsyncDisposable
                 return;
             }
 
-            if (decision.TrustPeerForSession)
-            {
-                try { _trustStore.AuthorizePeer(endpointKey, actualFp, pending.SenderAlias); }
-                catch
-                {
-                    await ClearSessionIfMatchAsync(sessionId).ConfigureAwait(false);
-                    await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Certificate fingerprint changed").ConfigureAwait(false);
-                    return;
-                }
-            }
-
             // HTTP 204 riservato esclusivamente ai messaggi testuali inline realmente accettati per intero.
             if (accepted.All(IsValidInlineTextDto))
             {
@@ -557,11 +567,30 @@ public sealed class LocalSendServer : IAsyncDisposable
                 await _sessionLock.WaitAsync().ConfigureAwait(false);
                 try
                 {
-                    if (_isStopping || _currentSession?.SessionId != sessionId || pending.IsCancelled)
+                    if (_isStopping || _currentSession?.SessionId != sessionId ||
+                        pending.IsCancelled || pending.IsTimedOut ||
+                        decisionCts.IsCancellationRequested || ctx.RequestAborted.IsCancellationRequested)
                     {
-                        await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Cancelled by sender").ConfigureAwait(false);
+                        bool timedOut = pending.IsTimedOut || (!ctx.RequestAborted.IsCancellationRequested && !pending.IsCancelled);
+                        await WriteStatusAsync(ctx, timedOut ? StatusCodes.Status408RequestTimeout : StatusCodes.Status403Forbidden,
+                            timedOut ? "Confirmation timeout" : "Cancelled by sender").ConfigureAwait(false);
                         return;
                     }
+
+                    // Applica il trust solo dopo aver confermato che la sessione è ancora valida.
+                    if (decision.TrustPeerForSession)
+                    {
+                        try { _trustStore.AuthorizePeer(endpointKey, actualFp, pending.SenderAlias); }
+                        catch
+                        {
+                            _currentSession = null;
+                            pending.MarkCancelledAndClosed();
+                            pending.DisposeIfIdleLocked();
+                            await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Certificate fingerprint changed").ConfigureAwait(false);
+                            return;
+                        }
+                    }
+
                     _currentSession = null;
                     pending.MarkClosed();
                     pending.DisposeIfIdleLocked();
@@ -621,7 +650,9 @@ public sealed class LocalSendServer : IAsyncDisposable
             await _sessionLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (_isStopping || _currentSession?.SessionId != sessionId || pending.IsCancelled || ctx.RequestAborted.IsCancellationRequested)
+                if (_isStopping || _currentSession?.SessionId != sessionId ||
+                    pending.IsCancelled || pending.IsTimedOut ||
+                    decisionCts.IsCancellationRequested || ctx.RequestAborted.IsCancellationRequested)
                 {
                     if (_currentSession?.SessionId == sessionId)
                     {
@@ -629,8 +660,24 @@ public sealed class LocalSendServer : IAsyncDisposable
                         pending.MarkCancelledAndClosed();
                         pending.DisposeIfIdleLocked();
                     }
-                    await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Cancelled by sender").ConfigureAwait(false);
+                    bool timedOut = pending.IsTimedOut || (!ctx.RequestAborted.IsCancellationRequested && !pending.IsCancelled);
+                    await WriteStatusAsync(ctx, timedOut ? StatusCodes.Status408RequestTimeout : StatusCodes.Status403Forbidden,
+                        timedOut ? "Confirmation timeout" : "Cancelled by sender").ConfigureAwait(false);
                     return;
+                }
+
+                // Applica il trust solo dopo aver confermato che la sessione è ancora valida.
+                if (decision.TrustPeerForSession)
+                {
+                    try { _trustStore.AuthorizePeer(endpointKey, actualFp, pending.SenderAlias); }
+                    catch
+                    {
+                        _currentSession = null;
+                        pending.MarkCancelledAndClosed();
+                        pending.DisposeIfIdleLocked();
+                        await WriteStatusAsync(ctx, StatusCodes.Status403Forbidden, "Certificate fingerprint changed").ConfigureAwait(false);
+                        return;
+                    }
                 }
 
                 var activatedAt = UtcNow;
