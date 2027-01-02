@@ -27,11 +27,14 @@ Scelta tecnica adottata: **SQLite FTS5** tramite **`Microsoft.Data.Sqlite` `10.0
 - **Default invariato**: la modalità iniziale resta **Nome** (`Alt+1` Nome / `Alt+2` Contenuto). `ContentIndexedRoots` è **vuoto di default** (`ContentIndexingEnabled = false`); nessuna indicizzazione automatica del profilo utente o di altre unità.
 - **Formati iniziali (pilota leggero)**: solo **`.txt`** e **`.md`** (decodifica UTF-8/UTF-16/BOM). **PDF e Office (DOCX/XLSX/PPTX)** sono rinviati alla Fase 2 dopo la revisione del pilota.
 - **Indice separato**: database SQLite WAL `content-index.db` (override `EVERYTHINGREA_CONTENT_INDEX_PATH`), separato dalla cache dei nomi `index.json`. `ClearIndex()` svuota l'indice (`DELETE` + `VACUUM`) senza mai toccare i documenti originali.
-- **Accesso in sola lettura**: apertura dei documenti con `FileAccess.Read` e `FileShare.ReadWrite | FileShare.Delete`; nessuna alterazione di contenuto, metadati o timestamp.
+- **Accesso in sola lettura con perimetro effettivo**: `ContentPathFilter` valida l'intera catena degli antenati della root contro reparse point/junction (`HasReparsePointInChain`), risolve il percorso finale con `GetFinalPathNameByHandleW` (gestendo i nomi brevi 8.3 tramite `GetLongPathNameW`) e apre i file con `FILE_FLAG_OPEN_REPARSE_POINT` verificando l'handle effettivo sia per l'indicizzazione sia per l'anteprima (`TryOpenVerifiedReadStream`).
+- **Revoca del consenso immediata (`EnforceScope` / `ClearIndex`)**: rimuovendo una o tutte le cartelle (anche in modalità **Nome** o alla riapertura) il servizio avanza l'`epoch`, ferma tutti i watcher, annulla eventuali lavori in corso/in pausa, elimina i contenuti revocati dal DB ed esegue `PRAGMA wal_checkpoint(TRUNCATE)` e `VACUUM`.
+- **Ricerca solo nel corpo**: in modalità Contenuto `BuildSafeFtsQuery` limita FTS5 a `body : (...)` con `bm25(content_fts, 0.0, 1.0)`; le parole presenti esclusivamente nel nome restano separate nella modalità **Nome**.
+- **Anteprima coerente con codifica e dimensione**: decodifica UTF-8/UTF-16/UTF-32 con BOM (`DecodeTextPreservingUnicode`) e finestra di anteprima centrata sulla prima corrispondenza anche oltre i 64 KB (`BuildPreviewFromStream`).
 - **Aggiornamento incrementale robusto**: verifica combinata di **dimensione, timestamp UTC e hash SHA-256**, così da rilevare modifiche esterne anche a **parità di lunghezza in byte e di timestamp**.
-- **Limiti configurabili**:
+- **Limiti configurabili e aggiornamenti live unificati**:
   - `ContentMaxFileBytes` (default **2 MB**): file più grandi vengono saltati (e rimossi se precedentemente indicizzati), con conteggio esplicito nella barra di stato.
-  - `ContentMaxIndexBytes` (default **256 MB**): applicato sia durante la scansione a batch sia durante gli aggiornamenti live (`ApplySingleFileUpdate`), marcando l'indice come incompleto invece di sforare il disco.
+  - `ContentMaxIndexBytes` (default **256 MB**): applicato in modo proattivo prima di scrivere su batch e RAM in scansione, `ApplySingleFileUpdate` e riconciliazione di sottocartella (`ReconcileDirectorySubtreeAsync`), con `wal_checkpoint` periodico. I file già indicizzati che diventano bloccati vengono rimossi (nessun estratto obsoleto mostrato come attuale) e lo stato incompleto/di errore viene persistito in `content_meta` anche dopo riapertura.
 - **Filtro unificato (`ContentPathFilter`)**: condiviso fra scansione ricorsiva e `FileSystemWatcher`; applica cartelle escluse, visibilità nascosti/sistema, estensioni ammesse, blocco di **junction/symlink/reparse point** e tracciamento dell'identità NTFS `(VolumeSerialNumber, FileIndex)` contro cicli di directory.
 - **Riconciliazione e stato incompleto**: supporto pausa/riprendi/annulla, rimozione di file/cartelle eliminate o rinominate, riconciliazione del sottoalbero dopo `Error` (buffer overflow watcher). Qualsiasi risultato parziale (annullamento, file bloccati, limite spazio disco) è esplicitamente marcato (`IsIncomplete = true`, `IncompleteReason`).
 - **Query sicura**: `BuildSafeFtsQuery` costruisce query FTS5 parametrizzate supportando frasi esatte tra virgolette e token alfanumerici senza permettere injection di operatori FTS.
@@ -47,8 +50,12 @@ Scelta tecnica adottata: **SQLite FTS5** tramite **`Microsoft.Data.Sqlite` `10.0
 
 Tutti i test usano **esclusivamente dati sintetici** in cartelle temporanee e variabili d'ambiente isolate (`EVERYTHINGREA_SETTINGS_PATH`, `EVERYTHINGREA_CACHE_PATH`, `EVERYTHINGREA_CONTENT_INDEX_PATH`):
 
-- `NOREA.Tests`: **303 / 303 superati** (0 falliti, 0 ignorati), compresi:
+- `NOREA.Tests`: **307 / 307 superati** (0 falliti, 0 ignorati), compresi:
   - Default sicuri (`ContentIndexedRoots` vuoto, indice separato dalla cache nomi).
+  - Revoca consenso parziale/totale, `ClearIndex()` durante job in pausa, arresto watcher e riapertura con zero risultati revocati (anche revoca in modalità **Nome** via `ApplyUpdatedSettingsAsync`).
+  - Blocco junction nell'antenato della root, sostituzione mid-scan di sottocartella con junction esterna e blocco anteprima fuori perimetro (`TryOpenVerifiedReadStream`).
+  - Limiti e aggiornamenti live: sottocartella grande oltre `ContentMaxIndexBytes`, file già indicizzato poi bloccato (nessun estratto obsoleto), pausa + `ClearIndex()` durante riconciliazione e persistenza di `IsIncomplete` dopo riapertura.
+  - Ricerca realmente solo nel corpo (parola solo nel nome → 0 risultati), accenti italiani (`città`/`perché`/`attività`), UTF-16 LE BOM e anteprima a finestra per file > 64 KB (sia Core sia UI `MainForm`).
   - Frase presente solo nel corpo, accenti italiani (`città`/`perché`/`attività`), omonimi, filtri per cartella e tipo, zero alterazioni SHA-256/mtime dei documenti originali.
   - Modifica esterna a parità di lunghezza e timestamp rilevata tramite SHA-256.
   - File bloccato, file oltre limite e raggiungimento limite spazio disco indice con segnalazione `IsIncomplete = true`.

@@ -203,7 +203,7 @@ public sealed class MainForm : Form
         NoreaPalette? initialPalette = null)
     {
         _settings = settingsOverride ?? EverythingSettings.Load();
-        _contentIndexService = new ContentIndexService();
+        _contentIndexService = new ContentIndexService(initialSettings: _settings);
         _autoIndexOnShow = autoIndexOnShow;
         _basePalette = initialPalette ?? NoreaStyles.CurrentPalette;
         _palette = NoreaFluentChrome.ResolvePalette(_basePalette, HighContrastOverride);
@@ -1495,7 +1495,7 @@ public sealed class MainForm : Form
                     using var fs = new FileStream(entry.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                     byte[] buffer = new byte[Math.Min(MaxPreviewTextBytes, (int)Math.Min(fs.Length, MaxPreviewTextBytes))];
                     int read = fs.Read(buffer, 0, buffer.Length);
-                    _previewText.Text = Encoding.UTF8.GetString(buffer, 0, read).Replace("\n", "\r\n").Replace("\r\r\n", "\r\n");
+                    _previewText.Text = ContentIndexService.DecodeTextPreservingUnicode(buffer.AsSpan(0, read)).Replace("\n", "\r\n").Replace("\r\r\n", "\r\n");
                     ResetPreviewTextStyle();
                 }
             }
@@ -1523,15 +1523,32 @@ public sealed class MainForm : Form
 
     private void RenderHighlightedContentPreview(string fullPath, IReadOnlyList<string> terms)
     {
-        const int maxLoadBytes = 64 * 1024;
-        string fullText;
-        using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        var filter = new ContentPathFilter(_settings);
+        FileStream? fs;
+        string? skipReason;
+        try
         {
-            byte[] buf = new byte[Math.Min(maxLoadBytes, (int)Math.Min(fs.Length, maxLoadBytes))];
-            int read = fs.Read(buf, 0, buf.Length);
-            fullText = Encoding.UTF8.GetString(buf, 0, read).Replace("\r\n", "\n").Replace("\r", "\n");
+            if (!filter.TryOpenVerifiedReadStream(fullPath, out fs, out skipReason) || fs is null)
+            {
+                _previewText.Text = $"Anteprima bloccata: percorso fuori dal perimetro autorizzato o collegamento/junction non consentito ({skipReason ?? "non autorizzato"}).";
+                ResetPreviewTextStyle();
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _previewText.Text = $"Impossibile leggere l'anteprima (file bloccato o accesso negato): {ex.Message}";
+            ResetPreviewTextStyle();
+            return;
         }
 
+        ContentPreviewSlice slice;
+        using (fs)
+        {
+            slice = ContentIndexService.BuildPreviewFromStream(fs, _settings.ContentMaxFileBytes, terms);
+        }
+
+        string fullText = slice.Text;
         _previewText.Text = fullText;
         ResetPreviewTextStyle();
 
@@ -1576,7 +1593,8 @@ public sealed class MainForm : Form
             const string marker = "\nCorrispondenze evidenziate:";
             int existing = _previewMeta.Text.IndexOf(marker, StringComparison.Ordinal);
             string baseMeta = existing >= 0 ? _previewMeta.Text[..existing] : _previewMeta.Text;
-            _previewMeta.Text = $"{baseMeta}{marker} {totalHits}";
+            string windowNote = slice.IsWindowed ? $" (finestra su {slice.TotalDocumentChars:N0} caratteri)" : "";
+            _previewMeta.Text = $"{baseMeta}{marker} {totalHits}{windowNote}";
         }
     }
 
@@ -1758,14 +1776,50 @@ public sealed class MainForm : Form
             _settings.ContentIndexingEnabled = _settings.ContentIndexedRoots.Count > 0;
             _settings.ContentMaxFileBytes = (long)numMaxFile.Value * 1024L * 1024L;
             _settings.ContentMaxIndexBytes = (long)numMaxIdx.Value * 1024L * 1024L;
-            _settings.Save();
+            await ApplyUpdatedSettingsAsync(_settings);
+        }
+    }
 
-            SyncContentFilterCombos();
-            UpdateRootsSummary();
+    internal async Task ApplyUpdatedSettingsAsync(EverythingSettings updatedSettings)
+    {
+        _settings.IndexedRoots = EverythingSettings.NormalizeRoots(updatedSettings.IndexedRoots);
+        _settings.ExcludedFolderNames = updatedSettings.ExcludedFolderNames?.ToList() ?? [];
+        _settings.WatchFileSystem = updatedSettings.WatchFileSystem;
+        _settings.IncludeHidden = updatedSettings.IncludeHidden;
+        _settings.ContentIndexedRoots = EverythingSettings.NormalizeRoots(updatedSettings.ContentIndexedRoots);
+        _settings.ContentIndexingEnabled = _settings.ContentIndexedRoots.Count > 0;
+        _settings.ContentExtensions = EverythingSettings.NormalizeExtensions(updatedSettings.ContentExtensions);
+        _settings.ContentMaxFileBytes = updatedSettings.ContentMaxFileBytes;
+        _settings.ContentMaxIndexBytes = updatedSettings.ContentMaxIndexBytes;
+        _settings.Save();
+
+        // Applica immediatamente il nuovo perimetro di consenso (anche se ci troviamo in modalità Nome).
+        _contentIndexService.EnforceScope(_settings);
+        if (_settings.ContentIndexedRoots.Count == 0)
+        {
+            _contentResults = [];
             if (_searchMode == SearchMode.Content)
+            {
+                _results = [];
+                _selectedContentResult = null;
+                _listView.VirtualListSize = 0;
+                InvalidateItemCache();
+                UpdatePreview(null);
+            }
+        }
+
+        SyncContentFilterCombos();
+        UpdateRootsSummary();
+        if (_searchMode == SearchMode.Content)
+        {
+            if (_settings.ContentIndexedRoots.Count > 0)
                 await RebuildContentIndexAsync();
             else
-                await RebuildIndexAsync();
+                UpdateContentStatusText(_contentIndexService.CurrentStatus);
+        }
+        else
+        {
+            await RebuildIndexAsync();
         }
     }
 

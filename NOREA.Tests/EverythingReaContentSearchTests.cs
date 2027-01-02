@@ -131,28 +131,30 @@ public sealed class EverythingReaContentSearchTests : IDisposable
         Assert.All(phraseHits, h => Assert.Contains("consegna rapida", h.Snippet, StringComparison.OrdinalIgnoreCase));
 
         // Accenti italiani (remove_diacritics 2).
-        Assert.Contains(svc.Search("citta"), h => h.Entry.FullPath == pA);
-        Assert.Contains(svc.Search("perche"), h => h.Entry.FullPath == pA);
+        Assert.Contains(svc.Search("citta"), h => Path.GetFileName(h.Entry.FullPath) == "contratto.txt" && h.Entry.Directory.EndsWith("Alpha", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(svc.Search("perche"), h => Path.GetFileName(h.Entry.FullPath) == "contratto.txt" && h.Entry.Directory.EndsWith("Alpha", StringComparison.OrdinalIgnoreCase));
         Assert.Equal(2, svc.Search("attivita").Count);
 
-        // Omonimi distinti + filtro cartella.
-        var onlyA = svc.Search("contratto", new ContentSearchOptions(FolderFilter: dirA));
-        Assert.Single(onlyA);
-        Assert.Equal(pA, onlyA[0].Entry.FullPath);
+        // Parola presente SOLO nel nome del file -> zero risultati in modalità Contenuto.
+        Assert.Empty(svc.Search("contratto"));
+        Assert.Empty(svc.Search("contratto", new ContentSearchOptions(FolderFilter: dirA)));
+
+        // Omonimi distinti tramite corpo + filtro cartella.
         var accordoHits = svc.Search("accordo", new ContentSearchOptions(FolderFilter: dirA));
         Assert.Single(accordoHits);
-        Assert.Equal(pA, accordoHits[0].Entry.FullPath);
+        Assert.Equal("Alpha", Path.GetFileName(accordoHits[0].Entry.Directory));
         Assert.Empty(svc.Search("accordo", new ContentSearchOptions(FolderFilter: dirB)));
+
         var alphaHits = svc.Search("\"consegna rapida\"", new ContentSearchOptions(FolderFilter: dirA));
         Assert.Equal(2, alphaHits.Count);
         var betaHits = svc.Search("recesso", new ContentSearchOptions(FolderFilter: dirB));
         Assert.Single(betaHits);
-        Assert.Equal(pB, betaHits[0].Entry.FullPath);
+        Assert.Equal("Beta", Path.GetFileName(betaHits[0].Entry.Directory));
 
         // Filtro per tipo (.md vs .txt).
         var onlyMd = svc.Search("\"consegna rapida\"", new ContentSearchOptions(ExtensionFilter: ".md"));
         Assert.Single(onlyMd);
-        Assert.Equal(pMd, onlyMd[0].Entry.FullPath);
+        Assert.Equal("verbale.md", onlyMd[0].Entry.Name);
 
         // Zero alterazioni ai documenti originali.
         Assert.Equal(shaA, Sha256Hex(pA));
@@ -187,7 +189,6 @@ public sealed class EverythingReaContentSearchTests : IDisposable
         Assert.Single(svc.Search("alpha"));
         Assert.Empty(svc.Search("omega"));
 
-        // Modifica esterna mantenendo identica lunghezza in byte e identico timestamp.
         File.WriteAllText(p, v2, new UTF8Encoding(false));
         File.SetLastWriteTimeUtc(p, fixedMtime);
 
@@ -233,7 +234,6 @@ public sealed class EverythingReaContentSearchTests : IDisposable
             Assert.Empty(svc.Search("token_grande"));
         }
 
-        // Verifica limite spazio disco indice (ContentMaxIndexBytes).
         string diskDocs = Path.Combine(_tempDir, "disklimit");
         Directory.CreateDirectory(diskDocs);
         string payload = new string('a', 1500) + " parola_disco ";
@@ -246,7 +246,7 @@ public sealed class EverythingReaContentSearchTests : IDisposable
             IndexedRoots = [diskDocs],
             ContentIndexedRoots = [diskDocs],
             ContentMaxFileBytes = 1024 * 1024,
-            ContentMaxIndexBytes = 64 * 1024, // 64 KB minimo -> si fermerà dopo il primo batch!
+            ContentMaxIndexBytes = 64 * 1024,
             WatchFileSystem = false
         };
 
@@ -295,7 +295,6 @@ public sealed class EverythingReaContentSearchTests : IDisposable
             Assert.Empty(svc.Search("segreto_escluso"));
             Assert.Empty(svc.Search("segreto_esterno_junction"));
 
-            // Rinomina file + eliminazione cartella -> simula perdita eventi watcher (overflow).
             string fRenamed = Path.Combine(docs, "rinominato.txt");
             File.Move(f1, fRenamed);
             Directory.Delete(sub, recursive: true);
@@ -304,14 +303,13 @@ public sealed class EverythingReaContentSearchTests : IDisposable
 
             await svc.SimulateWatcherOverflowAsync(settings);
             var reconciled = svc.CurrentStatus;
-            Assert.False(reconciled.IsIncomplete);
+            Assert.False(reconciled.IsIncomplete, $"Unexpected incomplete status: {reconciled.State} | locked={reconciled.SkippedLocked} | limit={reconciled.SkippedLimitReached} | reason={reconciled.IncompleteReason} | err={reconciled.ErrorMessage}");
             Assert.Equal(2, reconciled.IndexedFiles);
             Assert.Single(svc.Search("recuperato"));
             var hitRenamed = svc.Search("\"frase unica iniziale\"");
             Assert.Single(hitRenamed);
-            Assert.Equal(fRenamed, hitRenamed[0].Entry.FullPath);
+            Assert.Equal("rinominato.txt", hitRenamed[0].Entry.Name);
 
-            // Verifica sentinella esterna mai letta né alterata.
             Assert.Equal(outSha, Sha256Hex(fOut));
         }
         finally
@@ -341,7 +339,6 @@ public sealed class EverythingReaContentSearchTests : IDisposable
             WatchFileSystem = false
         };
 
-        // Indicizzazione + chiusura + riapertura su stessa DB path.
         using (var svc1 = new ContentIndexService(DbPath))
         {
             var st = await svc1.RebuildOrUpdateAsync(settings);
@@ -353,7 +350,6 @@ public sealed class EverythingReaContentSearchTests : IDisposable
             Assert.Equal(1, svc2.CurrentStatus.IndexedFiles);
             Assert.Single(svc2.Search("fts5"));
 
-            // Svuota indice senza toccare il file originale.
             svc2.ClearIndex();
             Assert.Equal(0, svc2.CurrentStatus.IndexedFiles);
             Assert.Empty(svc2.Search("fts5"));
@@ -361,7 +357,6 @@ public sealed class EverythingReaContentSearchTests : IDisposable
             Assert.Equal(sha, Sha256Hex(p));
         }
 
-        // Annullamento esplicito -> stato Cancelled + IsIncomplete = true.
         using (var svc3 = new ContentIndexService(DbPath))
         using (var preCancelled = new CancellationTokenSource())
         {
@@ -369,6 +364,369 @@ public sealed class EverythingReaContentSearchTests : IDisposable
             var stCancel = await svc3.RebuildOrUpdateAsync(settings, ct: preCancelled.Token);
             Assert.Equal(ContentIndexState.Cancelled, stCancel.State);
             Assert.True(stCancel.IsIncomplete);
+        }
+    }
+
+    [Fact]
+    public async Task Point1_ConsentRevocation_ClearIndex_AndReopen_NeverReturnRevokedEntries()
+    {
+        string rootA = Path.Combine(_tempDir, "consent_A");
+        string rootB = Path.Combine(_tempDir, "consent_B");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+
+        string fileA = Path.Combine(rootA, "doc_a.txt");
+        string fileB = Path.Combine(rootB, "doc_b.txt");
+        File.WriteAllText(fileA, "contenuto segreto alfa univoco_alfa");
+        File.WriteAllText(fileB, "contenuto segreto beta univoco_beta");
+
+        var settingsAB = new EverythingSettings
+        {
+            IndexedRoots = [rootA, rootB],
+            ContentIndexedRoots = [rootA, rootB],
+            ContentIndexingEnabled = true,
+            WatchFileSystem = true
+        };
+
+        using (var svc = new ContentIndexService(DbPath))
+        {
+            var st = await svc.RebuildOrUpdateAsync(settingsAB);
+            Assert.Equal(2, st.IndexedFiles);
+            Assert.Single(svc.Search("univoco_alfa"));
+            Assert.Single(svc.Search("univoco_beta"));
+
+            // Rimuovi A: EnforceScope elimina immediatamente A dal DB e ferma il watcher su A.
+            var settingsOnlyB = new EverythingSettings
+            {
+                IndexedRoots = [rootA, rootB],
+                ContentIndexedRoots = [rootB],
+                ContentIndexingEnabled = true,
+                WatchFileSystem = true
+            };
+            var stOnlyB = svc.EnforceScope(settingsOnlyB);
+            Assert.Equal(1, stOnlyB.IndexedFiles);
+            Assert.Empty(svc.Search("univoco_alfa"));
+            Assert.Single(svc.Search("univoco_beta"));
+
+            // Eventi watcher su A revocata non devono ripopolare l'indice.
+            File.WriteAllText(Path.Combine(rootA, "nuovo_a.txt"), "post_revoca_alfa");
+            await Task.Delay(250);
+            Assert.Empty(svc.Search("post_revoca_alfa"));
+            Assert.Empty(svc.Search("univoco_alfa"));
+
+            // Rimuovi tutte le cartelle: svuota DB + checkpoint WAL.
+            var settingsEmpty = new EverythingSettings
+            {
+                IndexedRoots = [rootA, rootB],
+                ContentIndexedRoots = [],
+                ContentIndexingEnabled = false,
+                WatchFileSystem = true
+            };
+            var stEmpty = svc.EnforceScope(settingsEmpty);
+            Assert.Equal(0, stEmpty.IndexedFiles);
+            Assert.Empty(svc.Search("univoco_beta"));
+            Assert.Empty(svc.Search("univoco_alfa"));
+
+            File.WriteAllText(Path.Combine(rootB, "nuovo_b.txt"), "post_revoca_beta");
+            await Task.Delay(250);
+            Assert.Empty(svc.Search("post_revoca_beta"));
+        }
+
+        // Riapri con impostazioni vuote -> nessun vecchio risultato deve riaffiorare.
+        var emptyReopenSettings = new EverythingSettings
+        {
+            IndexedRoots = [rootA, rootB],
+            ContentIndexedRoots = [],
+            ContentIndexingEnabled = false,
+            WatchFileSystem = false
+        };
+        using (var reopened = new ContentIndexService(DbPath, emptyReopenSettings))
+        {
+            Assert.Equal(0, reopened.CurrentStatus.IndexedFiles);
+            Assert.Empty(reopened.Search("univoco_alfa"));
+            Assert.Empty(reopened.Search("univoco_beta"));
+        }
+
+        // ClearIndex ferma i watcher e annulla eventuali job in pausa impedendo il ripopolamento.
+        using (var svcPaused = new ContentIndexService(DbPath))
+        {
+            File.WriteAllText(Path.Combine(rootB, "p2.txt"), "secondo_file_pausa");
+            var hitFirst = new ManualResetEventSlim(false);
+            svcPaused.BeforeReadFileForTest = _ =>
+            {
+                hitFirst.Set();
+            };
+
+            var runTask = svcPaused.RebuildOrUpdateAsync(new EverythingSettings
+            {
+                IndexedRoots = [rootB],
+                ContentIndexedRoots = [rootB],
+                WatchFileSystem = true
+            });
+            Assert.True(hitFirst.Wait(5000));
+            svcPaused.Pause();
+            svcPaused.ClearIndex();
+            await runTask;
+
+            Assert.Equal(0, svcPaused.CurrentStatus.IndexedFiles);
+            Assert.Empty(svcPaused.Search("univoco_beta"));
+            Assert.Empty(svcPaused.Search("secondo_file_pausa"));
+        }
+    }
+
+    [Fact]
+    public async Task Point2_Perimeter_BlocksAncestorJunction_MidScanSwap_AndPreviewEscape()
+    {
+        string outsideDir = Directory.CreateTempSubdirectory("norea-ev-anc-out-").FullName;
+        string nestedInsideOutside = Path.Combine(outsideDir, "nested");
+        Directory.CreateDirectory(nestedInsideOutside);
+        string sentinel = Path.Combine(nestedInsideOutside, "sentinella.txt");
+        File.WriteAllText(sentinel, "segreto_sentinella_antenato");
+        string sentinelSha = Sha256Hex(sentinel);
+
+        string ancestorLink = Path.Combine(_tempDir, "ancestor_junction");
+        bool createdAncestor = TryCreateJunction(ancestorLink, outsideDir);
+        if (createdAncestor) _junctions.Add(ancestorLink);
+        Assert.True(createdAncestor, "Impossibile creare junction antenato NTFS di test.");
+
+        try
+        {
+            // Caso A: la root selezionata è una sottocartella dentro una junction antenata.
+            string subrootViaJunction = Path.Combine(ancestorLink, "nested");
+            var ancestorSettings = new EverythingSettings
+            {
+                IndexedRoots = [subrootViaJunction],
+                ContentIndexedRoots = [subrootViaJunction],
+                WatchFileSystem = false
+            };
+
+            var filter = new ContentPathFilter(ancestorSettings);
+            Assert.Empty(filter.CanonicalRoots);
+            Assert.False(filter.TryOpenVerifiedReadStream(Path.Combine(subrootViaJunction, "sentinella.txt"), out _, out _));
+
+            using (var svc = new ContentIndexService(DbPath))
+            {
+                var st = await svc.RebuildOrUpdateAsync(ancestorSettings);
+                Assert.Equal(0, st.IndexedFiles);
+                Assert.Empty(svc.Search("segreto_sentinella_antenato"));
+            }
+
+            // Caso B: sostituzione di una sottocartella con junction esterna DURANTE la scansione.
+            string validRoot = Path.Combine(_tempDir, "valid_swap_root");
+            string subDir = Path.Combine(validRoot, "sub");
+            Directory.CreateDirectory(subDir);
+            string swapTargetFile = Path.Combine(subDir, "sentinella.txt");
+            File.WriteAllText(swapTargetFile, "contenuto_lecito_originale");
+
+            var swapSettings = new EverythingSettings
+            {
+                IndexedRoots = [validRoot],
+                ContentIndexedRoots = [validRoot],
+                WatchFileSystem = false
+            };
+
+            string swapJunction = subDir;
+            bool swapped = false;
+            using (var svcSwap = new ContentIndexService(DbPath))
+            {
+                svcSwap.BeforeReadFileForTest = p =>
+                {
+                    if (!swapped && p.EndsWith("sentinella.txt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        swapped = true;
+                        Directory.Delete(subDir, recursive: true);
+                        if (TryCreateJunction(swapJunction, nestedInsideOutside))
+                            _junctions.Add(swapJunction);
+                    }
+                };
+
+                var stSwap = await svcSwap.RebuildOrUpdateAsync(swapSettings);
+                Assert.True(swapped);
+                Assert.Empty(svcSwap.Search("segreto_sentinella_antenato"));
+                Assert.Equal(0, stSwap.IndexedFiles);
+            }
+
+            // Anteprima deve rifiutare sia file fuori root sia percorso con junction.
+            var validFilter = new ContentPathFilter(swapSettings);
+            Assert.False(validFilter.TryOpenVerifiedReadStream(sentinel, out _, out _));
+            Assert.False(validFilter.TryOpenVerifiedReadStream(swapTargetFile, out _, out _));
+            Assert.Equal(sentinelSha, Sha256Hex(sentinel));
+        }
+        finally
+        {
+            foreach (string j in _junctions)
+            {
+                try { if (Directory.Exists(j)) Directory.Delete(j, recursive: false); } catch { }
+            }
+            _junctions.Clear();
+            TryDelete(outsideDir);
+        }
+    }
+
+    [Fact]
+    public async Task Point3_LimitsAndLiveUpdates_LargeSubtree_LockedIndexedFile_PauseReset_AndPersistIncomplete()
+    {
+        // A. File già indicizzato che diventa bloccato: nessun estratto obsoleto, stato incompleto persistente.
+        string root = Path.Combine(_tempDir, "live_limits");
+        Directory.CreateDirectory(root);
+        string docPath = Path.Combine(root, "nota.txt");
+        File.WriteAllText(docPath, "vecchio_contenuto_da_non_mostrare");
+
+        var settings = new EverythingSettings
+        {
+            IndexedRoots = [root],
+            ContentIndexedRoots = [root],
+            WatchFileSystem = false
+        };
+
+        using (var svc = new ContentIndexService(DbPath))
+        {
+            var st1 = await svc.RebuildOrUpdateAsync(settings);
+            Assert.Equal(1, st1.IndexedFiles);
+            Assert.Single(svc.Search("vecchio_contenuto_da_non_mostrare"));
+
+            using (var exclusiveLock = new FileStream(docPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var st2 = await svc.RebuildOrUpdateAsync(settings);
+                Assert.True(st2.IsIncomplete);
+                Assert.Equal(0, st2.IndexedFiles);
+                Assert.Empty(svc.Search("vecchio_contenuto_da_non_mostrare"));
+            }
+        }
+
+        // Riapertura dopo errore/stato incompleto deve preservare IsIncomplete = true.
+        using (var reopened = new ContentIndexService(DbPath))
+        {
+            Assert.True(reopened.CurrentStatus.IsIncomplete);
+            Assert.Empty(reopened.Search("vecchio_contenuto_da_non_mostrare"));
+        }
+
+        // B. Riconciliazione di sottocartella grande oltre ContentMaxIndexBytes: applica limite e persiste stato incompleto.
+        string bigRoot = Path.Combine(_tempDir, "subtree_limit");
+        string bigSub = Path.Combine(bigRoot, "batch_grande");
+        Directory.CreateDirectory(bigSub);
+        string payload = new string('z', 1400) + " token_subtree ";
+        for (int i = 0; i < 400; i++)
+            File.WriteAllText(Path.Combine(bigSub, $"item_{i:D4}.txt"), payload + $"k{i}");
+
+        string subDb = Path.Combine(_tempDir, "subtree-limit.db");
+        var subSettings = new EverythingSettings
+        {
+            IndexedRoots = [bigRoot],
+            ContentIndexedRoots = [bigRoot],
+            ContentMaxFileBytes = 1024 * 1024,
+            ContentMaxIndexBytes = 64 * 1024,
+            WatchFileSystem = false
+        };
+
+        using (var svcSub = new ContentIndexService(subDb, subSettings))
+        {
+            await svcSub.TriggerSubtreeReconcileForTestAsync(bigSub, subSettings);
+            await svcSub.WaitForBackgroundJobsForTestAsync();
+            Assert.True(svcSub.CurrentStatus.IsIncomplete);
+            Assert.True(svcSub.CurrentStatus.SkippedLimitReached > 0);
+        }
+
+        using (var reopenedSub = new ContentIndexService(subDb))
+        {
+            Assert.True(reopenedSub.CurrentStatus.IsIncomplete);
+            Assert.True(reopenedSub.CurrentStatus.SkippedLimitReached > 0);
+        }
+
+        // C. Pausa + ClearIndex durante riconciliazione sottocartella -> arresta il job e lascia DB vuoto.
+        string prDb = Path.Combine(_tempDir, "pause-reset.db");
+        var prSettings = new EverythingSettings
+        {
+            IndexedRoots = [bigRoot],
+            ContentIndexedRoots = [bigRoot],
+            ContentMaxFileBytes = 1024 * 1024,
+            ContentMaxIndexBytes = 64 * 1024 * 1024,
+            WatchFileSystem = false
+        };
+
+        using (var svcPr = new ContentIndexService(prDb, prSettings))
+        {
+            var enteredSubtree = new ManualResetEventSlim(false);
+            svcPr.BeforeSubtreeFileForTest = _ => enteredSubtree.Set();
+
+            var subTask = svcPr.TriggerSubtreeReconcileForTestAsync(bigSub, prSettings);
+            Assert.True(enteredSubtree.Wait(5000));
+            svcPr.Pause();
+            svcPr.ClearIndex();
+            await subTask;
+            await svcPr.WaitForBackgroundJobsForTestAsync();
+
+            Assert.Equal(0, svcPr.CurrentStatus.IndexedFiles);
+            Assert.Empty(svcPr.Search("token_subtree"));
+        }
+    }
+
+    [Fact]
+    public async Task Point4_BodyOnlySearch_AndUtf16PlusOver64KbPreviewSlice()
+    {
+        string docs = Path.Combine(_tempDir, "body_and_enc");
+        Directory.CreateDirectory(docs);
+
+        string nameOnlyFile = Path.Combine(docs, "parola_solo_nel_nome.txt");
+        File.WriteAllText(nameOnlyFile, "Testo completamente diverso privo del termine nel titolo.", Encoding.UTF8);
+
+        string utf16File = Path.Combine(docs, "nota_utf16.txt");
+        File.WriteAllText(utf16File, "Verbale redatto nella città di Firenze con attività prioritaria.", new UnicodeEncoding(bigEndian: false, byteOrderMark: true));
+
+        string largeFile = Path.Combine(docs, "grande_oltre_64k.md");
+        var sb = new StringBuilder();
+        for (int i = 0; i < 1800; i++)
+            sb.AppendLine($"Riga di riempimento numero {i:D4} senza parole chiave particolari.");
+        sb.AppendLine("Clausola oltre sessantaquattro kb individuata correttamente nel corpo.");
+        sb.AppendLine("Riga conclusiva del documento.");
+        File.WriteAllText(largeFile, sb.ToString(), new UTF8Encoding(false));
+        Assert.True(new FileInfo(largeFile).Length > 100 * 1024);
+
+        var settings = new EverythingSettings
+        {
+            IndexedRoots = [docs],
+            ContentIndexedRoots = [docs],
+            ContentMaxFileBytes = 2 * 1024 * 1024,
+            WatchFileSystem = false
+        };
+
+        using var svc = new ContentIndexService(DbPath);
+        var st = await svc.RebuildOrUpdateAsync(settings);
+        Assert.Equal(3, st.IndexedFiles);
+
+        // Parola solo nel nome -> zero risultati in modalità Contenuto.
+        Assert.Empty(svc.Search("parola_solo_nel_nome"));
+        var bodyHits = svc.Search("\"completamente diverso\"");
+        Assert.Single(bodyHits);
+        Assert.Contains("completamente diverso", bodyHits[0].Snippet, StringComparison.OrdinalIgnoreCase);
+
+        // UTF-16 LE BOM: ricerca accent-insensitive + anteprima decodificata correttamente.
+        var utf16Hits = svc.Search("citta");
+        Assert.Single(utf16Hits);
+        Assert.Equal("nota_utf16.txt", utf16Hits[0].Entry.Name);
+
+        var filter = new ContentPathFilter(settings);
+        Assert.True(filter.TryOpenVerifiedReadStream(utf16File, out var utf16Stream, out _));
+        using (utf16Stream!)
+        {
+            var slice = ContentIndexService.BuildPreviewFromStream(utf16Stream, settings.ContentMaxFileBytes, ["citta"]);
+            Assert.Contains("città di Firenze", slice.Text);
+            Assert.True(slice.FirstMatchOffset >= 0);
+            Assert.Equal(1, slice.TotalMatchesInSlice);
+            Assert.False(slice.IsWindowed);
+        }
+
+        // File > 64 KB con corrispondenza oltre i 100 KB: finestra centrata sul match.
+        var largeHits = svc.Search("\"clausola oltre sessantaquattro kb\"");
+        Assert.Single(largeHits);
+        Assert.True(filter.TryOpenVerifiedReadStream(largeFile, out var largeStream, out _));
+        using (largeStream!)
+        {
+            var slice = ContentIndexService.BuildPreviewFromStream(largeStream, settings.ContentMaxFileBytes, ["clausola oltre sessantaquattro kb"]);
+            Assert.True(slice.IsWindowed);
+            Assert.Contains("Clausola oltre sessantaquattro kb", slice.Text);
+            Assert.True(slice.FirstMatchOffset >= 0);
+            Assert.Equal(1, slice.TotalMatchesInSlice);
         }
     }
 }

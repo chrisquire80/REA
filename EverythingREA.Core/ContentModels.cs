@@ -45,3 +45,11 @@ public sealed record ContentSearchResult(
     double Rank,
     bool IndexIncomplete,
     string? IncompleteReason);
+
+public sealed record ContentPreviewSlice(
+    string Text,
+    int FirstMatchOffset,
+    int TotalMatchesInSlice,
+    bool IsWindowed,
+    int TotalDocumentChars,
+    long FileSizeBytes);

@@ -50,6 +50,13 @@ public sealed class EverythingReaContentUiTests
             Directory.CreateDirectory(docs);
             File.WriteAllText(Path.Combine(docs, "doc_uno.txt"), "Questa nota contiene la frase segreta operativa nella città di Torino.", Encoding.UTF8);
             File.WriteAllText(Path.Combine(docs, "doc_due.md"), "# Note\n\nNessuna corrispondenza qui.", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(docs, "doc_utf16.txt"), "Documento codificato in UTF-16 per la città di Firenze.", new UnicodeEncoding(bigEndian: false, byteOrderMark: true));
+
+            var bigSb = new StringBuilder();
+            for (int i = 0; i < 1800; i++)
+                bigSb.AppendLine($"Riga di test numero {i:D4} senza corrispondenza.");
+            bigSb.AppendLine("Sezione finale oltre sessantaquattro kb da evidenziare.");
+            File.WriteAllText(Path.Combine(docs, "doc_grande.md"), bigSb.ToString(), new UTF8Encoding(false));
 
             Environment.SetEnvironmentVariable("EVERYTHINGREA_SETTINGS_PATH", Path.Combine(tempDir, "settings.json"));
             Environment.SetEnvironmentVariable("EVERYTHINGREA_CACHE_PATH", Path.Combine(tempDir, "index.json"));
@@ -90,7 +97,7 @@ public sealed class EverythingReaContentUiTests
                 Application.DoEvents();
 
                 WaitTask(form.RebuildContentIndexAsync());
-                Assert.Equal(2, form.ContentIndex.CurrentStatus.IndexedFiles);
+                Assert.Equal(4, form.ContentIndex.CurrentStatus.IndexedFiles);
 
                 form.SearchBoxControl.Text = "\"frase segreta\"";
                 WaitTask(form.ExecuteSearchAsync());
@@ -105,11 +112,33 @@ public sealed class EverythingReaContentUiTests
                 Assert.Contains("Corrispondenze evidenziate: 1", form.PreviewMetaText);
                 Assert.Contains("frase segreta", form.PreviewRichTextBox.Text, StringComparison.OrdinalIgnoreCase);
 
+                // UTF-16 LE preview check.
+                form.SearchBoxControl.Text = "\"citta di Firenze\"";
+                WaitTask(form.ExecuteSearchAsync());
+                Application.DoEvents();
+                Assert.Single(form.CurrentContentResults);
+                Assert.True(form.SelectResultIndex(0));
+                Application.DoEvents();
+                Assert.Contains("città di Firenze", form.PreviewRichTextBox.Text);
+                Assert.Contains("Corrispondenze evidenziate: 1", form.PreviewMetaText);
+
+                // File > 64 KB windowed preview check.
+                form.SearchBoxControl.Text = "\"oltre sessantaquattro kb\"";
+                WaitTask(form.ExecuteSearchAsync());
+                Application.DoEvents();
+                Assert.Single(form.CurrentContentResults);
+                Assert.True(form.SelectResultIndex(0));
+                Application.DoEvents();
+                Assert.Contains("oltre sessantaquattro kb", form.PreviewRichTextBox.Text, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("finestra su", form.PreviewMetaText);
+
                 // Filter by extension .md -> 0 hits for "frase segreta".
+                form.SearchBoxControl.Text = "\"frase segreta\"";
                 form.ContentTypeCombo.SelectedIndex = 2; // .md
                 WaitTask(form.ExecuteSearchAsync());
                 Application.DoEvents();
                 Assert.Empty(form.CurrentContentResults);
+                form.ContentTypeCombo.SelectedIndex = 0;
 
                 // Themes: Light -> HighContrast -> Dark.
                 form.ApplyTheme(NoreaStyles.Light);
@@ -120,9 +149,26 @@ public sealed class EverythingReaContentUiTests
                 form.HighContrastOverride = false;
                 form.ApplyTheme(NoreaStyles.Dark);
 
-                // Switch back to Name mode via Alt+1.
+                // Switch back to Name mode via Alt+1, revoke content roots while in Name mode!
                 Assert.True(form.HandleKeyShortcut(Keys.Alt | Keys.D1));
                 Assert.Equal(SearchMode.Name, form.CurrentSearchMode);
+
+                var revoked = new EverythingSettings
+                {
+                    IndexedRoots = [docs],
+                    ContentIndexedRoots = [],
+                    ContentIndexingEnabled = false,
+                    WatchFileSystem = false
+                };
+                WaitTask(form.ApplyUpdatedSettingsAsync(revoked));
+                Assert.Equal(0, form.ContentIndex.CurrentStatus.IndexedFiles);
+
+                // Switch back to Content mode -> ZERO revoked results must remain!
+                Assert.True(form.HandleKeyShortcut(Keys.Alt | Keys.D2));
+                form.SearchBoxControl.Text = "\"frase segreta\"";
+                WaitTask(form.ExecuteSearchAsync());
+                Application.DoEvents();
+                Assert.Empty(form.CurrentContentResults);
 
                 form.Close();
             });
