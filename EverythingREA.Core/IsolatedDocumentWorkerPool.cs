@@ -52,6 +52,7 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
     internal Func<string>? ResolveWorkerPathOverrideForTest { get; set; }
     internal Action? BeforeSpawnCommitForTest { get; set; }
     internal Action? OnWorkerRequestStartedForTest { get; set; }
+    internal Action<Process>? BeforeReadResponseForTest { get; set; }
 
     internal int KilledWorkerCount => Volatile.Read(ref _killedWorkerCount);
     internal int LastKilledWorkerPid => Volatile.Read(ref _lastKilledWorkerPid);
@@ -108,17 +109,15 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
 
             await WriteRequestFrameAsync(slot.Stdin, format, limits, TestHangMsForTest, verifiedBytes, timeoutCts.Token).ConfigureAwait(false);
             OnWorkerRequestStartedForTest?.Invoke();
+            BeforeReadResponseForTest?.Invoke(slot.Process);
 
             var resp = await ReadResponseFrameAsync(slot.Stdout, timeoutCts.Token).ConfigureAwait(false);
             UpdatePeakWorkingSet(slot.Process);
 
-            lock (_workersGate)
+            if (IsGenerationRevoked(myGen, opCts.Token))
             {
-                if (_disposed || _generation != myGen || opCts.IsCancellationRequested)
-                {
-                    KillWorker(slot, trackAsKilled: false);
-                    throw new OperationCanceledException(opCts.Token);
-                }
+                KillWorker(slot, trackAsKilled: false);
+                throw new OperationCanceledException(opCts.Token);
             }
 
             slot.DocsProcessed++;
@@ -130,6 +129,12 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
                 resp.Sections ?? [],
                 resp.Detail);
         }
+        catch (Exception) when (IsGenerationRevoked(myGen, opCts.Token))
+        {
+            if (slot is not null)
+                KillWorker(slot, trackAsKilled: false);
+            throw new OperationCanceledException(opCts.Token);
+        }
         catch (WorkerStartupException ex)
         {
             return new DocumentExtractionResult(
@@ -138,7 +143,7 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
                 [],
                 ex.Message);
         }
-        catch (OperationCanceledException) when (!opCts.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             if (slot is not null)
                 KillWorker(slot);
@@ -147,12 +152,6 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
                 "",
                 [],
                 $"Estrazione scaduta dopo {timeout.TotalSeconds:F1} s: worker terminato.");
-        }
-        catch (OperationCanceledException)
-        {
-            if (slot is not null)
-                KillWorker(slot, trackAsKilled: false);
-            throw;
         }
         catch (Exception ex)
         {
@@ -342,6 +341,14 @@ public sealed class IsolatedDocumentWorkerPool : IDisposable
         {
             try { process.Dispose(); } catch { }
         }
+    }
+
+    private bool IsGenerationRevoked(long expectedGeneration, CancellationToken opToken)
+    {
+        if (opToken.IsCancellationRequested)
+            return true;
+        lock (_workersGate)
+            return _disposed || _generation != expectedGeneration;
     }
 
     private void KillWorker(WorkerSlot slot, bool trackAsKilled = true)

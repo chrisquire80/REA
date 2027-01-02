@@ -659,6 +659,75 @@ public sealed class EverythingReaPdfDocxTests : IDisposable
         Assert.Empty(svc.Search("DUE"));
     }
 
+    [Fact]
+    public async Task PipeCloseAndStartupFailure_WithAndWithoutRevocation_ClassifyDeterministically()
+    {
+        byte[] samplePdf = SyntheticOfficeFixtures.BuildPdf(["TEST_PIPE_CLOSE_DETERMINISTICO"]);
+        var limits = new DocumentExtractionLimits(200, 32L * 1024 * 1024, 2 * 1024 * 1024);
+
+        // Caso A1: chiusura pipe (EndOfStreamException) con generazione revocata -> OperationCanceledException
+        using (var pool = new IsolatedDocumentWorkerPool(maxWorkers: 1))
+        {
+            pool.TestHangMsForTest = 5_000;
+            pool.BeforeReadResponseForTest = _ =>
+            {
+                pool.CancelAndDrainAllWorkers();
+                throw new EndOfStreamException("Pipe IPC chiusa simulata dopo revoca.");
+            };
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                pool.ExtractAsync(WorkerDocumentFormat.Pdf, samplePdf, limits, TimeSpan.FromSeconds(10)));
+            Assert.Equal(0, pool.ActiveWorkerCount);
+        }
+
+        // Caso A2: errore I/O pipe (IOException) con generazione revocata -> OperationCanceledException
+        using (var pool = new IsolatedDocumentWorkerPool(maxWorkers: 1))
+        {
+            pool.TestHangMsForTest = 5_000;
+            pool.BeforeReadResponseForTest = _ =>
+            {
+                pool.CancelAndDrainAllWorkers();
+                throw new IOException("Pipe interrotta simulata dopo revoca.");
+            };
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                pool.ExtractAsync(WorkerDocumentFormat.Pdf, samplePdf, limits, TimeSpan.FromSeconds(10)));
+            Assert.Equal(0, pool.ActiveWorkerCount);
+        }
+
+        // Caso B: WorkerStartupException con generazione già revocata -> prevale OperationCanceledException
+        using (var pool = new IsolatedDocumentWorkerPool(maxWorkers: 1))
+        {
+            pool.ResolveWorkerPathOverrideForTest = () =>
+            {
+                pool.CancelAndDrainAllWorkers();
+                return Path.Combine(_tempDir, "worker_revoked_missing.exe");
+            };
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                pool.ExtractAsync(WorkerDocumentFormat.Pdf, samplePdf, limits, TimeSpan.FromSeconds(10)));
+            Assert.Equal(0, pool.ActiveWorkerCount);
+        }
+
+        // Caso C: chiusura pipe reale (EOF) SENZA revoca -> autentico WorkerError
+        using (var pool = new IsolatedDocumentWorkerPool(maxWorkers: 1))
+        {
+            pool.TestHangMsForTest = 5_000;
+            pool.BeforeReadResponseForTest = proc =>
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(2000);
+                }
+            };
+
+            var res = await pool.ExtractAsync(WorkerDocumentFormat.Pdf, samplePdf, limits, TimeSpan.FromSeconds(10));
+            Assert.Equal(ContentExtractionOutcome.WorkerError, res.Outcome);
+            Assert.Equal(0, pool.ActiveWorkerCount);
+        }
+    }
+
     private static class AssertionHelper
     {
         public static bool ContainsBytes(byte[] haystack, byte[] needle) =>
